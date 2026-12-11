@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use awgm_crypto::aead::{AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadCipher, tls13_record_nonce};
@@ -17,8 +18,9 @@ use rand_core::OsRng;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::{Instant as TokioInstant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -64,6 +66,11 @@ const DEFAULT_MAX_CONCURRENT_CONNS: usize = 512;
 const MAX_PREAUTH_HANDSHAKES: usize = 128;
 const MAX_CONCURRENT_FALLBACKS: usize = 64;
 const DEST_DIAL_TIMEOUT: Duration = Duration::from_secs(8);
+const DEST_FLIGHT_QUIESCENCE: Duration = Duration::from_millis(150);
+const DEST_FLIGHT_SINGLE_SMALL_QUIESCENCE: Duration = Duration::from_millis(250);
+const MAX_NST_MIMIC_LEN: usize = 512;
+const REALITY_REPLAY_CACHE_CAP: usize = 4096;
+const REALITY_REPLAY_MIN_TTL_SECS: u64 = 300;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -85,6 +92,22 @@ const MUX_OPT_ERROR: u8 = 0x02;
 const MUX_NET_TCP: u8 = 0x01;
 const MUX_NET_UDP: u8 = 0x02;
 const MUX_MAX_SUBS: usize = 32;
+#[cfg(target_pointer_width = "32")]
+const MUX_MAX_UDP_SUBS: usize = 8;
+#[cfg(not(target_pointer_width = "32"))]
+const MUX_MAX_UDP_SUBS: usize = 16;
+#[cfg(target_pointer_width = "32")]
+const MUX_MAX_UPLINK_QUEUED_BYTES: usize = 512 * 1024;
+#[cfg(not(target_pointer_width = "32"))]
+const MUX_MAX_UPLINK_QUEUED_BYTES: usize = 1024 * 1024;
+#[cfg(target_pointer_width = "32")]
+const MUX_MAX_DOWNLINK_QUEUED_BYTES: usize = 512 * 1024;
+#[cfg(not(target_pointer_width = "32"))]
+const MUX_MAX_DOWNLINK_QUEUED_BYTES: usize = 1024 * 1024;
+const MUX_SUB_CHAN_CAP: usize = 16;
+const MUX_DOWN_CHAN_CAP: usize = 32;
+const MUX_LOCAL_CTRL_CAP: usize = 128;
+const MUX_MAX_SNIFF_BYTES: usize = 4096;
 const MUX_META_MAX: usize = 1024;
 const MUX_DOWN_BUF: usize = 8192;
 const MAX_UDP_ACC_BYTES: usize = 128 * 1024;
@@ -669,6 +692,65 @@ fn authenticate_reality_client_hello(
     })
 }
 
+fn reality_replay_ttl(max_time_diff_secs: u64) -> Duration {
+    Duration::from_secs(
+        max_time_diff_secs
+            .saturating_mul(2)
+            .saturating_add(1)
+            .max(REALITY_REPLAY_MIN_TTL_SECS),
+    )
+}
+
+/// Bounded monotonic-clock replay cache for authenticated REALITY ClientHello `session_id`s.
+struct RealityReplayCache {
+    entries: HashMap<[u8; 32], Instant>,
+    order: VecDeque<([u8; 32], Instant)>,
+}
+
+impl RealityReplayCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// Atomically check & record a REALITY `session_id`.
+    /// Returns `true` if fresh (inserted), `false` if replayed within `ttl`.
+    fn check_and_insert(&mut self, session_id: [u8; 32], now: Instant, ttl: Duration) -> bool {
+        while let Some((front_sid, front_ts)) = self.order.front().copied() {
+            if now.saturating_duration_since(front_ts) >= ttl {
+                self.order.pop_front();
+                if self.entries.get(&front_sid).copied() == Some(front_ts) {
+                    self.entries.remove(&front_sid);
+                }
+            } else {
+                break;
+            }
+        }
+        if let Some(&prev_ts) = self.entries.get(&session_id) {
+            if now.saturating_duration_since(prev_ts) < ttl {
+                return false;
+            }
+            self.entries.remove(&session_id);
+        }
+        while self.entries.len() >= REALITY_REPLAY_CACHE_CAP
+            || self.order.len() >= REALITY_REPLAY_CACHE_CAP * 2
+        {
+            let Some((old_sid, old_ts)) = self.order.pop_front() else {
+                self.entries.clear();
+                break;
+            };
+            if self.entries.get(&old_sid).copied() == Some(old_ts) {
+                self.entries.remove(&old_sid);
+            }
+        }
+        self.entries.insert(session_id, now);
+        self.order.push_back((session_id, now));
+        true
+    }
+}
+
 #[derive(Debug)]
 struct DestServerFlight {
     /// Raw ServerHello handshake bytes (without 5B record header), ready for in-place key_share patching.
@@ -677,136 +759,150 @@ struct DestServerFlight {
     share_group: u16,
     /// Byte offset inside `server_hello_hs` where the server key_share data starts (32B for X25519, 1120B for PQ).
     share_data_offset: usize,
-    /// Wire record lengths (including 5B TLS record header) observed from `dest`:
-    /// `[0]=SH, [1]=CCS, [2]=EE (or coalesced if > 512), [3]=Cert, [4]=CertVerify, [5]=Finished, [6]=optional NST`.
-    record_lens: [usize; 7],
-    coalesced: bool,
+    /// Whether `dest` sent a middlebox-compatibility ChangeCipherSpec record after ServerHello.
+    has_ccs: bool,
+    /// Complete encrypted handshake record wire lengths (including 5B TLS record header) observed
+    /// from `dest` (`1..=4` records).
+    enc_record_lens: [usize; 4],
+    enc_record_count: usize,
+    /// Optional 5th encrypted record wire length (`NewSessionTicket`) when 4 split handshake records
+    /// were followed by a small NST record (`<= MAX_NST_MIMIC_LEN`).
+    nst_record_len: usize,
+}
+
+#[derive(Debug)]
+enum DestFlightParse {
+    /// Need more bytes (incomplete SH/CCS/first encrypted record, or partial trailing record).
+    NeedMore,
+    /// Complete SH + 1..=3 complete encrypted records with no partial trailing bytes; wait briefly
+    /// (`DEST_FLIGHT_QUIESCENCE`) for any remaining records before accepting.
+    Provisional(DestServerFlight),
+    /// Definitively complete (4 split encrypted records, or coalesced single large record).
+    Complete(DestServerFlight),
+    /// Malformed or non-TLS-1.3 response from `dest`.
+    Invalid,
 }
 
 /// Inspect `dest`'s TLS 1.3 ServerHello + flight record lengths from `s2c` buffer.
-/// Returns `Ok(Some(flight))` when complete, `Ok(None)` if more bytes are needed, or `Err(())` if invalid/incompatible.
-fn try_parse_dest_flight(s2c: &[u8]) -> std::result::Result<Option<DestServerFlight>, ()> {
+fn try_parse_dest_flight(s2c: &[u8]) -> DestFlightParse {
     let mut off = 0usize;
-    let mut record_lens = [0usize; 7];
 
     // Record 0: ServerHello (0x16 0x03 0x03)
     if s2c.len() < 5 {
-        return Ok(None);
+        return DestFlightParse::NeedMore;
     }
     if s2c[0] != TLS_REC_HANDSHAKE || s2c[1] != 0x03 || s2c[2] != 0x03 {
-        return Err(());
+        return DestFlightParse::Invalid;
     }
     let sh_rec_len = u16::from_be_bytes([s2c[3], s2c[4]]) as usize;
     let sh_total = 5 + sh_rec_len;
     if sh_rec_len > TLS_MAX_PLAINTEXT || sh_total > MAX_S2C_DEST_BYTES || sh_rec_len < 42 {
-        return Err(());
+        return DestFlightParse::Invalid;
     }
     if s2c.len() < sh_total {
-        return Ok(None);
+        return DestFlightParse::NeedMore;
     }
-    record_lens[0] = sh_total;
     let sh_hs = &s2c[5..sh_total];
-    let (suite, share_group, share_data_offset, _share_data_len) =
-        parse_dest_server_hello(sh_hs).ok_or(())?;
+    let Some((suite, share_group, share_data_offset, _share_data_len)) =
+        parse_dest_server_hello(sh_hs)
+    else {
+        return DestFlightParse::Invalid;
+    };
     off += sh_total;
 
     // Record 1: optional ChangeCipherSpec (0x14 0x03 0x03 0x00 0x01 0x01)
     if s2c.len() < off + 5 {
-        return Ok(None);
+        return DestFlightParse::NeedMore;
     }
+    let mut has_ccs = false;
     if s2c[off] == TLS_REC_CCS {
         if s2c.len() < off + 6 {
-            return Ok(None);
+            return DestFlightParse::NeedMore;
         }
         if s2c[off + 1..off + 6] != [0x03, 0x03, 0x00, 0x01, 0x01] {
-            return Err(());
+            return DestFlightParse::Invalid;
         }
-        record_lens[1] = 6;
+        has_ccs = true;
         off += 6;
     }
 
-    // Record 2: EncryptedExtensions (or coalesced EE+Cert+CV+Finished if total > 512)
-    if s2c.len() < off + 5 {
-        return Ok(None);
-    }
-    if s2c[off] != TLS_REC_APPDATA || s2c[off + 1] != 0x03 || s2c[off + 2] != 0x03 {
-        return Err(());
-    }
-    let r2_len = 5 + u16::from_be_bytes([s2c[off + 3], s2c[off + 4]]) as usize;
-    if r2_len > MAX_S2C_DEST_BYTES {
-        return Err(());
-    }
-    record_lens[2] = r2_len;
-    if r2_len > 512 {
-        // Coalesced flight: wait until full record or at least verify header bounds.
-        if s2c.len() < off + r2_len {
-            return Ok(None);
-        }
-        off += r2_len;
-        if s2c.len() >= off + 5
-            && s2c[off] == TLS_REC_APPDATA
-            && s2c[off + 1] == 0x03
-            && s2c[off + 2] == 0x03
-        {
-            let r6_len = 5 + u16::from_be_bytes([s2c[off + 3], s2c[off + 4]]) as usize;
-            if r6_len <= MAX_S2C_DEST_BYTES {
-                record_lens[6] = r6_len;
+    // Encrypted handshake records (1..=4 records of type 0x17 0x03 0x03).
+    let mut enc_record_lens = [0usize; 4];
+    let mut enc_record_count = 0usize;
+    let mut truncated_by_cap = false;
+
+    while enc_record_count < 4 {
+        if off + 5 > MAX_S2C_DEST_BYTES {
+            if enc_record_count == 0 {
+                return DestFlightParse::Invalid;
             }
+            truncated_by_cap = true;
+            break;
         }
-        return Ok(Some(DestServerFlight {
-            server_hello_hs: sh_hs.to_vec(),
-            suite,
-            share_group,
-            share_data_offset,
-            record_lens,
-            coalesced: true,
-        }));
-    }
-
-    if s2c.len() < off + r2_len {
-        return Ok(None);
-    }
-    off += r2_len;
-
-    // Split flight: records 3 (Cert), 4 (CertVerify), 5 (Finished)
-    for slot_len in &mut record_lens[3..=5] {
+        if off == s2c.len() {
+            break;
+        }
         if s2c.len() < off + 5 {
-            return Ok(None);
+            return DestFlightParse::NeedMore;
         }
         if s2c[off] != TLS_REC_APPDATA || s2c[off + 1] != 0x03 || s2c[off + 2] != 0x03 {
-            return Err(());
+            return DestFlightParse::Invalid;
         }
         let rlen = 5 + u16::from_be_bytes([s2c[off + 3], s2c[off + 4]]) as usize;
-        if rlen > MAX_S2C_DEST_BYTES {
-            return Err(());
+        if rlen > TLS_MAX_WIRE_RECORD || rlen > MAX_S2C_DEST_BYTES {
+            return DestFlightParse::Invalid;
+        }
+        if off + rlen > MAX_S2C_DEST_BYTES {
+            if enc_record_count == 0 {
+                return DestFlightParse::Invalid;
+            }
+            truncated_by_cap = true;
+            break;
         }
         if s2c.len() < off + rlen {
-            return Ok(None);
+            return DestFlightParse::NeedMore;
         }
-        *slot_len = rlen;
+        enc_record_lens[enc_record_count] = rlen;
+        enc_record_count += 1;
         off += rlen;
     }
 
-    // Optional record 6 (in-flight NewSessionTicket)
-    if s2c.len() >= off + 5
+    if enc_record_count == 0 {
+        return DestFlightParse::NeedMore;
+    }
+
+    let mut nst_record_len = 0usize;
+    if enc_record_count == 4
+        && s2c.len() >= off + 5
         && s2c[off] == TLS_REC_APPDATA
         && s2c[off + 1] == 0x03
         && s2c[off + 2] == 0x03
     {
-        let r6_len = 5 + u16::from_be_bytes([s2c[off + 3], s2c[off + 4]]) as usize;
-        if r6_len <= MAX_S2C_DEST_BYTES {
-            record_lens[6] = r6_len;
+        let r5_len = 5 + u16::from_be_bytes([s2c[off + 3], s2c[off + 4]]) as usize;
+        if (5 + 1 + AEAD_TAG_LEN..=MAX_NST_MIMIC_LEN).contains(&r5_len) {
+            nst_record_len = r5_len;
         }
     }
 
-    Ok(Some(DestServerFlight {
+    let flight = DestServerFlight {
         server_hello_hs: sh_hs.to_vec(),
         suite,
         share_group,
         share_data_offset,
-        record_lens,
-        coalesced: false,
-    }))
+        has_ccs,
+        enc_record_lens,
+        enc_record_count,
+        nst_record_len,
+    };
+
+    if enc_record_count == 4
+        || truncated_by_cap
+        || (enc_record_count == 1 && enc_record_lens[0] > 512)
+    {
+        DestFlightParse::Complete(flight)
+    } else {
+        DestFlightParse::Provisional(flight)
+    }
 }
 
 fn parse_dest_server_hello(hs: &[u8]) -> Option<(Tls13Suite, u16, usize, usize)> {
@@ -1084,36 +1180,77 @@ enum TlsReadEvent {
     Eof,
 }
 
-/// Cancel-safe TLS 1.3 server stream with explicit support for RFC 8446 ApplicationData,
+/// Read half of a split TLS 1.3 server stream with explicit support for RFC 8446 ApplicationData,
 /// KeyUpdate, and XTLS-Vision direct raw-TCP splice switch.
-struct Tls13ServerStream {
-    tcp: TcpStream,
+struct Tls13ServerReadHalf {
+    tcp: OwnedReadHalf,
     suite: Tls13Suite,
     read_secret: Zeroizing<Vec<u8>>,
     read_cipher: AeadCipher,
     read_iv: [u8; AEAD_NONCE_LEN],
     read_seq: u64,
-    write_secret: Zeroizing<Vec<u8>>,
-    write_cipher: AeadCipher,
-    write_iv: [u8; AEAD_NONCE_LEN],
-    write_seq: u64,
     key_updates: usize,
     useless_records: usize,
     raw_in: Vec<u8>,
     raw_in_pos: usize,
     read_direct: bool,
-    write_direct: bool,
+    write_direct_flag: Arc<AtomicBool>,
     eof: bool,
 }
 
-impl Drop for Tls13ServerStream {
+impl Drop for Tls13ServerReadHalf {
     fn drop(&mut self) {
         self.read_iv.zeroize();
+    }
+}
+
+/// Write half of a split TLS 1.3 server stream supporting concurrent full-duplex operation.
+struct Tls13ServerWriteHalf {
+    tcp: OwnedWriteHalf,
+    suite: Tls13Suite,
+    write_secret: Zeroizing<Vec<u8>>,
+    write_cipher: AeadCipher,
+    write_iv: [u8; AEAD_NONCE_LEN],
+    write_seq: u64,
+    write_direct_flag: Arc<AtomicBool>,
+}
+
+impl Drop for Tls13ServerWriteHalf {
+    fn drop(&mut self) {
         self.write_iv.zeroize();
     }
 }
 
+/// Cancel-safe TLS 1.3 server stream backed by independent read/write halves so bidirectional
+/// relays can run full-duplex without backpressure deadlocks.
+struct Tls13ServerStream {
+    rd: Tls13ServerReadHalf,
+    wr: Tls13ServerWriteHalf,
+}
+
 impl Tls13ServerStream {
+    fn into_split(self) -> (Tls13ServerReadHalf, Tls13ServerWriteHalf) {
+        (self.rd, self.wr)
+    }
+
+    async fn read_event(&mut self) -> io::Result<TlsReadEvent> {
+        self.rd.read_event().await
+    }
+
+    async fn send_key_update_reply(&mut self, stop: &CancellationToken) -> io::Result<()> {
+        self.wr.send_key_update_reply(stop).await
+    }
+
+    async fn write_app_data(&mut self, data: &[u8]) -> io::Result<()> {
+        self.wr.write_app_data(data).await
+    }
+
+    async fn send_close_notify(&mut self, stop: &CancellationToken) {
+        self.wr.send_close_notify(stop).await
+    }
+}
+
+impl Tls13ServerReadHalf {
     /// Cancel-safe TLS 1.3 read suitable for use inside `tokio::select!`.
     /// Buffers raw incoming bytes inside `self.raw_in` so dropping the future never loses
     /// partial record headers or ciphertext bytes, and consumes at most one TLS record per call
@@ -1251,7 +1388,7 @@ impl Tls13ServerStream {
                                         self.read_seq = 0;
 
                                         if plain[4] == 1 {
-                                            if self.write_direct {
+                                            if self.write_direct_flag.load(Ordering::Acquire) {
                                                 return Err(io::Error::new(
                                                     io::ErrorKind::InvalidData,
                                                     "TLS KeyUpdate requested after Vision direct switch",
@@ -1305,11 +1442,21 @@ impl Tls13ServerStream {
             self.raw_in.extend_from_slice(&tmp[..n]);
         }
     }
+}
+
+impl Tls13ServerWriteHalf {
+    fn is_write_direct(&self) -> bool {
+        self.write_direct_flag.load(Ordering::Acquire)
+    }
+
+    fn set_write_direct(&mut self) {
+        self.write_direct_flag.store(true, Ordering::Release);
+    }
 
     /// Send `KeyUpdate(update_not_requested = 0)` and rotate write traffic keys atomically
     /// with bounded timeout and cancellation (called outside `tokio::select!`).
     async fn send_key_update_reply(&mut self, stop: &CancellationToken) -> io::Result<()> {
-        if self.write_direct {
+        if self.is_write_direct() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "cannot send TLS KeyUpdate in Vision direct mode",
@@ -1360,7 +1507,7 @@ impl Tls13ServerStream {
         if data.is_empty() {
             return Ok(());
         }
-        if self.write_direct {
+        if self.is_write_direct() {
             self.tcp.write_all(data).await?;
             return self.tcp.flush().await;
         }
@@ -1384,7 +1531,7 @@ impl Tls13ServerStream {
             return;
         }
         let _ = cancel_or_timeout(CLOSE_NOTIFY_TIMEOUT, stop, async {
-            if !self.write_direct
+            if !self.is_write_direct()
                 && let Ok(rec) = seal_tls13_record(
                     &self.write_cipher,
                     &self.write_iv,
@@ -1631,16 +1778,21 @@ async fn run_cover_fallback_splice(
 
 /// Complete the REALITY TLS 1.3 server handshake (or transparently splice to `dest` on auth/flight failure).
 /// Releases `preauth_permit` before entering cover fallback so 60s fallbacks never starve pre-auth slots.
+#[allow(clippy::too_many_arguments)]
 async fn accept_reality_or_fallback(
     mut client: TcpStream,
-    cfg: &RealityServerConfig,
+    config: &RwLock<RealityServerConfig>,
     outbound: &Arc<dyn Outbound>,
     preauth_permit: OwnedSemaphorePermit,
     fallback_sem: &Arc<Semaphore>,
+    replay_cache: &Mutex<RealityReplayCache>,
     now_unix: u64,
     shutdown: CancellationToken,
 ) -> Result<Option<(Tls13ServerStream, OwnedSemaphorePermit)>> {
-    let dest_target = TargetAddr::parse_host_port(&cfg.dest)?;
+    let dest_target = {
+        let r = config.read().unwrap_or_else(|e| e.into_inner());
+        TargetAddr::parse_host_port(&r.dest)?
+    };
 
     // 1. Read initial client bytes / ClientHello BEFORE dialing cover `dest`, so empty TCP probes
     //    close immediately without amplifying outbound connections to `dest`.
@@ -1696,7 +1848,14 @@ async fn accept_reality_or_fallback(
             return Ok(None);
         }
     };
-    let auth = match authenticate_reality_client_hello(&mut parsed_ch, cfg, now_unix) {
+    let (auth_opt, replay_ttl, dest_target) = {
+        let r = config.read().unwrap_or_else(|e| e.into_inner());
+        let a = authenticate_reality_client_hello(&mut parsed_ch, &r, now_unix);
+        let ttl = reality_replay_ttl(r.max_time_diff_secs);
+        let dt = TargetAddr::parse_host_port(&r.dest).unwrap_or(dest_target);
+        (a, ttl, dt)
+    };
+    let auth = match auth_opt {
         Some(a) => a,
         None => {
             drop(preauth_permit);
@@ -1716,6 +1875,29 @@ async fn accept_reality_or_fallback(
         }
     };
 
+    // 2b. Reject replayed ClientHello session_ids atomically so captured handshakes cannot starve
+    //     `preauth_sem` or act as an active-probe oracle; replayed probes fall back to `dest`.
+    let is_fresh = {
+        let mut cache = replay_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.check_and_insert(parsed_ch.session_id, Instant::now(), replay_ttl)
+    };
+    if !is_fresh {
+        drop(preauth_permit);
+        if let Ok(_fb) = fallback_sem.clone().try_acquire_owned()
+            && let Some(dest) =
+                dial_dest_and_mirror(outbound, &dest_target, &raw_wire, &shutdown).await
+        {
+            Box::pin(run_cover_fallback_splice(
+                client,
+                dest,
+                Vec::new(),
+                shutdown,
+            ))
+            .await;
+        }
+        return Ok(None);
+    }
+
     // 3. Authenticated REALITY client: dial cover `dest` directly (without consuming `fallback_sem`)
     //    and mirror exact raw ClientHello bytes to it.
     let Some(mut dest) = dial_dest_and_mirror(outbound, &dest_target, &raw_wire, &shutdown).await
@@ -1724,27 +1906,44 @@ async fn accept_reality_or_fallback(
     };
 
     // 4. Read `dest`'s server flight into `s2c_saved` (up to 17 KiB) to mirror ServerHello + record lengths.
+    //    If `dest` sends 2-3 encrypted records (e.g. coalesced Cert+CV+Finished or split cert chain),
+    //    use a short inter-record quiescence window once >= 1 complete encrypted record has arrived
+    //    so handshakes complete promptly without stalling for the full 10s `HANDSHAKE_TIMEOUT`.
     let mut s2c_saved = Vec::with_capacity(4096);
     let mut tmp = vec![0u8; 4096];
     let flight_deadline = TokioInstant::now() + HANDSHAKE_TIMEOUT;
     let dest_flight = loop {
-        match try_parse_dest_flight(&s2c_saved) {
-            Ok(Some(flight)) => break Some(flight),
-            Ok(None) => {}
-            Err(()) => break None,
-        }
+        let (provisional, quiescence) = match try_parse_dest_flight(&s2c_saved) {
+            DestFlightParse::Complete(flight) => break Some(flight),
+            DestFlightParse::Provisional(flight) => {
+                let q = if flight.enc_record_count == 1 {
+                    DEST_FLIGHT_SINGLE_SMALL_QUIESCENCE
+                } else {
+                    DEST_FLIGHT_QUIESCENCE
+                };
+                (Some(flight), Some(q))
+            }
+            DestFlightParse::NeedMore => (None, None),
+            DestFlightParse::Invalid => break None,
+        };
         if s2c_saved.len() >= MAX_S2C_DEST_BYTES {
-            break None;
+            break provisional;
         }
         let want = tmp.len().min(MAX_S2C_DEST_BYTES - s2c_saved.len());
+        let step_deadline = match quiescence {
+            Some(q) => flight_deadline.min(TokioInstant::now() + q),
+            None => flight_deadline,
+        };
         let read_res = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return Ok(None),
-            r = tokio::time::timeout_at(flight_deadline, dest.read(&mut tmp[..want])) => r,
+            r = tokio::time::timeout_at(step_deadline, dest.read(&mut tmp[..want])) => r,
         };
         match read_res {
             Ok(Ok(n)) if n > 0 => s2c_saved.extend_from_slice(&tmp[..n]),
-            _ => break None,
+            Ok(Ok(_)) => break provisional,
+            Ok(Err(_)) => break None,
+            Err(_) => break provisional,
         }
     };
 
@@ -1918,28 +2117,29 @@ async fn accept_reality_or_fallback(
     let (srv_app_cipher, srv_app_iv) = derive_traffic_keys(suite, &srv_app_secret)?;
 
     // Assemble server wire flight (buffered into a single write flush).
-    let mut out_flight = Vec::with_capacity(flight.record_lens.iter().sum::<usize>().max(2048));
+    let est_cap = 5
+        + flight.server_hello_hs.len()
+        + usize::from(flight.has_ccs) * 6
+        + flight.enc_record_lens[..flight.enc_record_count]
+            .iter()
+            .sum::<usize>()
+        + flight.nst_record_len;
+    let mut out_flight = Vec::with_capacity(est_cap.max(2048));
     // Plaintext ServerHello record
     out_flight.push(TLS_REC_HANDSHAKE);
     out_flight.extend_from_slice(&[0x03, 0x03]);
     out_flight.extend_from_slice(&(flight.server_hello_hs.len() as u16).to_be_bytes());
     out_flight.extend_from_slice(&flight.server_hello_hs);
-    // Dummy ChangeCipherSpec (if dest sent CCS, or always for middlebox compatibility)
-    if flight.record_lens[1] != 0 {
+    // Dummy ChangeCipherSpec (if dest sent CCS)
+    if flight.has_ccs {
         out_flight.extend_from_slice(&[TLS_REC_CCS, 0x03, 0x03, 0x00, 0x01, 0x01]);
     }
 
     let mut srv_hs_seq = 0u64;
-    if flight.coalesced {
-        let mut combined =
-            Vec::with_capacity(ee_msg.len() + cert_msg.len() + cv_msg.len() + fin_msg.len());
-        combined.extend_from_slice(&ee_msg);
-        combined.extend_from_slice(&cert_msg);
-        combined.extend_from_slice(&cv_msg);
-        combined.extend_from_slice(&fin_msg);
-        let min_wire = 5 + combined.len() + 1 + AEAD_TAG_LEN;
-        let target_len = if (min_wire..=TLS_MAX_WIRE_RECORD).contains(&flight.record_lens[2]) {
-            flight.record_lens[2]
+    let mut emit_hs_record = |payload: &[u8], target_len: usize| -> Result<()> {
+        let min_wire = 5 + payload.len() + 1 + AEAD_TAG_LEN;
+        let eff_len = if (min_wire..=TLS_MAX_WIRE_RECORD).contains(&target_len) {
+            target_len
         } else {
             0
         };
@@ -1948,37 +2148,60 @@ async fn accept_reality_or_fallback(
             &srv_hs_iv,
             &mut srv_hs_seq,
             TLS_REC_HANDSHAKE,
-            &combined,
-            target_len,
+            payload,
+            eff_len,
         )?;
         out_flight.extend_from_slice(&rec);
-    } else {
-        for (msg, target_len) in [
-            (&ee_msg, flight.record_lens[2]),
-            (&cert_msg, flight.record_lens[3]),
-            (&cv_msg, flight.record_lens[4]),
-            (&fin_msg, flight.record_lens[5]),
-        ] {
-            let min_wire = 5 + msg.len() + 1 + AEAD_TAG_LEN;
-            let eff_len = if (min_wire..=TLS_MAX_WIRE_RECORD).contains(&target_len) {
-                target_len
+        Ok(())
+    };
+
+    match flight.enc_record_count {
+        1 => {
+            let mut combined =
+                Vec::with_capacity(ee_msg.len() + cert_msg.len() + cv_msg.len() + fin_msg.len());
+            combined.extend_from_slice(&ee_msg);
+            combined.extend_from_slice(&cert_msg);
+            combined.extend_from_slice(&cv_msg);
+            combined.extend_from_slice(&fin_msg);
+            emit_hs_record(&combined, flight.enc_record_lens[0])?;
+        }
+        2 => {
+            if flight.enc_record_lens[0] <= 512 {
+                emit_hs_record(&ee_msg, flight.enc_record_lens[0])?;
+                let mut rest = Vec::with_capacity(cert_msg.len() + cv_msg.len() + fin_msg.len());
+                rest.extend_from_slice(&cert_msg);
+                rest.extend_from_slice(&cv_msg);
+                rest.extend_from_slice(&fin_msg);
+                emit_hs_record(&rest, flight.enc_record_lens[1])?;
             } else {
-                0
-            };
-            let rec = seal_tls13_record(
-                &srv_hs_cipher,
-                &srv_hs_iv,
-                &mut srv_hs_seq,
-                TLS_REC_HANDSHAKE,
-                msg,
-                eff_len,
-            )?;
-            out_flight.extend_from_slice(&rec);
+                let mut first = Vec::with_capacity(ee_msg.len() + cert_msg.len());
+                first.extend_from_slice(&ee_msg);
+                first.extend_from_slice(&cert_msg);
+                emit_hs_record(&first, flight.enc_record_lens[0])?;
+                let mut second = Vec::with_capacity(cv_msg.len() + fin_msg.len());
+                second.extend_from_slice(&cv_msg);
+                second.extend_from_slice(&fin_msg);
+                emit_hs_record(&second, flight.enc_record_lens[1])?;
+            }
+        }
+        3 => {
+            emit_hs_record(&ee_msg, flight.enc_record_lens[0])?;
+            emit_hs_record(&cert_msg, flight.enc_record_lens[1])?;
+            let mut tail = Vec::with_capacity(cv_msg.len() + fin_msg.len());
+            tail.extend_from_slice(&cv_msg);
+            tail.extend_from_slice(&fin_msg);
+            emit_hs_record(&tail, flight.enc_record_lens[2])?;
+        }
+        _ => {
+            emit_hs_record(&ee_msg, flight.enc_record_lens[0])?;
+            emit_hs_record(&cert_msg, flight.enc_record_lens[1])?;
+            emit_hs_record(&cv_msg, flight.enc_record_lens[2])?;
+            emit_hs_record(&fin_msg, flight.enc_record_lens[3])?;
         }
     }
 
     let mut srv_app_seq = 0u64;
-    if (5 + 1 + AEAD_TAG_LEN..=TLS_MAX_WIRE_RECORD).contains(&flight.record_lens[6]) {
+    if (5 + 1 + AEAD_TAG_LEN..=MAX_NST_MIMIC_LEN).contains(&flight.nst_record_len) {
         // Mimic in-flight NewSessionTicket via an encrypted empty ApplicationData record.
         let nst_mimic = seal_tls13_record(
             &srv_app_cipher,
@@ -1986,7 +2209,7 @@ async fn accept_reality_or_fallback(
             &mut srv_app_seq,
             TLS_REC_APPDATA,
             &[],
-            flight.record_lens[6],
+            flight.nst_record_len,
         )?;
         out_flight.extend_from_slice(&nst_mimic);
     }
@@ -2044,25 +2267,34 @@ async fn accept_reality_or_fallback(
         break;
     }
 
+    let (tcp_rd, tcp_wr) = client.into_split();
+    let write_direct_flag = Arc::new(AtomicBool::new(false));
     Ok(Some((
         Tls13ServerStream {
-            tcp: client,
-            suite,
-            read_secret: cli_app_secret,
-            read_cipher: cli_app_cipher,
-            read_iv: cli_app_iv,
-            read_seq: 0,
-            write_secret: srv_app_secret,
-            write_cipher: srv_app_cipher,
-            write_iv: srv_app_iv,
-            write_seq: srv_app_seq,
-            key_updates: 0,
-            useless_records: 0,
-            raw_in: Vec::new(),
-            raw_in_pos: 0,
-            read_direct: false,
-            write_direct: false,
-            eof: false,
+            rd: Tls13ServerReadHalf {
+                tcp: tcp_rd,
+                suite,
+                read_secret: cli_app_secret,
+                read_cipher: cli_app_cipher,
+                read_iv: cli_app_iv,
+                read_seq: 0,
+                key_updates: 0,
+                useless_records: 0,
+                raw_in: Vec::new(),
+                raw_in_pos: 0,
+                read_direct: false,
+                write_direct_flag: Arc::clone(&write_direct_flag),
+                eof: false,
+            },
+            wr: Tls13ServerWriteHalf {
+                tcp: tcp_wr,
+                suite,
+                write_secret: srv_app_secret,
+                write_cipher: srv_app_cipher,
+                write_iv: srv_app_iv,
+                write_seq: srv_app_seq,
+                write_direct_flag,
+            },
         },
         preauth_permit,
     )))
@@ -2077,6 +2309,7 @@ pub struct PreparedRealityReload {
 pub struct RealityVlessServer {
     config: RwLock<RealityServerConfig>,
     reload_mu: Mutex<()>,
+    replay_cache: Mutex<RealityReplayCache>,
     guard: Arc<ServerClientGuard>,
     outbound: Arc<dyn Outbound>,
     conn_sem: Arc<Semaphore>,
@@ -2117,6 +2350,7 @@ impl RealityVlessServer {
         Ok(Arc::new(Self {
             config: RwLock::new(cfg),
             reload_mu: Mutex::new(()),
+            replay_cache: Mutex::new(RealityReplayCache::new()),
             guard,
             outbound,
             conn_sem: Arc::new(Semaphore::new(max_conns)),
@@ -2223,18 +2457,16 @@ impl RealityVlessServer {
             return Ok(());
         };
 
-        let cfg_snapshot = self
-            .config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        // Never clone `RealityServerConfig` (or its X25519 `private_key`) onto connection tasks;
+        // `accept_reality_or_fallback` reads live config synchronously under a brief read lock.
         let now_unix = (self.clock)();
         let Some((mut tls, preauth_permit)) = accept_reality_or_fallback(
             stream,
-            &cfg_snapshot,
+            &self.config,
             &self.outbound,
             preauth_permit,
             &self.fallback_sem,
+            &self.replay_cache,
             now_unix,
             shutdown.clone(),
         )
@@ -2243,16 +2475,15 @@ impl RealityVlessServer {
             return Ok(());
         };
 
-        // Read VLESS v0 header over decrypted TLS 1.3 stream.
+        // Read VLESS v0 header over decrypted TLS 1.3 stream against live `clients` & `allow_vision`.
         let mut hdr_buf = Vec::with_capacity(512);
         let hdr_deadline = TokioInstant::now() + HANDSHAKE_TIMEOUT;
         let parsed = loop {
-            match parse_vless_header_ex(
-                &hdr_buf,
-                &cfg_snapshot.clients,
-                cfg_snapshot.allow_vision,
-                true,
-            ) {
+            let parse_res = {
+                let r = self.config.read().unwrap_or_else(|e| e.into_inner());
+                parse_vless_header_ex(&hdr_buf, &r.clients, r.allow_vision, true)
+            };
+            match parse_res {
                 Ok(req) => break req,
                 Err(VlessParseError::NeedMoreData) => {
                     if hdr_buf.len() >= 1024 {
@@ -2307,15 +2538,19 @@ impl RealityVlessServer {
         match parsed.command {
             VLESS_CMD_TCP => {
                 let target = parsed.target.expect("TCP request must carry target");
+                let (acl, skip_dns_acl, resolve_opts) = {
+                    let r = self.config.read().unwrap_or_else(|e| e.into_inner());
+                    (r.acl, r.skip_dns_acl, r.resolve_opts.clone())
+                };
                 self.handle_vless_tcp(
                     tls,
                     target,
                     initial_payload,
                     parsed.flow.is_some(),
                     *parsed.client_uuid.as_bytes(),
-                    cfg_snapshot.acl,
-                    cfg_snapshot.skip_dns_acl,
-                    &cfg_snapshot.resolve_opts,
+                    acl,
+                    skip_dns_acl,
+                    resolve_opts,
                     &lease,
                     stop,
                 )
@@ -2323,7 +2558,16 @@ impl RealityVlessServer {
             }
             VLESS_CMD_UDP => {
                 let target = parsed.target.expect("UDP request must carry target");
-                if cfg_snapshot.reject_udp_443 && target.port() == 443 {
+                let (acl, skip_dns_acl, resolve_opts, reject_udp_443) = {
+                    let r = self.config.read().unwrap_or_else(|e| e.into_inner());
+                    (
+                        r.acl,
+                        r.skip_dns_acl,
+                        r.resolve_opts.clone(),
+                        r.reject_udp_443,
+                    )
+                };
+                if reject_udp_443 && target.port() == 443 {
                     let _ = cancel_or_timeout(
                         CLOSE_NOTIFY_TIMEOUT,
                         &stop,
@@ -2337,9 +2581,9 @@ impl RealityVlessServer {
                     tls,
                     target,
                     initial_payload,
-                    cfg_snapshot.acl,
-                    cfg_snapshot.skip_dns_acl,
-                    &cfg_snapshot.resolve_opts,
+                    acl,
+                    skip_dns_acl,
+                    resolve_opts,
                     &lease,
                     stop,
                 )
@@ -2351,10 +2595,6 @@ impl RealityVlessServer {
                     initial_payload,
                     parsed.flow.is_some(),
                     *parsed.client_uuid.as_bytes(),
-                    cfg_snapshot.acl,
-                    cfg_snapshot.skip_dns_acl,
-                    &cfg_snapshot.resolve_opts,
-                    cfg_snapshot.reject_udp_443,
                     &lease,
                     stop,
                 )
@@ -2374,14 +2614,14 @@ impl RealityVlessServer {
         client_uuid_bytes: [u8; 16],
         acl: DestinationAcl,
         skip_dns_acl: bool,
-        resolve_opts: &TargetResolveOptions,
+        resolve_opts: TargetResolveOptions,
         lease: &ClientLease,
         stop: CancellationToken,
     ) -> Result<()> {
         let mut initial_c2u_eof = false;
         // Defer-dial SNI/Host sniffing when the VLESS header arrived without piggybacked TLS/HTTP payload.
         if initial_payload.is_empty()
-            && crate::util::should_defer_dial_for_sniff(&target, resolve_opts)
+            && crate::util::should_defer_dial_for_sniff(&target, &resolve_opts)
         {
             let sniff_deadline = TokioInstant::now() + crate::util::SNIFF_DEFER_TIMEOUT;
             loop {
@@ -2448,7 +2688,7 @@ impl RealityVlessServer {
                     sniff_slice,
                     acl,
                     skip_dns_acl,
-                    resolve_opts,
+                    &resolve_opts,
                 ),
             ) => r,
         } {
@@ -2464,6 +2704,8 @@ impl RealityVlessServer {
                 return Ok(());
             }
         };
+        drop(sniff_buf);
+        drop(resolve_opts);
         let Some(upstream) =
             dial_tcp_targets(self.outbound.as_ref(), &targets, deadline, &stop).await
         else {
@@ -2478,21 +2720,31 @@ impl RealityVlessServer {
         };
 
         let (mut up_rd, mut up_wr) = tokio::io::split(upstream);
-        let mut vision = use_vision.then(|| VisionState::new_server(client_uuid_bytes));
-        let mut resp_hdr_sent = false;
+        let (mut tls_rd, mut tls_wr) = tls.into_split();
+        let vision =
+            use_vision.then(|| Arc::new(Mutex::new(VisionState::new_server(client_uuid_bytes))));
 
-        // Forward initial piggybacked uplink bytes.
+        // Forward initial piggybacked uplink bytes before starting concurrent full-duplex tasks.
         if !initial_payload.is_empty() {
-            let to_send = if let Some(ref mut v) = vision {
+            let to_send = if let Some(ref v_mu) = vision {
                 let mut unwrapped = Vec::new();
-                if v.unwrap_into(&initial_payload, &mut unwrapped).is_err() {
+                let unwrap_ok = {
+                    let mut v = v_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    if v.unwrap_into(&initial_payload, &mut unwrapped).is_err() {
+                        false
+                    } else {
+                        if v.recv_direct {
+                            tls_rd.read_direct = true;
+                        }
+                        if !unwrapped.is_empty() {
+                            v.filter_client_hello(&unwrapped);
+                        }
+                        true
+                    }
+                };
+                if !unwrap_ok {
+                    tls_wr.send_close_notify(&stop).await;
                     return Ok(());
-                }
-                if v.recv_direct {
-                    tls.read_direct = true;
-                }
-                if !unwrapped.is_empty() {
-                    v.filter_client_hello(&unwrapped);
                 }
                 unwrapped
             } else {
@@ -2507,157 +2759,254 @@ impl RealityVlessServer {
                     .await,
                     Some(Ok(()))
                 ) {
+                    tls_wr.send_close_notify(&stop).await;
                     return Ok(());
                 }
                 lease.record_activity(to_send.len() as u64, 0);
             }
         }
 
-        let idle = IdleTracker::new();
+        let idle = Arc::new(IdleTracker::new());
         idle.touch();
-        let mut up_buf = vec![0u8; 16_384];
-        let mut c2u_eof = initial_c2u_eof;
-        let mut u2c_eof = false;
-        if c2u_eof {
-            let _ = cancel_or_timeout(CLOSE_NOTIFY_TIMEOUT, &stop, up_wr.shutdown()).await;
-        }
+        let idle_mode = Arc::new(AtomicU8::new(if initial_c2u_eof {
+            RELAY_IDLE_HALF_CLOSED
+        } else {
+            RELAY_IDLE_ACTIVE
+        }));
+        let idle_notify = Arc::new(Notify::new());
+        let relay_cancel = stop.child_token();
+        let (ku_tx, mut ku_rx) = mpsc::channel::<()>(MAX_KEY_UPDATES);
 
-        while !(c2u_eof && u2c_eof) {
-            if stop.is_cancelled() {
-                break;
-            }
-            let active_idle = if c2u_eof || u2c_eof {
-                HALF_CLOSE_IDLE_TIMEOUT
-            } else {
-                TCP_RELAY_IDLE_TIMEOUT
-            };
-            let Some(wait_dur) = idle.remaining(active_idle) else {
-                break;
-            };
-
-            // Randomized select (no `biased;`) ensures fair full-duplex uplink/downlink progress
-            // even when multiple TLS records are already buffered in `tls.raw_in`.
-            tokio::select! {
-                _ = stop.cancelled() => break,
-                _ = tokio::time::sleep(wait_dur) => break,
-                c_res = tls.read_event(), if !c2u_eof => match c_res {
-                    Ok(TlsReadEvent::Eof) => {
-                        c2u_eof = true;
-                        idle.touch();
-                        if let Some(ref mut v) = vision {
-                            let mut rem_pre = Vec::new();
-                            if v.flush_eof_pre(&mut rem_pre) && !rem_pre.is_empty() {
-                                let _ = cancel_or_timeout(
-                                    RELAY_WRITE_TIMEOUT,
-                                    &stop,
-                                    async {
-                                        up_wr.write_all(&rem_pre).await?;
-                                        up_wr.flush().await
-                                    },
-                                )
-                                .await;
-                                lease.record_activity(rem_pre.len() as u64, 0);
+        let c2u_fut = {
+            let idle = Arc::clone(&idle);
+            let idle_mode = Arc::clone(&idle_mode);
+            let idle_notify = Arc::clone(&idle_notify);
+            let cancel = relay_cancel.clone();
+            let vision = vision.clone();
+            async move {
+                if initial_c2u_eof {
+                    if let Some(ref v_mu) = vision {
+                        let mut rem_pre = Vec::new();
+                        let flushed = {
+                            let mut v = v_mu.lock().unwrap_or_else(|e| e.into_inner());
+                            v.flush_eof_pre(&mut rem_pre)
+                        };
+                        if flushed && !rem_pre.is_empty() {
+                            let _ = cancel_or_timeout(RELAY_WRITE_TIMEOUT, &cancel, async {
+                                up_wr.write_all(&rem_pre).await?;
+                                up_wr.flush().await
+                            })
+                            .await;
+                            lease.record_activity(rem_pre.len() as u64, 0);
+                        }
+                    }
+                    let _ =
+                        cancel_or_timeout(CLOSE_NOTIFY_TIMEOUT, &cancel, up_wr.shutdown()).await;
+                    return;
+                }
+                loop {
+                    let c_res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        r = tls_rd.read_event() => r,
+                    };
+                    match c_res {
+                        Ok(TlsReadEvent::Eof) => {
+                            idle.touch();
+                            if let Some(ref v_mu) = vision {
+                                let mut rem_pre = Vec::new();
+                                let flushed = {
+                                    let mut v = v_mu.lock().unwrap_or_else(|e| e.into_inner());
+                                    v.flush_eof_pre(&mut rem_pre)
+                                };
+                                if flushed && !rem_pre.is_empty() {
+                                    let _ =
+                                        cancel_or_timeout(RELAY_WRITE_TIMEOUT, &cancel, async {
+                                            up_wr.write_all(&rem_pre).await?;
+                                            up_wr.flush().await
+                                        })
+                                        .await;
+                                    lease.record_activity(rem_pre.len() as u64, 0);
+                                }
+                            }
+                            let _ =
+                                cancel_or_timeout(CLOSE_NOTIFY_TIMEOUT, &cancel, up_wr.shutdown())
+                                    .await;
+                            idle_mode.store(RELAY_IDLE_HALF_CLOSED, Ordering::Release);
+                            idle_notify.notify_waiters();
+                            break;
+                        }
+                        Ok(TlsReadEvent::KeyUpdateRequested) => {
+                            idle.touch();
+                            if matches!(ku_tx.try_send(()), Err(mpsc::error::TrySendError::Full(_)))
+                            {
+                                cancel.cancel();
+                                break;
                             }
                         }
-                        let _ = cancel_or_timeout(CLOSE_NOTIFY_TIMEOUT, &stop, up_wr.shutdown()).await;
-                    }
-                    Ok(TlsReadEvent::KeyUpdateRequested) => {
-                        idle.touch();
-                        if tls.send_key_update_reply(&stop).await.is_err() {
+                        Ok(TlsReadEvent::Data(chunk)) => {
+                            idle.touch();
+                            let plain = if let Some(ref v_mu) = vision {
+                                let mut out = Vec::with_capacity(chunk.len());
+                                let ok = {
+                                    let mut v = v_mu.lock().unwrap_or_else(|e| e.into_inner());
+                                    if v.unwrap_into(&chunk, &mut out).is_err() {
+                                        false
+                                    } else {
+                                        if v.recv_direct {
+                                            tls_rd.read_direct = true;
+                                        }
+                                        if !out.is_empty() {
+                                            v.filter_client_hello(&out);
+                                        }
+                                        true
+                                    }
+                                };
+                                if !ok {
+                                    cancel.cancel();
+                                    break;
+                                }
+                                out
+                            } else {
+                                chunk
+                            };
+                            if !plain.is_empty() {
+                                if !matches!(
+                                    cancel_or_timeout(RELAY_WRITE_TIMEOUT, &cancel, async {
+                                        up_wr.write_all(&plain).await?;
+                                        up_wr.flush().await
+                                    })
+                                    .await,
+                                    Some(Ok(()))
+                                ) {
+                                    cancel.cancel();
+                                    break;
+                                }
+                                lease.record_activity(plain.len() as u64, 0);
+                            }
+                        }
+                        Err(_) => {
+                            cancel.cancel();
                             break;
                         }
                     }
-                    Ok(TlsReadEvent::Data(chunk)) => {
-                        idle.touch();
-                        let plain = if let Some(ref mut v) = vision {
-                            let mut out = Vec::with_capacity(chunk.len());
-                            if v.unwrap_into(&chunk, &mut out).is_err() {
-                                break;
-                            }
-                            if v.recv_direct {
-                                tls.read_direct = true;
-                            }
-                            if !out.is_empty() {
-                                v.filter_client_hello(&out);
-                            }
-                            out
-                        } else {
-                            chunk
-                        };
-                        if !plain.is_empty() {
-                            if !matches!(
-                                cancel_or_timeout(RELAY_WRITE_TIMEOUT, &stop, async {
-                                    up_wr.write_all(&plain).await?;
-                                    up_wr.flush().await
-                                })
-                                .await,
-                                Some(Ok(()))
-                            ) {
-                                break;
-                            }
-                            lease.record_activity(plain.len() as u64, 0);
-                        }
-                    }
-                    Err(_) => break,
-                },
-                u_res = up_rd.read(&mut up_buf), if !u2c_eof => match u_res {
-                    Ok(0) => {
-                        u2c_eof = true;
-                        idle.touch();
-                        if !resp_hdr_sent {
-                            let _ = cancel_or_timeout(
-                                CLOSE_NOTIFY_TIMEOUT,
-                                &stop,
-                                tls.write_app_data(&[0x00, 0x00]),
-                            )
-                            .await;
-                            resp_hdr_sent = true;
-                        }
-                        tls.send_close_notify(&stop).await;
-                    }
-                    Ok(n) => {
-                        idle.touch();
-                        let payload = &up_buf[..n];
-                        let mut to_write = Vec::with_capacity(n + 64);
-                        if !resp_hdr_sent {
-                            to_write.extend_from_slice(&[0x00, 0x00]);
-                            resp_hdr_sent = true;
-                        }
-                        if let Some(ref mut v) = vision {
-                            let mut wrapped = Vec::with_capacity(n + 32);
-                            if v.wrap(payload, true, &mut wrapped) {
-                                to_write.extend_from_slice(&wrapped);
-                            } else {
-                                to_write.extend_from_slice(payload);
-                            }
-                            let switch_now = std::mem::take(&mut v.tx_switch_direct);
-                            if !matches!(
-                                cancel_or_timeout(RELAY_WRITE_TIMEOUT, &stop, tls.write_app_data(&to_write)).await,
-                                Some(Ok(()))
-                            ) {
-                                break;
-                            }
-                            if switch_now {
-                                tls.write_direct = true;
-                            }
-                        } else {
-                            to_write.extend_from_slice(payload);
-                            if !matches!(
-                                cancel_or_timeout(RELAY_WRITE_TIMEOUT, &stop, tls.write_app_data(&to_write)).await,
-                                Some(Ok(()))
-                            ) {
-                                break;
-                            }
-                        }
-                        lease.record_activity(0, n as u64);
-                    }
-                    Err(_) => break,
                 }
             }
-        }
-        if !u2c_eof {
-            tls.send_close_notify(&stop).await;
-        }
+        };
+
+        let u2c_fut = {
+            let idle = Arc::clone(&idle);
+            let idle_mode = Arc::clone(&idle_mode);
+            let idle_notify = Arc::clone(&idle_notify);
+            let cancel = relay_cancel.clone();
+            let stop_close = stop.clone();
+            async move {
+                let mut up_buf = vec![0u8; 16_384];
+                let mut resp_hdr_sent = false;
+                let mut ku_closed = false;
+                let mut sent_close = false;
+                let mut write_broken = false;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        ku = ku_rx.recv(), if !ku_closed => match ku {
+                            Some(()) => {
+                                idle.touch();
+                                if tls_wr.send_key_update_reply(&cancel).await.is_err() {
+                                    write_broken = true;
+                                    cancel.cancel();
+                                    break;
+                                }
+                            }
+                            None => ku_closed = true,
+                        },
+                        u_res = up_rd.read(&mut up_buf) => match u_res {
+                            Ok(0) => {
+                                idle.touch();
+                                if !resp_hdr_sent {
+                                    let _ = cancel_or_timeout(
+                                        CLOSE_NOTIFY_TIMEOUT,
+                                        &stop_close,
+                                        tls_wr.write_app_data(&[0x00, 0x00]),
+                                    )
+                                    .await;
+                                }
+                                tls_wr.send_close_notify(&stop_close).await;
+                                sent_close = true;
+                                idle_mode.store(RELAY_IDLE_HALF_CLOSED, Ordering::Release);
+                                idle_notify.notify_waiters();
+                                break;
+                            }
+                            Ok(n) => {
+                                idle.touch();
+                                let payload = &up_buf[..n];
+                                let mut to_write = Vec::with_capacity(n + 64);
+                                if !resp_hdr_sent {
+                                    to_write.extend_from_slice(&[0x00, 0x00]);
+                                    resp_hdr_sent = true;
+                                }
+                                let switch_now = if let Some(ref v_mu) = vision {
+                                    let mut wrapped = Vec::with_capacity(n + 32);
+                                    let (did_wrap, sw) = {
+                                        let mut v = v_mu.lock().unwrap_or_else(|e| e.into_inner());
+                                        let did = v.wrap(payload, true, &mut wrapped);
+                                        let sw = std::mem::take(&mut v.tx_switch_direct);
+                                        (did, sw)
+                                    };
+                                    if did_wrap {
+                                        to_write.extend_from_slice(&wrapped);
+                                    } else {
+                                        to_write.extend_from_slice(payload);
+                                    }
+                                    sw
+                                } else {
+                                    to_write.extend_from_slice(payload);
+                                    false
+                                };
+                                if !matches!(
+                                    cancel_or_timeout(
+                                        RELAY_WRITE_TIMEOUT,
+                                        &cancel,
+                                        tls_wr.write_app_data(&to_write),
+                                    )
+                                    .await,
+                                    Some(Ok(()))
+                                ) {
+                                    write_broken = true;
+                                    cancel.cancel();
+                                    break;
+                                }
+                                if switch_now {
+                                    tls_wr.set_write_direct();
+                                }
+                                lease.record_activity(0, n as u64);
+                            }
+                            Err(_) => {
+                                cancel.cancel();
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !sent_close && !write_broken {
+                    tls_wr.send_close_notify(&stop_close).await;
+                }
+            }
+        };
+
+        let watchdog_stop = relay_cancel.child_token();
+        let watchdog = async {
+            wait_relay_idle(&idle, &idle_mode, &idle_notify, &watchdog_stop).await;
+            if !watchdog_stop.is_cancelled() {
+                relay_cancel.cancel();
+            }
+        };
+        let relay = async {
+            tokio::join!(c2u_fut, u2c_fut);
+            watchdog_stop.cancel();
+        };
+        tokio::join!(relay, watchdog);
         Ok(())
     }
 
@@ -2669,7 +3018,7 @@ impl RealityVlessServer {
         initial_payload: Vec<u8>,
         acl: DestinationAcl,
         skip_dns_acl: bool,
-        resolve_opts: &TargetResolveOptions,
+        resolve_opts: TargetResolveOptions,
         lease: &ClientLease,
         stop: CancellationToken,
     ) -> Result<()> {
@@ -2679,7 +3028,7 @@ impl RealityVlessServer {
             _ = stop.cancelled() => return Ok(()),
             r = timeout_at(
                 deadline,
-                resolve_and_check_targets_with_options(&target, None, acl, skip_dns_acl, resolve_opts),
+                resolve_and_check_targets_with_options(&target, None, acl, skip_dns_acl, &resolve_opts),
             ) => r,
         } {
             Ok(Ok(t)) => t,
@@ -2694,6 +3043,7 @@ impl RealityVlessServer {
                 return Ok(());
             }
         };
+        drop(resolve_opts);
         let Some((pkt_stream, resolved_target)) =
             dial_udp_targets(self.outbound.as_ref(), &targets, deadline, &stop).await
         else {
@@ -2830,26 +3180,23 @@ impl RealityVlessServer {
 
     /// VLESS Mux.Cool / XUDP (`0x03`) handler supporting up to `MUX_MAX_SUBS = 32` concurrent
     /// TCP and UDP sub-sessions over one REALITY TLS 1.3 connection (with optional XTLS-Vision framing).
-    #[allow(clippy::too_many_arguments)]
+    /// Runs full-duplex with split TLS read/write halves and bounded per-connection uplink/downlink byte budgets.
     async fn handle_vless_mux(
         &self,
         mut tls: Tls13ServerStream,
         initial_payload: Vec<u8>,
         use_vision: bool,
         client_uuid_bytes: [u8; 16],
-        acl: DestinationAcl,
-        skip_dns_acl: bool,
-        resolve_opts: &TargetResolveOptions,
-        reject_udp_443: bool,
         lease: &ClientLease,
         stop: CancellationToken,
     ) -> Result<()> {
-        const MUX_LOCAL_CTRL_CAP: usize = 128;
-        const MUX_SUB_CHAN_CAP: usize = 64;
         const MUX_TCP_COALESCE_SIZE: usize = 16 * 1024;
 
-        let mut vision = use_vision.then(|| VisionState::new_with_direct(client_uuid_bytes, false));
-        let mut acc = if let Some(ref mut v) = vision {
+        let mut vision_rx =
+            use_vision.then(|| VisionState::new_with_direct(client_uuid_bytes, false));
+        let mut vision_tx =
+            use_vision.then(|| VisionState::new_with_direct(client_uuid_bytes, false));
+        let mut acc = if let Some(ref mut v) = vision_rx {
             let mut unwrapped = Vec::with_capacity(initial_payload.len());
             if !initial_payload.is_empty()
                 && v.unwrap_into(&initial_payload, &mut unwrapped).is_err()
@@ -2866,426 +3213,745 @@ impl RealityVlessServer {
             initial_payload
         };
 
-        let (down_tx_raw, mut down_rx) = mpsc::channel::<Vec<u8>>(128);
-        let mut down_tx = Some(down_tx_raw);
-        let mut local_down: VecDeque<Vec<u8>> = VecDeque::new();
-        let mut subs: HashMap<u16, MuxSubHandle> = HashMap::new();
-        let mut resp_hdr_sent = false;
-        let mut uplink_eof = false;
-        let idle = IdleTracker::new();
+        let (mut tls_rd, mut tls_wr) = tls.into_split();
+        let uplink_budget = Arc::new(MuxByteBudget::new(MUX_MAX_UPLINK_QUEUED_BYTES));
+        let downlink_budget = Arc::new(MuxByteBudget::new(MUX_MAX_DOWNLINK_QUEUED_BYTES));
+        let (down_tx, mut down_rx) = mpsc::channel::<MuxDownFrame>(MUX_DOWN_CHAN_CAP);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Vec<u8>>(MUX_LOCAL_CTRL_CAP);
+        let (ku_tx, mut ku_rx) = mpsc::channel::<()>(MAX_KEY_UPDATES);
+        let idle = Arc::new(IdleTracker::new());
         idle.touch();
+        let idle_mode = Arc::new(AtomicU8::new(RELAY_IDLE_ACTIVE));
+        let idle_notify = Arc::new(Notify::new());
+        let relay_cancel = stop.child_token();
 
-        loop {
-            // Reap finished sub-sessions before checking MUX_MAX_SUBS on new frames.
-            subs.retain(|_, s| !s.task.is_finished());
+        let mux_reader = {
+            let idle = Arc::clone(&idle);
+            let idle_mode = Arc::clone(&idle_mode);
+            let idle_notify = Arc::clone(&idle_notify);
+            let cancel = relay_cancel.clone();
+            let uplink_budget = Arc::clone(&uplink_budget);
+            let downlink_budget = Arc::clone(&downlink_budget);
+            async move {
+                let mut local_ctrl: VecDeque<Vec<u8>> = VecDeque::new();
+                let mut subs: HashMap<u16, MuxSubHandle> = HashMap::new();
+                let mut uplink_eof = false;
 
-            // Parse complete Mux.Cool frames from `acc` without ever blocking on sub-session channels.
-            // Coalesce consecutive TCP uplink payloads per `sub_id` into <= 16 KiB chunks so a burst
-            // of small frames in a single TLS record never overflows the per-sub channel.
-            let mut parse_err = false;
-            let mut pending_tcp_data: HashMap<u16, Vec<Vec<u8>>> = HashMap::new();
-            let mut pending_tcp_end: HashSet<u16> = HashSet::new();
-            let mut paused_for_ctrl = false;
+                loop {
+                    // Reap finished sub-sessions before checking MUX_MAX_SUBS on new frames.
+                    subs.retain(|_, s| !s.task.is_finished());
 
-            let push_tcp_coalesced =
-                |map: &mut HashMap<u16, Vec<Vec<u8>>>, sid: u16, data: Vec<u8>| {
-                    let chunks = map.entry(sid).or_default();
-                    if data.len() <= MUX_TCP_COALESCE_SIZE
-                        && chunks
-                            .last()
-                            .is_none_or(|last| last.len() >= MUX_TCP_COALESCE_SIZE)
-                    {
-                        chunks.push(data);
-                    } else {
-                        let mut rem = data.as_slice();
-                        if let Some(last) = chunks.last_mut()
-                            && last.len() < MUX_TCP_COALESCE_SIZE
-                        {
-                            let take = (MUX_TCP_COALESCE_SIZE - last.len()).min(rem.len());
-                            last.extend_from_slice(&rem[..take]);
-                            rem = &rem[take..];
-                        }
-                        while !rem.is_empty() {
-                            let take = MUX_TCP_COALESCE_SIZE.min(rem.len());
-                            chunks.push(rem[..take].to_vec());
-                            rem = &rem[take..];
-                        }
-                    }
-                };
+                    // Parse complete Mux.Cool frames from `acc` without ever blocking on sub-session channels.
+                    // Coalesce consecutive TCP uplink payloads per `sub_id` into <= 16 KiB chunks so a burst
+                    // of small frames in a single TLS record never overflows the per-sub channel.
+                    let mut parse_err = false;
+                    let mut pending_tcp_data: HashMap<u16, Vec<Vec<u8>>> = HashMap::new();
+                    let mut pending_tcp_end: HashSet<u16> = HashSet::new();
+                    let mut paused_for_ctrl = false;
 
-            while let Some(res) = try_pop_mux_frame(&mut acc) {
-                let Ok(frame) = res else {
-                    parse_err = true;
-                    break;
-                };
-                idle.touch();
-                match frame.status {
-                    MUX_STATUS_KEEPALIVE => {}
-                    MUX_STATUS_NEW => {
-                        let Some((net, target)) = frame.target else {
-                            local_down.push_back(encode_mux_end(frame.sub_id, true));
-                            if local_down.len() >= MUX_LOCAL_CTRL_CAP {
-                                paused_for_ctrl = true;
-                                break;
-                            }
-                            continue;
-                        };
-                        if subs.contains_key(&frame.sub_id)
-                            || subs.len() >= MUX_MAX_SUBS
-                            || (net == MUX_NET_UDP && reject_udp_443 && target.port() == 443)
-                        {
-                            local_down.push_back(encode_mux_end(frame.sub_id, true));
-                            if local_down.len() >= MUX_LOCAL_CTRL_CAP {
-                                paused_for_ctrl = true;
-                                break;
-                            }
-                            continue;
-                        }
-                        let Some(dtx) = down_tx.clone() else {
-                            continue;
-                        };
-                        let (sub_tx, sub_rx) = mpsc::channel::<MuxSubMsg>(MUX_SUB_CHAN_CAP);
-                        let sub_cancel = stop.child_token();
-                        let outbound = Arc::clone(&self.outbound);
-                        let sid = frame.sub_id;
-                        let is_udp = net == MUX_NET_UDP;
-                        let sub_stop = sub_cancel.clone();
-                        let sub_resolve_opts = resolve_opts.clone();
-                        let initial_sniff_data = if !is_udp {
-                            frame.data.as_ref().filter(|d| !d.is_empty()).cloned()
-                        } else {
-                            None
-                        };
-                        if let Some(data) = frame.data
-                            && !data.is_empty()
-                        {
-                            if is_udp {
-                                lease.record_activity(data.len() as u64, 0);
-                                let _ = sub_tx.try_send(MuxSubMsg {
-                                    data,
-                                    target_override: None,
-                                });
-                            } else {
-                                push_tcp_coalesced(&mut pending_tcp_data, sid, data);
-                            }
-                        }
-                        let handle = tokio::spawn(async move {
-                            run_mux_subsession(
-                                sid,
-                                is_udp,
-                                target,
-                                initial_sniff_data,
-                                acl,
-                                skip_dns_acl,
-                                sub_resolve_opts,
-                                reject_udp_443,
-                                outbound,
-                                sub_rx,
-                                dtx,
-                                sub_stop,
-                            )
-                            .await;
-                        });
-                        subs.insert(
-                            frame.sub_id,
-                            MuxSubHandle {
-                                tx: Some(sub_tx),
-                                cancel: sub_cancel,
-                                task: handle,
-                                is_udp,
-                                half_closed: false,
-                            },
-                        );
-                    }
-                    MUX_STATUS_KEEP => {
-                        if let Some(data) = frame.data
-                            && !data.is_empty()
-                        {
-                            let mut overflowed = false;
-                            if let Some(sub) = subs.get(&frame.sub_id)
-                                && !sub.half_closed
-                                && let Some(ref tx) = sub.tx
+                    let push_tcp_coalesced =
+                        |map: &mut HashMap<u16, Vec<Vec<u8>>>, sid: u16, data: Vec<u8>| {
+                            let chunks = map.entry(sid).or_default();
+                            if data.len() <= MUX_TCP_COALESCE_SIZE
+                                && chunks
+                                    .last()
+                                    .is_none_or(|last| last.len() >= MUX_TCP_COALESCE_SIZE)
                             {
-                                if sub.is_udp {
-                                    let target_override = if frame.has_meta_target {
-                                        match frame.target {
-                                            Some((MUX_NET_UDP, dst))
-                                                if !(reject_udp_443 && dst.port() == 443) =>
-                                            {
-                                                Some(dst)
-                                            }
-                                            _ => continue,
+                                chunks.push(data);
+                            } else {
+                                let mut rem = data.as_slice();
+                                if let Some(last) = chunks.last_mut()
+                                    && last.len() < MUX_TCP_COALESCE_SIZE
+                                {
+                                    let take = (MUX_TCP_COALESCE_SIZE - last.len()).min(rem.len());
+                                    last.extend_from_slice(&rem[..take]);
+                                    rem = &rem[take..];
+                                }
+                                while !rem.is_empty() {
+                                    let take = MUX_TCP_COALESCE_SIZE.min(rem.len());
+                                    chunks.push(rem[..take].to_vec());
+                                    rem = &rem[take..];
+                                }
+                            }
+                        };
+
+                    while let Some(res) = try_pop_mux_frame(&mut acc) {
+                        let Ok(frame) = res else {
+                            parse_err = true;
+                            break;
+                        };
+                        idle.touch();
+                        match frame.status {
+                            MUX_STATUS_KEEPALIVE => {}
+                            MUX_STATUS_NEW => {
+                                let Some((net, target)) = frame.target else {
+                                    local_ctrl.push_back(encode_mux_end(frame.sub_id, true));
+                                    if local_ctrl.len() >= MUX_LOCAL_CTRL_CAP {
+                                        paused_for_ctrl = true;
+                                        break;
+                                    }
+                                    continue;
+                                };
+                                let is_udp = net == MUX_NET_UDP;
+                                if subs.len() >= MUX_MAX_SUBS
+                                    || subs
+                                        .get(&frame.sub_id)
+                                        .is_some_and(|s| s.task.is_finished())
+                                    || (is_udp
+                                        && subs.values().filter(|s| s.is_udp).count()
+                                            >= MUX_MAX_UDP_SUBS)
+                                {
+                                    subs.retain(|sid, s| {
+                                        let alive = !s.task.is_finished();
+                                        if !alive {
+                                            pending_tcp_data.remove(sid);
+                                            pending_tcp_end.remove(sid);
                                         }
+                                        alive
+                                    });
+                                }
+                                let (acl, skip_dns_acl, sub_resolve_opts, reject_udp_443) = {
+                                    let r = self.config.read().unwrap_or_else(|e| e.into_inner());
+                                    (
+                                        r.acl,
+                                        r.skip_dns_acl,
+                                        r.resolve_opts.clone(),
+                                        r.reject_udp_443,
+                                    )
+                                };
+                                let udp_count = subs.values().filter(|s| s.is_udp).count();
+                                if subs.contains_key(&frame.sub_id)
+                                    || subs.len() >= MUX_MAX_SUBS
+                                    || (is_udp && udp_count >= MUX_MAX_UDP_SUBS)
+                                    || (is_udp && reject_udp_443 && target.port() == 443)
+                                {
+                                    local_ctrl.push_back(encode_mux_end(frame.sub_id, true));
+                                    if local_ctrl.len() >= MUX_LOCAL_CTRL_CAP {
+                                        paused_for_ctrl = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                let initial_udp_msg = if is_udp {
+                                    if let Some(data) = frame.data.as_ref()
+                                        && !data.is_empty()
+                                    {
+                                        let Some(permit) = uplink_budget.try_acquire(data.len())
+                                        else {
+                                            local_ctrl
+                                                .push_back(encode_mux_end(frame.sub_id, true));
+                                            if local_ctrl.len() >= MUX_LOCAL_CTRL_CAP {
+                                                paused_for_ctrl = true;
+                                                break;
+                                            }
+                                            continue;
+                                        };
+                                        Some((data.clone(), permit))
                                     } else {
                                         None
-                                    };
-                                    let dlen = data.len() as u64;
-                                    match tx.try_send(MuxSubMsg {
-                                        data,
-                                        target_override,
-                                    }) {
-                                        Ok(()) => lease.record_activity(dlen, 0),
-                                        Err(mpsc::error::TrySendError::Full(_)) => {
-                                            overflowed = true;
-                                        }
-                                        Err(mpsc::error::TrySendError::Closed(_)) => {}
                                     }
                                 } else {
-                                    push_tcp_coalesced(&mut pending_tcp_data, frame.sub_id, data);
-                                }
-                            }
-                            if overflowed && let Some(sub) = subs.remove(&frame.sub_id) {
-                                sub.cancel.cancel();
-                                sub.task.abort();
-                                local_down.push_back(encode_mux_end(frame.sub_id, true));
-                                if local_down.len() >= MUX_LOCAL_CTRL_CAP {
-                                    paused_for_ctrl = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    MUX_STATUS_END => {
-                        if (frame.option & MUX_OPT_ERROR) != 0 {
-                            pending_tcp_data.remove(&frame.sub_id);
-                            pending_tcp_end.remove(&frame.sub_id);
-                            if let Some(sub) = subs.remove(&frame.sub_id) {
-                                sub.cancel.cancel();
-                                sub.task.abort();
-                            }
-                        } else if let Some(sub) = subs.get_mut(&frame.sub_id) {
-                            let mut overflowed = false;
-                            if !sub.half_closed
-                                && let Some(ref tx) = sub.tx
-                                && let Some(data) = frame.data
-                                && !data.is_empty()
-                            {
-                                if sub.is_udp {
-                                    let dlen = data.len() as u64;
-                                    match tx.try_send(MuxSubMsg {
-                                        data,
-                                        target_override: None,
-                                    }) {
-                                        Ok(()) => lease.record_activity(dlen, 0),
-                                        Err(mpsc::error::TrySendError::Full(_)) => {
-                                            overflowed = true;
-                                        }
-                                        Err(mpsc::error::TrySendError::Closed(_)) => {}
-                                    }
-                                } else {
-                                    push_tcp_coalesced(&mut pending_tcp_data, frame.sub_id, data);
-                                }
-                            }
-                            sub.half_closed = true;
-                            if sub.is_udp {
-                                // Drop tx immediately for UDP clean half-close (data already sent above).
-                                sub.tx = None;
-                            } else {
-                                // Defer dropping `sub.tx` until coalesced TCP chunks flush below.
-                                pending_tcp_end.insert(frame.sub_id);
-                            }
-                            if overflowed && let Some(sub) = subs.remove(&frame.sub_id) {
+                                    None
+                                };
+
+                                pending_tcp_data.remove(&frame.sub_id);
                                 pending_tcp_end.remove(&frame.sub_id);
-                                sub.cancel.cancel();
-                                sub.task.abort();
-                                local_down.push_back(encode_mux_end(frame.sub_id, true));
-                                if local_down.len() >= MUX_LOCAL_CTRL_CAP {
-                                    paused_for_ctrl = true;
-                                    break;
+                                let (sub_tx, sub_rx) = mpsc::channel::<MuxSubMsg>(MUX_SUB_CHAN_CAP);
+                                let sub_cancel = cancel.child_token();
+                                let outbound = Arc::clone(&self.outbound);
+                                let dtx = down_tx.clone();
+                                let dbudget = Arc::clone(&downlink_budget);
+                                let sid = frame.sub_id;
+                                let sub_stop = sub_cancel.clone();
+                                let initial_sniff_data = if !is_udp {
+                                    frame
+                                        .data
+                                        .as_ref()
+                                        .filter(|d| !d.is_empty())
+                                        .map(|d| d[..d.len().min(MUX_MAX_SNIFF_BYTES)].to_vec())
+                                } else {
+                                    None
+                                };
+                                if let Some((data, permit)) = initial_udp_msg {
+                                    let dlen = data.len() as u64;
+                                    if sub_tx
+                                        .try_send(MuxSubMsg {
+                                            data,
+                                            target_override: None,
+                                            _permit: permit,
+                                        })
+                                        .is_ok()
+                                    {
+                                        lease.record_activity(dlen, 0);
+                                    }
+                                } else if !is_udp
+                                    && let Some(data) = frame.data
+                                    && !data.is_empty()
+                                {
+                                    push_tcp_coalesced(&mut pending_tcp_data, sid, data);
                                 }
+                                let handle = tokio::spawn(async move {
+                                    run_mux_subsession(
+                                        sid,
+                                        is_udp,
+                                        target,
+                                        initial_sniff_data,
+                                        acl,
+                                        skip_dns_acl,
+                                        sub_resolve_opts,
+                                        reject_udp_443,
+                                        outbound,
+                                        sub_rx,
+                                        dtx,
+                                        dbudget,
+                                        sub_stop,
+                                    )
+                                    .await;
+                                });
+                                subs.insert(
+                                    frame.sub_id,
+                                    MuxSubHandle {
+                                        tx: Some(sub_tx),
+                                        cancel: sub_cancel,
+                                        task: handle,
+                                        is_udp,
+                                        half_closed: false,
+                                    },
+                                );
+                            }
+                            MUX_STATUS_KEEP => {
+                                if let Some(data) = frame.data
+                                    && !data.is_empty()
+                                {
+                                    let mut overflowed = false;
+                                    if let Some(sub) = subs.get(&frame.sub_id)
+                                        && !sub.half_closed
+                                        && let Some(ref tx) = sub.tx
+                                    {
+                                        if sub.is_udp {
+                                            let reject_udp_443 = self
+                                                .config
+                                                .read()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .reject_udp_443;
+                                            let target_override = if frame.has_meta_target {
+                                                match frame.target {
+                                                    Some((MUX_NET_UDP, dst))
+                                                        if !(reject_udp_443
+                                                            && dst.port() == 443) =>
+                                                    {
+                                                        Some(dst)
+                                                    }
+                                                    _ => continue,
+                                                }
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(permit) =
+                                                uplink_budget.try_acquire(data.len())
+                                            {
+                                                let dlen = data.len() as u64;
+                                                match tx.try_send(MuxSubMsg {
+                                                    data,
+                                                    target_override,
+                                                    _permit: permit,
+                                                }) {
+                                                    Ok(()) => lease.record_activity(dlen, 0),
+                                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                                        overflowed = true;
+                                                    }
+                                                    Err(mpsc::error::TrySendError::Closed(_)) => {}
+                                                }
+                                            } else {
+                                                overflowed = true;
+                                            }
+                                        } else {
+                                            push_tcp_coalesced(
+                                                &mut pending_tcp_data,
+                                                frame.sub_id,
+                                                data,
+                                            );
+                                        }
+                                    }
+                                    if overflowed && let Some(sub) = subs.remove(&frame.sub_id) {
+                                        sub.cancel.cancel();
+                                        sub.task.abort();
+                                        local_ctrl.push_back(encode_mux_end(frame.sub_id, true));
+                                        if local_ctrl.len() >= MUX_LOCAL_CTRL_CAP {
+                                            paused_for_ctrl = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            MUX_STATUS_END => {
+                                if (frame.option & MUX_OPT_ERROR) != 0 {
+                                    pending_tcp_data.remove(&frame.sub_id);
+                                    pending_tcp_end.remove(&frame.sub_id);
+                                    if let Some(sub) = subs.remove(&frame.sub_id) {
+                                        sub.cancel.cancel();
+                                        sub.task.abort();
+                                    }
+                                } else if let Some(sub) = subs.get_mut(&frame.sub_id) {
+                                    let mut overflowed = false;
+                                    if !sub.half_closed
+                                        && let Some(ref tx) = sub.tx
+                                        && let Some(data) = frame.data
+                                        && !data.is_empty()
+                                    {
+                                        if sub.is_udp {
+                                            if let Some(permit) =
+                                                uplink_budget.try_acquire(data.len())
+                                            {
+                                                let dlen = data.len() as u64;
+                                                match tx.try_send(MuxSubMsg {
+                                                    data,
+                                                    target_override: None,
+                                                    _permit: permit,
+                                                }) {
+                                                    Ok(()) => lease.record_activity(dlen, 0),
+                                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                                        overflowed = true;
+                                                    }
+                                                    Err(mpsc::error::TrySendError::Closed(_)) => {}
+                                                }
+                                            } else {
+                                                overflowed = true;
+                                            }
+                                        } else {
+                                            push_tcp_coalesced(
+                                                &mut pending_tcp_data,
+                                                frame.sub_id,
+                                                data,
+                                            );
+                                        }
+                                    }
+                                    sub.half_closed = true;
+                                    if sub.is_udp {
+                                        // Drop tx immediately for UDP clean half-close (data already sent above).
+                                        sub.tx = None;
+                                    } else {
+                                        // Defer dropping `sub.tx` until coalesced TCP chunks flush below.
+                                        pending_tcp_end.insert(frame.sub_id);
+                                    }
+                                    if overflowed && let Some(sub) = subs.remove(&frame.sub_id) {
+                                        pending_tcp_end.remove(&frame.sub_id);
+                                        sub.cancel.cancel();
+                                        sub.task.abort();
+                                        local_ctrl.push_back(encode_mux_end(frame.sub_id, true));
+                                        if local_ctrl.len() >= MUX_LOCAL_CTRL_CAP {
+                                            paused_for_ctrl = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {
+                                parse_err = true;
+                                break;
                             }
                         }
                     }
-                    _ => {
-                        parse_err = true;
+
+                    // Flush coalesced TCP uplink chunks into sub-session channels under `uplink_budget`.
+                    for (sid, chunks) in pending_tcp_data {
+                        let mut overflowed = false;
+                        if let Some(sub) = subs.get(&sid)
+                            && !sub.is_udp
+                            && let Some(ref tx) = sub.tx
+                        {
+                            for chunk in chunks {
+                                let Some(permit) = uplink_budget.try_acquire(chunk.len()) else {
+                                    overflowed = true;
+                                    break;
+                                };
+                                let dlen = chunk.len() as u64;
+                                match tx.try_send(MuxSubMsg {
+                                    data: chunk,
+                                    target_override: None,
+                                    _permit: permit,
+                                }) {
+                                    Ok(()) => lease.record_activity(dlen, 0),
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        overflowed = true;
+                                        break;
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                }
+                            }
+                        }
+                        if overflowed && let Some(sub) = subs.remove(&sid) {
+                            pending_tcp_end.remove(&sid);
+                            sub.cancel.cancel();
+                            sub.task.abort();
+                            local_ctrl.push_back(encode_mux_end(sid, true));
+                        }
+                    }
+                    for sid in pending_tcp_end {
+                        if let Some(sub) = subs.get_mut(&sid)
+                            && sub.half_closed
+                            && !sub.is_udp
+                        {
+                            sub.tx = None;
+                        }
+                    }
+
+                    // Forward locally generated `MUX_STATUS_END` frames to the concurrent writer task
+                    // via the prioritized `ctrl_tx` channel so they are never dropped when `down_tx` is full.
+                    let mut write_failed = false;
+                    while let Some(pkt) = local_ctrl.pop_front() {
+                        idle.touch();
+                        let sent = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => false,
+                            r = timeout(RELAY_WRITE_TIMEOUT, ctrl_tx.send(pkt)) => matches!(r, Ok(Ok(()))),
+                        };
+                        if !sent {
+                            write_failed = true;
+                            break;
+                        }
+                    }
+                    if write_failed || parse_err {
+                        cancel.cancel();
                         break;
                     }
-                }
-            }
+                    if paused_for_ctrl {
+                        continue;
+                    }
+                    if uplink_eof {
+                        // Defer uplink half-close until AFTER any buffered bytes (including
+                        // `< 21`-byte `VisionState::flush_eof_pre` frames) have been dispatched.
+                        for sub in subs.values_mut() {
+                            sub.tx = None;
+                        }
+                        break;
+                    }
 
-            // Flush coalesced TCP uplink chunks into sub-session channels.
-            for (sid, chunks) in pending_tcp_data {
-                let mut overflowed = false;
-                if let Some(sub) = subs.get(&sid)
-                    && let Some(ref tx) = sub.tx
-                {
-                    for chunk in chunks {
-                        let dlen = chunk.len() as u64;
-                        match tx.try_send(MuxSubMsg {
-                            data: chunk,
-                            target_override: None,
-                        }) {
-                            Ok(()) => lease.record_activity(dlen, 0),
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                overflowed = true;
+                    let c_res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        r = tls_rd.read_event() => r,
+                    };
+                    match c_res {
+                        Ok(TlsReadEvent::Eof) => {
+                            if let Some(ref mut v) = vision_rx {
+                                let _ = v.flush_eof_pre(&mut acc);
+                            }
+                            uplink_eof = true;
+                            idle.touch();
+                        }
+                        Ok(TlsReadEvent::KeyUpdateRequested) => {
+                            idle.touch();
+                            if matches!(ku_tx.try_send(()), Err(mpsc::error::TrySendError::Full(_)))
+                            {
+                                cancel.cancel();
                                 break;
                             }
-                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                        Ok(TlsReadEvent::Data(chunk)) => {
+                            if let Some(ref mut v) = vision_rx {
+                                let mut unwrapped = Vec::with_capacity(chunk.len());
+                                if v.unwrap_into(&chunk, &mut unwrapped).is_err() {
+                                    cancel.cancel();
+                                    break;
+                                }
+                                if acc.len().saturating_add(unwrapped.len()) > 256 * 1024 {
+                                    cancel.cancel();
+                                    break;
+                                }
+                                acc.extend_from_slice(&unwrapped);
+                            } else {
+                                if acc.len().saturating_add(chunk.len()) > 256 * 1024 {
+                                    cancel.cancel();
+                                    break;
+                                }
+                                acc.extend_from_slice(&chunk);
+                            }
+                            idle.touch();
+                        }
+                        Err(_) => {
+                            cancel.cancel();
+                            break;
                         }
                     }
                 }
-                if overflowed && let Some(sub) = subs.remove(&sid) {
-                    pending_tcp_end.remove(&sid);
+
+                // Release reader's channel clones so `mux_writer` terminates once all subs finish.
+                drop(down_tx);
+                drop(ctrl_tx);
+                drop(ku_tx);
+
+                if uplink_eof && !cancel.is_cancelled() {
+                    subs.retain(|_, s| !s.task.is_finished());
+                    if !subs.is_empty() {
+                        let has_tcp_sub = subs.values().any(|s| !s.is_udp);
+                        idle_mode.store(
+                            if has_tcp_sub {
+                                RELAY_IDLE_HALF_CLOSED
+                            } else {
+                                RELAY_IDLE_UDP_GRACE
+                            },
+                            Ordering::Release,
+                        );
+                        idle_notify.notify_waiters();
+                        for sub in subs.values_mut() {
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => break,
+                                _ = &mut sub.task => {}
+                            }
+                        }
+                    }
+                }
+
+                for (_, sub) in subs {
                     sub.cancel.cancel();
                     sub.task.abort();
-                    local_down.push_back(encode_mux_end(sid, true));
                 }
             }
-            for sid in pending_tcp_end {
-                if let Some(sub) = subs.get_mut(&sid)
-                    && sub.half_closed
-                    && !sub.is_udp
-                {
-                    sub.tx = None;
-                }
-            }
+        };
 
-            // Drain locally generated control frames (`MUX_STATUS_END`) directly to `tls`
-            // ahead of `down_rx`, so `MUX_STATUS_END` is NEVER silently dropped when `down_tx` is full!
-            let mut write_failed = false;
-            while let Some(pkt) = local_down.pop_front() {
-                idle.touch();
-                if !write_mux_down_frame(&mut tls, &mut vision, &mut resp_hdr_sent, &pkt, &stop)
-                    .await
-                {
-                    write_failed = true;
-                    break;
-                }
-                lease.record_activity(0, pkt.len() as u64);
-            }
-            if write_failed || parse_err {
-                break;
-            }
-            if paused_for_ctrl {
-                continue;
-            }
-            if uplink_eof && down_tx.is_some() {
-                // Defer uplink half-close and `down_tx` drop until AFTER any buffered bytes
-                // (including `< 21`-byte `VisionState::flush_eof_pre` frames) have been parsed
-                // and dispatched to sub-sessions.
-                for sub in subs.values_mut() {
-                    sub.tx = None;
-                }
-                down_tx = None;
-            }
+        let mux_writer = {
+            let idle = Arc::clone(&idle);
+            let cancel = relay_cancel.clone();
+            let stop_close = stop.clone();
+            async move {
+                let mut resp_hdr_sent = false;
+                let mut ku_closed = false;
+                let mut ctrl_closed = false;
+                let mut down_closed = false;
+                let mut write_broken = false;
 
-            // Reap finished sub-sessions.
-            subs.retain(|_, s| !s.task.is_finished());
+                while !(ctrl_closed && down_closed) {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        res = ku_rx.recv(), if !ku_closed => match res {
+                            Some(()) => {
+                                idle.touch();
+                                if tls_wr.send_key_update_reply(&cancel).await.is_err() {
+                                    write_broken = true;
+                                    cancel.cancel();
+                                    break;
+                                }
+                            }
+                            None => ku_closed = true,
+                        },
+                        res = ctrl_rx.recv(), if !ctrl_closed => match res {
+                            Some(pkt) => {
+                                idle.touch();
+                                if !write_mux_down_frame(
+                                    &mut tls_wr,
+                                    &mut vision_tx,
+                                    &mut resp_hdr_sent,
+                                    &pkt,
+                                    &cancel,
+                                )
+                                .await
+                                {
+                                    write_broken = true;
+                                    cancel.cancel();
+                                    break;
+                                }
+                                lease.record_activity(0, pkt.len() as u64);
+                            }
+                            None => ctrl_closed = true,
+                        },
+                        res = down_rx.recv(), if !down_closed => match res {
+                            Some(frame) => {
+                                idle.touch();
+                                let n = frame.data.len() as u64;
+                                if !write_mux_down_frame(
+                                    &mut tls_wr,
+                                    &mut vision_tx,
+                                    &mut resp_hdr_sent,
+                                    &frame.data,
+                                    &cancel,
+                                )
+                                .await
+                                {
+                                    write_broken = true;
+                                    cancel.cancel();
+                                    break;
+                                }
+                                drop(frame);
+                                lease.record_activity(0, n);
+                            }
+                            None => down_closed = true,
+                        },
+                    }
+                }
 
-            let has_tcp_sub = subs.values().any(|s| !s.is_udp);
-            let cur_idle = if uplink_eof {
-                if subs.is_empty() {
-                    // Drain any remaining downstream frames already buffered before exiting.
-                    while let Ok(pkt) = down_rx.try_recv() {
-                        if !write_mux_down_frame(
-                            &mut tls,
-                            &mut vision,
-                            &mut resp_hdr_sent,
-                            &pkt,
-                            &stop,
+                if !write_broken {
+                    if !resp_hdr_sent && !stop_close.is_cancelled() {
+                        let _ = cancel_or_timeout(
+                            CLOSE_NOTIFY_TIMEOUT,
+                            &stop_close,
+                            tls_wr.write_app_data(&[0x00, 0x00]),
                         )
-                        .await
-                        {
-                            break;
-                        }
-                        lease.record_activity(0, pkt.len() as u64);
+                        .await;
                     }
-                    break;
-                }
-                if has_tcp_sub {
-                    HALF_CLOSE_IDLE_TIMEOUT
-                } else {
-                    UDP_HALF_CLOSE_GRACE
-                }
-            } else {
-                TCP_RELAY_IDLE_TIMEOUT
-            };
-            if stop.is_cancelled() {
-                break;
-            }
-            let Some(rem) = idle.remaining(cur_idle) else {
-                break;
-            };
-
-            // Fair randomized select ensures continuous upload on one sub-session never starves
-            // `down_rx.recv()` for all multiplexed sub-sessions.
-            tokio::select! {
-                _ = stop.cancelled() => break,
-                _ = tokio::time::sleep(rem) => break,
-                c_res = tls.read_event(), if !uplink_eof => match c_res {
-                    Ok(TlsReadEvent::Eof) => {
-                        if let Some(ref mut v) = vision {
-                            let _ = v.flush_eof_pre(&mut acc);
-                        }
-                        uplink_eof = true;
-                        idle.touch();
-                    }
-                    Ok(TlsReadEvent::KeyUpdateRequested) => {
-                        idle.touch();
-                        if tls.send_key_update_reply(&stop).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(TlsReadEvent::Data(chunk)) => {
-                        if let Some(ref mut v) = vision {
-                            let mut unwrapped = Vec::with_capacity(chunk.len());
-                            if v.unwrap_into(&chunk, &mut unwrapped).is_err() {
-                                break;
-                            }
-                            if acc.len().saturating_add(unwrapped.len()) > 256 * 1024 {
-                                break;
-                            }
-                            acc.extend_from_slice(&unwrapped);
-                        } else {
-                            if acc.len().saturating_add(chunk.len()) > 256 * 1024 {
-                                break;
-                            }
-                            acc.extend_from_slice(&chunk);
-                        }
-                        idle.touch();
-                    }
-                    Err(_) => break,
-                },
-                maybe_down = down_rx.recv() => match maybe_down {
-                    Some(pkt) => {
-                        idle.touch();
-                        if !write_mux_down_frame(
-                            &mut tls,
-                            &mut vision,
-                            &mut resp_hdr_sent,
-                            &pkt,
-                            &stop,
-                        )
-                        .await
-                        {
-                            break;
-                        }
-                        lease.record_activity(0, pkt.len() as u64);
-                    }
-                    None => break,
+                    tls_wr.send_close_notify(&stop_close).await;
                 }
             }
-        }
+        };
 
-        for (_, sub) in subs {
-            sub.cancel.cancel();
-            sub.task.abort();
-        }
-        if !resp_hdr_sent {
-            let _ = cancel_or_timeout(
-                CLOSE_NOTIFY_TIMEOUT,
-                &stop,
-                tls.write_app_data(&[0x00, 0x00]),
-            )
-            .await;
-        }
-        tls.send_close_notify(&stop).await;
+        let watchdog_stop = relay_cancel.child_token();
+        let watchdog = async {
+            wait_relay_idle(&idle, &idle_mode, &idle_notify, &watchdog_stop).await;
+            if !watchdog_stop.is_cancelled() {
+                relay_cancel.cancel();
+            }
+        };
+        let relay = async {
+            tokio::join!(mux_reader, mux_writer);
+            watchdog_stop.cancel();
+        };
+        tokio::join!(relay, watchdog);
         Ok(())
     }
 }
 
+const RELAY_IDLE_ACTIVE: u8 = 0;
+const RELAY_IDLE_HALF_CLOSED: u8 = 1;
+const RELAY_IDLE_UDP_GRACE: u8 = 2;
+
+fn relay_idle_limit(mode: u8) -> Duration {
+    match mode {
+        RELAY_IDLE_HALF_CLOSED => HALF_CLOSE_IDLE_TIMEOUT,
+        RELAY_IDLE_UDP_GRACE => UDP_HALF_CLOSE_GRACE,
+        _ => TCP_RELAY_IDLE_TIMEOUT,
+    }
+}
+
+async fn wait_relay_idle(
+    idle: &IdleTracker,
+    mode: &AtomicU8,
+    notify: &Notify,
+    cancel: &CancellationToken,
+) {
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let limit = relay_idle_limit(mode.load(Ordering::Acquire));
+        let Some(rem) = idle.remaining(limit) else {
+            return;
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            _ = &mut notified => continue,
+            _ = tokio::time::sleep(rem) => {
+                let limit_now = relay_idle_limit(mode.load(Ordering::Acquire));
+                if idle.remaining(limit_now).is_none() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Shared per-Mux-connection byte budget with RAII permits (`MuxBudgetPermit`) that automatically
+/// release queued bytes on consumption, channel rejection, or sub-session task abort.
+struct MuxByteBudget {
+    used: AtomicUsize,
+    limit: usize,
+    notify: Notify,
+}
+
+struct MuxBudgetPermit {
+    budget: Arc<MuxByteBudget>,
+    bytes: usize,
+}
+
+impl Drop for MuxBudgetPermit {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+            self.budget.notify.notify_waiters();
+        }
+    }
+}
+
+impl MuxByteBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            used: AtomicUsize::new(0),
+            limit,
+            notify: Notify::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn used_bytes(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+
+    fn try_acquire(self: &Arc<Self>, bytes: usize) -> Option<MuxBudgetPermit> {
+        if bytes == 0 {
+            return Some(MuxBudgetPermit {
+                budget: Arc::clone(self),
+                bytes: 0,
+            });
+        }
+        let mut cur = self.used.load(Ordering::Acquire);
+        loop {
+            let next = cur.checked_add(bytes)?;
+            if next > self.limit {
+                return None;
+            }
+            match self
+                .used
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    return Some(MuxBudgetPermit {
+                        budget: Arc::clone(self),
+                        bytes,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    async fn acquire_until(
+        self: &Arc<Self>,
+        bytes: usize,
+        deadline: TokioInstant,
+        stop: &CancellationToken,
+    ) -> Option<MuxBudgetPermit> {
+        if bytes > self.limit {
+            return None;
+        }
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(permit) = self.try_acquire(bytes) {
+                return Some(permit);
+            }
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => return None,
+                r = timeout_at(deadline, &mut notified) => {
+                    if r.is_err() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct MuxDownFrame {
+    data: Vec<u8>,
+    _permit: Option<MuxBudgetPermit>,
+}
+
 async fn write_mux_down_frame(
-    tls: &mut Tls13ServerStream,
+    tls: &mut Tls13ServerWriteHalf,
     vision: &mut Option<VisionState>,
     resp_hdr_sent: &mut bool,
     pkt: &[u8],
@@ -3315,6 +3981,7 @@ async fn write_mux_down_frame(
 struct MuxSubMsg {
     data: Vec<u8>,
     target_override: Option<TargetAddr>,
+    _permit: MuxBudgetPermit,
 }
 
 struct MuxSubHandle {
@@ -3492,11 +4159,36 @@ fn encode_mux_keep_udp(sub_id: u16, target: &TargetAddr, data: &[u8]) -> Vec<u8>
     out
 }
 
-async fn send_mux_down(
-    down_tx: &mpsc::Sender<Vec<u8>>,
-    frame: Vec<u8>,
+async fn send_mux_down_data(
+    down_tx: &mpsc::Sender<MuxDownFrame>,
+    down_budget: &Arc<MuxByteBudget>,
+    data: Vec<u8>,
     stop: &CancellationToken,
 ) -> bool {
+    let deadline = TokioInstant::now() + RELAY_WRITE_TIMEOUT;
+    let Some(permit) = down_budget.acquire_until(data.len(), deadline, stop).await else {
+        return false;
+    };
+    let frame = MuxDownFrame {
+        data,
+        _permit: Some(permit),
+    };
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => false,
+        res = timeout_at(deadline, down_tx.send(frame)) => matches!(res, Ok(Ok(()))),
+    }
+}
+
+async fn send_mux_down_ctrl(
+    down_tx: &mpsc::Sender<MuxDownFrame>,
+    data: Vec<u8>,
+    stop: &CancellationToken,
+) -> bool {
+    let frame = MuxDownFrame {
+        data,
+        _permit: None,
+    };
     tokio::select! {
         biased;
         _ = stop.cancelled() => false,
@@ -3516,7 +4208,8 @@ async fn run_mux_subsession(
     reject_udp_443: bool,
     outbound: Arc<dyn Outbound>,
     mut rx: mpsc::Receiver<MuxSubMsg>,
-    down_tx: mpsc::Sender<Vec<u8>>,
+    down_tx: mpsc::Sender<MuxDownFrame>,
+    down_budget: Arc<MuxByteBudget>,
     stop: CancellationToken,
 ) {
     let mut deferred_tcp_msg: Option<MuxSubMsg> = None;
@@ -3560,10 +4253,11 @@ async fn run_mux_subsession(
     } {
         Ok(Ok(t)) => t,
         _ => {
-            let _ = send_mux_down(&down_tx, encode_mux_end(sub_id, true), &stop).await;
+            let _ = send_mux_down_ctrl(&down_tx, encode_mux_end(sub_id, true), &stop).await;
             return;
         }
     };
+    drop(initial_tcp_payload);
 
     if is_udp {
         const MAX_UDP_OVERRIDE_CACHE: usize = 64;
@@ -3572,7 +4266,7 @@ async fn run_mux_subsession(
         let Some((pkt_stream, resolved)) =
             dial_udp_targets(outbound.as_ref(), &targets, deadline, &stop).await
         else {
-            let _ = send_mux_down(&down_tx, encode_mux_end(sub_id, true), &stop).await;
+            let _ = send_mux_down_ctrl(&down_tx, encode_mux_end(sub_id, true), &stop).await;
             return;
         };
         let can_multiplex_targets = can_mux_before && outbound.udp_multiplexes_targets();
@@ -3729,7 +4423,7 @@ async fn run_mux_subsession(
                             &target
                         };
                         let frame = encode_mux_keep_udp(sub_id, reply_target, &buf[..n]);
-                        if !send_mux_down(&down_tx, frame, &stop).await {
+                        if !send_mux_down_data(&down_tx, &down_budget, frame, &stop).await {
                             down_failed = true;
                             break;
                         }
@@ -3740,25 +4434,34 @@ async fn run_mux_subsession(
             }
         }
         if down_failed {
-            let _ = down_tx.try_send(encode_mux_end(sub_id, true));
+            let _ = down_tx.try_send(MuxDownFrame {
+                data: encode_mux_end(sub_id, true),
+                _permit: None,
+            });
         } else {
-            let _ = send_mux_down(&down_tx, encode_mux_end(sub_id, false), &stop).await;
+            let _ = send_mux_down_ctrl(&down_tx, encode_mux_end(sub_id, false), &stop).await;
         }
         return;
     }
 
+    drop(resolve_opts);
     let Some(upstream) = dial_tcp_targets(outbound.as_ref(), &targets, deadline, &stop).await
     else {
-        let _ = send_mux_down(&down_tx, encode_mux_end(sub_id, true), &stop).await;
+        let _ = send_mux_down_ctrl(&down_tx, encode_mux_end(sub_id, true), &stop).await;
         return;
     };
     let (mut rd, mut wr) = tokio::io::split(upstream);
-    let mut buf = vec![0u8; MUX_DOWN_BUF];
-    let mut up_closed = deferred_up_closed;
-    let idle = IdleTracker::new();
+    let idle = Arc::new(IdleTracker::new());
     idle.touch();
-    let mut ended_err = false;
-    let mut down_failed = false;
+    let idle_mode = Arc::new(AtomicU8::new(if deferred_up_closed {
+        RELAY_IDLE_HALF_CLOSED
+    } else {
+        RELAY_IDLE_ACTIVE
+    }));
+    let idle_notify = Arc::new(Notify::new());
+    let sub_cancel = stop.child_token();
+    let ended_err = Arc::new(AtomicBool::new(false));
+    let down_failed = Arc::new(AtomicBool::new(false));
 
     if let Some(msg) = deferred_tcp_msg
         && !msg.data.is_empty()
@@ -3771,70 +4474,132 @@ async fn run_mux_subsession(
             Some(Ok(()))
         )
     {
-        let _ = send_mux_down(&down_tx, encode_mux_end(sub_id, true), &stop).await;
+        let _ = send_mux_down_ctrl(&down_tx, encode_mux_end(sub_id, true), &stop).await;
         return;
     }
-    if up_closed {
+    if deferred_up_closed {
         let _ = cancel_or_timeout(CLOSE_NOTIFY_TIMEOUT, &stop, wr.shutdown()).await;
     }
 
-    loop {
-        if stop.is_cancelled() {
-            break;
-        }
-        let active_idle = if up_closed {
-            HALF_CLOSE_IDLE_TIMEOUT
-        } else {
-            TCP_RELAY_IDLE_TIMEOUT
-        };
-        let Some(rem) = idle.remaining(active_idle) else {
-            break;
-        };
-        tokio::select! {
-            _ = stop.cancelled() => break,
-            _ = tokio::time::sleep(rem) => break,
-            maybe_chunk = rx.recv(), if !up_closed => match maybe_chunk {
-                Some(msg) => {
-                    idle.touch();
-                    if !matches!(
-                        cancel_or_timeout(RELAY_WRITE_TIMEOUT, &stop, async {
-                            wr.write_all(&msg.data).await?;
-                            wr.flush().await
-                        })
-                        .await,
-                        Some(Ok(()))
-                    ) {
-                        ended_err = true;
+    let sub_c2u = {
+        let idle = Arc::clone(&idle);
+        let idle_mode = Arc::clone(&idle_mode);
+        let idle_notify = Arc::clone(&idle_notify);
+        let cancel = sub_cancel.clone();
+        let ended_err = Arc::clone(&ended_err);
+        async move {
+            if deferred_up_closed {
+                return;
+            }
+            loop {
+                let maybe_chunk = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    r = rx.recv() => r,
+                };
+                match maybe_chunk {
+                    Some(msg) => {
+                        idle.touch();
+                        if !matches!(
+                            cancel_or_timeout(RELAY_WRITE_TIMEOUT, &cancel, async {
+                                wr.write_all(&msg.data).await?;
+                                wr.flush().await
+                            })
+                            .await,
+                            Some(Ok(()))
+                        ) {
+                            ended_err.store(true, Ordering::Release);
+                            cancel.cancel();
+                            break;
+                        }
+                        drop(msg);
+                    }
+                    None => {
+                        idle.touch();
+                        let _ =
+                            cancel_or_timeout(CLOSE_NOTIFY_TIMEOUT, &cancel, wr.shutdown()).await;
+                        idle_mode.store(RELAY_IDLE_HALF_CLOSED, Ordering::Release);
+                        idle_notify.notify_waiters();
                         break;
                     }
-                }
-                None => {
-                    up_closed = true;
-                    idle.touch();
-                    let _ = cancel_or_timeout(CLOSE_NOTIFY_TIMEOUT, &stop, wr.shutdown()).await;
-                }
-            },
-            r = rd.read(&mut buf) => match r {
-                Ok(0) => break,
-                Ok(n) => {
-                    idle.touch();
-                    if !send_mux_down(&down_tx, encode_mux_keep_tcp(sub_id, &buf[..n]), &stop).await {
-                        ended_err = true;
-                        down_failed = true;
-                        break;
-                    }
-                }
-                Err(_) => {
-                    ended_err = true;
-                    break;
                 }
             }
         }
-    }
-    if down_failed {
-        let _ = down_tx.try_send(encode_mux_end(sub_id, true));
+    };
+
+    let sub_u2c = {
+        let idle = Arc::clone(&idle);
+        let cancel = sub_cancel.clone();
+        let down_tx = down_tx.clone();
+        let down_budget = Arc::clone(&down_budget);
+        let ended_err = Arc::clone(&ended_err);
+        let down_failed = Arc::clone(&down_failed);
+        async move {
+            let mut buf = vec![0u8; MUX_DOWN_BUF];
+            loop {
+                let r = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    r = rd.read(&mut buf) => r,
+                };
+                match r {
+                    Ok(0) => {
+                        cancel.cancel();
+                        break;
+                    }
+                    Ok(n) => {
+                        idle.touch();
+                        if !send_mux_down_data(
+                            &down_tx,
+                            &down_budget,
+                            encode_mux_keep_tcp(sub_id, &buf[..n]),
+                            &cancel,
+                        )
+                        .await
+                        {
+                            if !cancel.is_cancelled() {
+                                down_failed.store(true, Ordering::Release);
+                            }
+                            ended_err.store(true, Ordering::Release);
+                            cancel.cancel();
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        ended_err.store(true, Ordering::Release);
+                        cancel.cancel();
+                        break;
+                    }
+                }
+            }
+        }
+    };
+
+    let watchdog_stop = sub_cancel.child_token();
+    let watchdog = async {
+        wait_relay_idle(&idle, &idle_mode, &idle_notify, &watchdog_stop).await;
+        if !watchdog_stop.is_cancelled() {
+            sub_cancel.cancel();
+        }
+    };
+    let relay = async {
+        tokio::join!(sub_c2u, sub_u2c);
+        watchdog_stop.cancel();
+    };
+    tokio::join!(relay, watchdog);
+
+    if down_failed.load(Ordering::Acquire) {
+        let _ = down_tx.try_send(MuxDownFrame {
+            data: encode_mux_end(sub_id, true),
+            _permit: None,
+        });
     } else {
-        let _ = send_mux_down(&down_tx, encode_mux_end(sub_id, ended_err), &stop).await;
+        let _ = send_mux_down_ctrl(
+            &down_tx,
+            encode_mux_end(sub_id, ended_err.load(Ordering::Acquire)),
+            &stop,
+        )
+        .await;
     }
 }
 
@@ -5233,5 +5998,437 @@ mod tests {
         dest_task.abort();
         udp1_task.abort();
         udp2_task.abort();
+    }
+
+    #[test]
+    fn reality_replay_cache_rejects_duplicates_and_respects_ttl_and_cap() {
+        let mut cache = RealityReplayCache::new();
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(60);
+        let sid_a = [0x11u8; 32];
+        let sid_b = [0x22u8; 32];
+
+        assert!(cache.check_and_insert(sid_a, t0, ttl));
+        assert!(!cache.check_and_insert(sid_a, t0 + Duration::from_secs(10), ttl));
+        assert!(cache.check_and_insert(sid_b, t0 + Duration::from_secs(10), ttl));
+        // After TTL expires, sid_a is accepted again.
+        assert!(cache.check_and_insert(sid_a, t0 + Duration::from_secs(61), ttl));
+        assert!(!cache.check_and_insert(sid_a, t0 + Duration::from_secs(62), ttl));
+
+        // Flood beyond REALITY_REPLAY_CACHE_CAP and ensure bounded size.
+        let t_flood = t0 + Duration::from_secs(120);
+        for i in 0..(REALITY_REPLAY_CACHE_CAP + 128) {
+            let mut sid = [0u8; 32];
+            sid[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            assert!(cache.check_and_insert(sid, t_flood, ttl));
+        }
+        assert_eq!(reality_replay_ttl(0), Duration::from_secs(300));
+        assert_eq!(reality_replay_ttl(100), Duration::from_secs(300));
+        assert_eq!(reality_replay_ttl(150), Duration::from_secs(301));
+        assert_eq!(reality_replay_ttl(300), Duration::from_secs(601));
+        assert!(cache.entries.len() <= REALITY_REPLAY_CACHE_CAP);
+        assert!(cache.order.len() <= REALITY_REPLAY_CACHE_CAP * 2);
+    }
+
+    #[test]
+    fn dest_flight_parses_2_3_4_records_and_avoids_split_cert_nst_misclassification() {
+        // Build a minimal valid TLS 1.3 ServerHello + CCS prefix.
+        let mut sh = Vec::new();
+        sh.push(0x02);
+        let len_pos = sh.len();
+        sh.extend_from_slice(&[0, 0, 0]);
+        sh.extend_from_slice(&[0x03, 0x03]);
+        sh.extend_from_slice(&[0x42u8; 32]);
+        sh.push(32);
+        sh.extend_from_slice(&[0x99u8; 32]);
+        sh.extend_from_slice(&0x1301u16.to_be_bytes());
+        sh.push(0x00);
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+        exts.extend_from_slice(&0x0033u16.to_be_bytes());
+        exts.extend_from_slice(&36u16.to_be_bytes());
+        exts.extend_from_slice(&GROUP_X25519.to_be_bytes());
+        exts.extend_from_slice(&32u16.to_be_bytes());
+        exts.extend_from_slice(&[0x55u8; 32]);
+        sh.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        sh.extend_from_slice(&exts);
+        let sh_body_len = sh.len() - 4;
+        sh[len_pos] = ((sh_body_len >> 16) & 0xff) as u8;
+        sh[len_pos + 1] = ((sh_body_len >> 8) & 0xff) as u8;
+        sh[len_pos + 2] = (sh_body_len & 0xff) as u8;
+
+        let make_flight = |enc_lens: &[usize]| {
+            let mut wire = Vec::new();
+            wire.push(TLS_REC_HANDSHAKE);
+            wire.extend_from_slice(&[0x03, 0x03]);
+            wire.extend_from_slice(&(sh.len() as u16).to_be_bytes());
+            wire.extend_from_slice(&sh);
+            wire.extend_from_slice(&[TLS_REC_CCS, 0x03, 0x03, 0x00, 0x01, 0x01]);
+            for &plen in enc_lens {
+                wire.push(TLS_REC_APPDATA);
+                wire.extend_from_slice(&[0x03, 0x03]);
+                wire.extend_from_slice(&(plen as u16).to_be_bytes());
+                wire.resize(wire.len() + plen, 0xaa);
+            }
+            wire
+        };
+
+        // 1 large coalesced record -> Complete immediately, no NST.
+        match try_parse_dest_flight(&make_flight(&[1500])) {
+            DestFlightParse::Complete(f) => {
+                assert_eq!(f.enc_record_count, 1);
+                assert_eq!(f.enc_record_lens[0], 1505);
+                assert_eq!(f.nst_record_len, 0);
+            }
+            other => panic!("expected Complete for 1 coalesced record, got {other:?}"),
+        }
+
+        // 2 split-cert records (both > 512B) -> Provisional with 2 records, NEVER misclassified as NST!
+        match try_parse_dest_flight(&make_flight(&[1500, 1200])) {
+            DestFlightParse::Provisional(f) => {
+                assert_eq!(f.enc_record_count, 2);
+                assert_eq!(f.enc_record_lens[0], 1505);
+                assert_eq!(f.enc_record_lens[1], 1205);
+                assert_eq!(f.nst_record_len, 0);
+            }
+            other => panic!("expected Provisional for 2 split-cert records, got {other:?}"),
+        }
+
+        // 2 records (small EE + coalesced Cert+CV+Fin) -> Provisional with 2 records.
+        match try_parse_dest_flight(&make_flight(&[40, 1400])) {
+            DestFlightParse::Provisional(f) => {
+                assert_eq!(f.enc_record_count, 2);
+                assert_eq!(f.enc_record_lens[0], 45);
+                assert_eq!(f.enc_record_lens[1], 1405);
+                assert_eq!(f.nst_record_len, 0);
+            }
+            other => panic!("expected Provisional for 2 records, got {other:?}"),
+        }
+
+        // 3 records (EE + Cert + CV+Fin) -> Provisional with 3 records.
+        match try_parse_dest_flight(&make_flight(&[40, 1200, 160])) {
+            DestFlightParse::Provisional(f) => {
+                assert_eq!(f.enc_record_count, 3);
+                assert_eq!(f.nst_record_len, 0);
+            }
+            other => panic!("expected Provisional for 3 records, got {other:?}"),
+        }
+
+        // 4 split records + small NST -> Complete with nst_record_len set.
+        match try_parse_dest_flight(&make_flight(&[40, 1200, 128, 64, 240])) {
+            DestFlightParse::Complete(f) => {
+                assert_eq!(f.enc_record_count, 4);
+                assert_eq!(f.nst_record_len, 245);
+            }
+            other => panic!("expected Complete for 4 records + NST, got {other:?}"),
+        }
+
+        // 4 split records + oversized 5th record -> Complete with nst_record_len == 0.
+        match try_parse_dest_flight(&make_flight(&[40, 1200, 128, 64, 1000])) {
+            DestFlightParse::Complete(f) => {
+                assert_eq!(f.enc_record_count, 4);
+                assert_eq!(f.nst_record_len, 0);
+            }
+            other => panic!("expected Complete with suppressed oversized NST, got {other:?}"),
+        }
+
+        // 2 complete records ending within 2 bytes of MAX_S2C_DEST_BYTES + 2 partial header bytes
+        // -> must complete immediately instead of returning NeedMore and dropping at the 17 KiB cap.
+        let prefix_len = 5 + sh.len() + 6;
+        let first_payload = 40usize;
+        let second_payload = MAX_S2C_DEST_BYTES - prefix_len - (5 + first_payload) - 5 - 2;
+        let mut near_cap = make_flight(&[first_payload, second_payload]);
+        near_cap.extend_from_slice(&[TLS_REC_APPDATA, 0x03]);
+        assert_eq!(near_cap.len(), MAX_S2C_DEST_BYTES);
+        match try_parse_dest_flight(&near_cap) {
+            DestFlightParse::Complete(f) => {
+                assert_eq!(f.enc_record_count, 2);
+                assert_eq!(f.nst_record_len, 0);
+            }
+            other => panic!("expected Complete at MAX_S2C_DEST_BYTES-2 boundary, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mux_byte_budget_enforces_cap_and_releases_on_drop() {
+        let budget = Arc::new(MuxByteBudget::new(1024));
+        let p1 = budget.try_acquire(600).expect("first 600B must succeed");
+        assert_eq!(budget.used_bytes(), 600);
+        assert!(budget.try_acquire(500).is_none(), "must reject > 1024B");
+
+        let b2 = Arc::clone(&budget);
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        let waiter = tokio::spawn(async move {
+            let deadline = TokioInstant::now() + Duration::from_secs(2);
+            b2.acquire_until(500, deadline, &c2).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(p1);
+        let p2 = waiter
+            .await
+            .unwrap()
+            .expect("waiter must acquire once p1 drops");
+        assert_eq!(budget.used_bytes(), 500);
+        drop(p2);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn e2e_reality_2record_dest_replay_rejection_and_full_duplex_tcp() {
+        // Spawn a mock cover `dest` that sends ONLY 2 encrypted records (40B + 1400B) and keeps
+        // the socket open for 3s (would previously stall 10s & fail over to cover fallback).
+        let dest_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest_addr = dest_lis.local_addr().unwrap();
+        let dest_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = dest_lis.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut first = [0u8; 5];
+                    if s.read_exact(&mut first).await.is_err() {
+                        return;
+                    }
+                    let rec_len = u16::from_be_bytes([first[3], first[4]]) as usize;
+                    let mut ch_body = vec![0u8; rec_len];
+                    if s.read_exact(&mut ch_body).await.is_err() {
+                        return;
+                    }
+                    let sid = if ch_body.len() >= 71 && ch_body[38] == 32 {
+                        &ch_body[39..71]
+                    } else {
+                        &[0u8; 32][..]
+                    };
+                    let mut sh = Vec::new();
+                    sh.push(0x02);
+                    let len_pos = sh.len();
+                    sh.extend_from_slice(&[0, 0, 0]);
+                    sh.extend_from_slice(&[0x03, 0x03]);
+                    sh.extend_from_slice(&[0x42u8; 32]);
+                    sh.push(32);
+                    sh.extend_from_slice(sid);
+                    sh.extend_from_slice(&0x1301u16.to_be_bytes());
+                    sh.push(0x00);
+                    let mut exts = Vec::new();
+                    exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+                    exts.extend_from_slice(&0x0033u16.to_be_bytes());
+                    exts.extend_from_slice(&36u16.to_be_bytes());
+                    exts.extend_from_slice(&GROUP_X25519.to_be_bytes());
+                    exts.extend_from_slice(&32u16.to_be_bytes());
+                    exts.extend_from_slice(&[0x55u8; 32]);
+                    sh.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+                    sh.extend_from_slice(&exts);
+                    let sh_body_len = sh.len() - 4;
+                    sh[len_pos] = ((sh_body_len >> 16) & 0xff) as u8;
+                    sh[len_pos + 1] = ((sh_body_len >> 8) & 0xff) as u8;
+                    sh[len_pos + 2] = (sh_body_len & 0xff) as u8;
+
+                    let mut wire = Vec::new();
+                    wire.push(TLS_REC_HANDSHAKE);
+                    wire.extend_from_slice(&[0x03, 0x03]);
+                    wire.extend_from_slice(&(sh.len() as u16).to_be_bytes());
+                    wire.extend_from_slice(&sh);
+                    wire.extend_from_slice(&[TLS_REC_CCS, 0x03, 0x03, 0x00, 0x01, 0x01]);
+                    // Exactly 2 encrypted records filled with 0xCC cover sentinel bytes.
+                    for plen in [40usize, 1400] {
+                        wire.push(TLS_REC_APPDATA);
+                        wire.extend_from_slice(&[0x03, 0x03]);
+                        wire.extend_from_slice(&(plen as u16).to_be_bytes());
+                        wire.resize(wire.len() + plen, 0xCC);
+                    }
+                    let _ = s.write_all(&wire).await;
+                    let _ = s.flush().await;
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                });
+            }
+        });
+
+        // Simultaneous full-duplex TCP backend: writes 1 MiB down while reading 1 MiB up concurrently.
+        const DUPLEX_BYTES: usize = 1024 * 1024;
+        let duplex_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let duplex_port = duplex_lis.local_addr().unwrap().port();
+        let duplex_task = tokio::spawn(async move {
+            let Ok((stream, _)) = duplex_lis.accept().await else {
+                return;
+            };
+            let (mut rd, mut wr) = stream.into_split();
+            let writer = tokio::spawn(async move {
+                let chunk = vec![0x5Au8; 16_384];
+                let mut sent = 0usize;
+                while sent < DUPLEX_BYTES {
+                    let n = (DUPLEX_BYTES - sent).min(chunk.len());
+                    wr.write_all(&chunk[..n]).await.unwrap();
+                    sent += n;
+                }
+                wr.shutdown().await.unwrap();
+            });
+            let reader = tokio::spawn(async move {
+                let mut buf = vec![0u8; 16_384];
+                let mut got = 0usize;
+                while got < DUPLEX_BYTES {
+                    let n = rd.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "unexpected EOF on backend reader at {got}");
+                    assert!(buf[..n].iter().all(|&b| b == 0xA5));
+                    got += n;
+                }
+                got
+            });
+            let (w_res, r_res) = tokio::join!(writer, reader);
+            w_res.unwrap();
+            assert_eq!(r_res.unwrap(), DUPLEX_BYTES);
+        });
+
+        let (priv_b64, pub_b64) = awgm_crypto::generate_reality_keypair();
+        let priv_bytes = awgm_crypto::decode_reality_key(&priv_b64).unwrap();
+        let pub_bytes = awgm_crypto::decode_reality_key(&pub_b64).unwrap();
+        let short_id = parse_reality_short_id("cafebabe").unwrap();
+        let client_uuid = Uuid::new_v4();
+
+        let guard = ServerClientGuard::new(DEFAULT_EVICT_COOLDOWN);
+        let cfg = RealityServerConfig {
+            private_key: SecretKey32::new(priv_bytes),
+            short_ids: vec![short_id],
+            server_names: vec!["dest.test".to_string()],
+            dest: dest_addr.to_string(),
+            max_time_diff_secs: 300,
+            min_client_ver: None,
+            max_client_ver: None,
+            allow_vision: false,
+            reject_udp_443: true,
+            clients: vec![VlessClientSpec {
+                uuid: client_uuid,
+                max_ips: 4,
+            }],
+            acl: DestinationAcl {
+                allow_private: true,
+                allow_fakeip: false,
+            },
+            skip_dns_acl: false,
+            resolve_opts: TargetResolveOptions::default(),
+            max_concurrent_conns: 64,
+        };
+        let srv =
+            RealityVlessServer::new(cfg, Arc::clone(&guard), Arc::new(DirectTestOutbound)).unwrap();
+        let srv_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_lis.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let srv_run = Arc::clone(&srv);
+        let sd = shutdown.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = srv_run.serve_listener(srv_lis, sd).await;
+        });
+
+        let cli_cfg = RealityClientConfig {
+            server_name: "dest.test".to_string(),
+            public_key: pub_bytes,
+            short_id: short_id.to_vec(),
+            fingerprint: Fingerprint::Firefox,
+            alpn: vec![],
+        };
+
+        // Recording TCP tap to capture exact ClientHello bytes for replay test.
+        let tap_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tap_addr = tap_lis.local_addr().unwrap();
+        let captured_ch = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let cap_clone = Arc::clone(&captured_ch);
+        let tap_task = tokio::spawn(async move {
+            let (mut c, _) = tap_lis.accept().await.unwrap();
+            let mut s = TcpStream::connect(srv_addr).await.unwrap();
+            let mut hdr = [0u8; 5];
+            c.read_exact(&mut hdr).await.unwrap();
+            let rlen = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+            let mut body = vec![0u8; rlen];
+            c.read_exact(&mut body).await.unwrap();
+            {
+                let mut g = cap_clone.lock().unwrap();
+                g.extend_from_slice(&hdr);
+                g.extend_from_slice(&body);
+            }
+            s.write_all(&hdr).await.unwrap();
+            s.write_all(&body).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut c, &mut s).await;
+        });
+
+        // 1. Handshake against 2-record cover `dest` must succeed promptly (< 2s, no 10s hang)
+        //    AND transfer 1 MiB simultaneously in BOTH directions without deadlocking!
+        let tcp = TcpStream::connect(tap_addr).await.unwrap();
+        let tls = timeout(
+            Duration::from_secs(2),
+            Tls13Stream::connect_reality(tcp, &cli_cfg),
+        )
+        .await
+        .expect("2-record dest handshake must not stall for 10s")
+        .unwrap();
+
+        let (mut cli_rd, mut cli_wr) = tokio::io::split(tls);
+        let cli_send = tokio::spawn(async move {
+            let req_hdr = build_vless_tcp_req(client_uuid, duplex_port, &[]);
+            cli_wr.write_all(&req_hdr).await.unwrap();
+            let chunk = vec![0xA5u8; 16_384];
+            let mut sent = 0usize;
+            while sent < DUPLEX_BYTES {
+                let n = (DUPLEX_BYTES - sent).min(chunk.len());
+                cli_wr.write_all(&chunk[..n]).await.unwrap();
+                sent += n;
+            }
+            cli_wr.flush().await.unwrap();
+            cli_wr.shutdown().await.unwrap();
+        });
+        let cli_recv = tokio::spawn(async move {
+            let mut hdr = [0u8; 2];
+            cli_rd.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr, [0x00, 0x00]);
+            let mut buf = vec![0u8; 16_384];
+            let mut got = 0usize;
+            while got < DUPLEX_BYTES {
+                let n = cli_rd.read(&mut buf).await.unwrap();
+                assert!(n > 0, "unexpected EOF on client reader at {got}");
+                assert!(buf[..n].iter().all(|&b| b == 0x5A));
+                got += n;
+            }
+            got
+        });
+        let (s_res, r_res) = timeout(Duration::from_secs(10), async {
+            tokio::join!(cli_send, cli_recv)
+        })
+        .await
+        .expect("simultaneous bidirectional 1 MiB transfer must not deadlock");
+        s_res.unwrap();
+        assert_eq!(r_res.unwrap(), DUPLEX_BYTES);
+        timeout(Duration::from_secs(5), duplex_task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 2. Replaying the exact captured ClientHello MUST be rejected by RealityReplayCache
+        //    and fall back transparently to cover `dest` (returning cover `dest`'s 0xCC records).
+        let replay_bytes = captured_ch.lock().unwrap().clone();
+        assert!(!replay_bytes.is_empty());
+        let mut replay_tcp = TcpStream::connect(srv_addr).await.unwrap();
+        replay_tcp.write_all(&replay_bytes).await.unwrap();
+        replay_tcp.flush().await.unwrap();
+        let mut got_replay = vec![0u8; 2048];
+        let mut total = 0usize;
+        let deadline = TokioInstant::now() + Duration::from_secs(2);
+        while total < 200 {
+            let Ok(Ok(n)) = timeout_at(deadline, replay_tcp.read(&mut got_replay[total..])).await
+            else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        assert!(
+            got_replay[..total].windows(32).any(|w| w == [0xCCu8; 32]),
+            "replayed ClientHello must fall back to cover dest (0xCC sentinel), got {total}B"
+        );
+
+        shutdown.cancel();
+        tap_task.abort();
+        srv_task.abort();
+        dest_task.abort();
     }
 }
