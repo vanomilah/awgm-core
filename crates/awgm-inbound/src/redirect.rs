@@ -9,7 +9,9 @@ use tokio::net::TcpListener;
 use awgm_proto::TargetAddr;
 use awgm_proto::config::InboundConfig;
 
-use crate::relay::{InboundRuntime, normalize_sockaddr, parse_listen_addr, relay_tcp};
+use crate::relay::{
+    InboundRuntime, is_self_listen_target, normalize_sockaddr, parse_listen_addr, relay_tcp,
+};
 
 pub async fn run_redirect_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> Result<()> {
     let host = cfg.listen.as_deref().unwrap_or("0.0.0.0");
@@ -50,7 +52,7 @@ pub async fn run_redirect_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -
             match get_original_dst(&stream) {
                 Ok(orig_raw) => {
                     let orig = normalize_sockaddr(orig_raw);
-                    if orig == local {
+                    if orig == local || is_self_listen_target(orig, bind_addr) {
                         log::debug!(
                             "redirect '{}' dropping self-looped connection to {orig}",
                             cfg_c.tag

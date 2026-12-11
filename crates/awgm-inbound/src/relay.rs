@@ -21,6 +21,10 @@ const RELAY_BUF_SIZE: usize = 64 * 1024;
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// After one side half-closed, the remaining direction gets a shorter silence budget.
 const RELAY_HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Per-step write/flush timeout so a stalled peer (`WIN=0` / dropped Wi-Fi) can never pin a relay.
+const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bounded FIN/TLS close_notify shutdown timeout.
+const RELAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Shared liveness for both relay directions: any read in either direction refreshes it,
 /// so a long one-way download never trips the timeout on the silent upload side.
@@ -91,6 +95,55 @@ impl RelayIdle {
         }
     }
 
+    /// Writes all bytes with bounded per-step timeout so a stalled peer (`WIN=0` / dead NAT)
+    /// cannot block a half-closed or reverse-trickled relay indefinitely.
+    async fn write_all<W: AsyncWrite + Unpin + ?Sized>(
+        &self,
+        w: &mut W,
+        mut data: &[u8],
+    ) -> io::Result<()> {
+        while !data.is_empty() {
+            let Some(left) = self.remaining() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "relay write idle timeout",
+                ));
+            };
+            let step = left.min(RELAY_WRITE_TIMEOUT);
+            let n = tokio::time::timeout(step, w.write(data))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "relay write timeout"))??;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "relay write zero bytes",
+                ));
+            }
+            self.last_ms.store(self.now_ms(), Ordering::Relaxed);
+            data = &data[n..];
+        }
+        Ok(())
+    }
+
+    async fn flush<W: AsyncWrite + Unpin + ?Sized>(&self, w: &mut W) -> io::Result<()> {
+        let Some(left) = self.remaining() else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "relay flush idle timeout",
+            ));
+        };
+        let step = left.min(RELAY_WRITE_TIMEOUT);
+        tokio::time::timeout(step, w.flush())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "relay flush timeout"))??;
+        Ok(())
+    }
+
+    async fn shutdown<W: AsyncWrite + Unpin + ?Sized>(&self, w: &mut W) {
+        let _ = tokio::time::timeout(RELAY_SHUTDOWN_TIMEOUT, w.flush()).await;
+        let _ = tokio::time::timeout(RELAY_SHUTDOWN_TIMEOUT, w.shutdown()).await;
+    }
+
     /// Waits for a Linux `TcpStream` to become readable/writable under the shared idle deadline.
     #[cfg(target_os = "linux")]
     async fn wait_io<F, Fut>(&self, mut wait_fn: F) -> io::Result<()>
@@ -145,6 +198,70 @@ pub fn normalize_sockaddr(sa: SocketAddr) -> SocketAddr {
         },
         SocketAddr::V4(_) => sa,
     }
+}
+
+/// Returns `true` when `orig_dst` targets a local address of the transparent/redirect listener
+/// itself (including cross-interface router IPs when bound to `0.0.0.0` / `[::]`), preventing
+/// recursive self-dial loops until FD exhaustion.
+pub(crate) fn is_self_listen_target(orig_dst: SocketAddr, bind_addr: SocketAddr) -> bool {
+    if orig_dst.port() != bind_addr.port() {
+        return false;
+    }
+    let ip = normalize_sockaddr(orig_dst).ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    let bind_ip = normalize_sockaddr(bind_addr).ip();
+    if !bind_ip.is_unspecified() {
+        return ip == bind_ip;
+    }
+    is_local_interface_ip(ip)
+}
+
+#[cfg(target_os = "linux")]
+fn is_local_interface_ip(ip: IpAddr) -> bool {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `head` with a heap list we free below with freeifaddrs.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return false;
+    }
+    let mut found = false;
+    let mut cur = head;
+    while !cur.is_null() {
+        // SAFETY: `cur` walks the list returned by getifaddrs until the null terminator.
+        let ifa = unsafe { &*cur };
+        if !ifa.ifa_addr.is_null() {
+            // SAFETY: family read decides which sockaddr layout is valid for the pointer.
+            let fam = i32::from(unsafe { (*ifa.ifa_addr).sa_family });
+            let addr = if fam == libc::AF_INET {
+                // SAFETY: AF_INET entries point at sockaddr_in.
+                let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(
+                    sin.sin_addr.s_addr,
+                ))))
+            } else if fam == libc::AF_INET6 {
+                // SAFETY: AF_INET6 entries point at sockaddr_in6.
+                let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+                Some(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)))
+            } else {
+                None
+            };
+            if addr == Some(ip) {
+                found = true;
+                break;
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    // SAFETY: `head` came from a successful getifaddrs call.
+    unsafe { libc::freeifaddrs(head) };
+    found
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_local_interface_ip(_ip: IpAddr) -> bool {
+    false
 }
 
 struct ConnGuard {
@@ -360,8 +477,14 @@ where
         && let Ok((up_pipe, down_pipe)) = PipePair::new_pair()
     {
         if !pre_buf.is_empty() {
-            upstream.write_all(&pre_buf).await?;
-            upstream.flush().await?;
+            tokio::time::timeout(RELAY_WRITE_TIMEOUT, async {
+                upstream.write_all(&pre_buf).await?;
+                upstream.flush().await
+            })
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "relay initial write timeout")
+            })??;
             rt.stats.add_upload(&conn, pre_buf.len() as u64);
             pre_buf.clear();
             pre_flushed = true;
@@ -394,20 +517,32 @@ where
             }
             Ok(Ok(_)) => {
                 client_eof = true;
-                upstream.flush().await?;
-                let _ = upstream.shutdown().await;
+                tokio::time::timeout(RELAY_WRITE_TIMEOUT, upstream.flush())
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "relay initial flush timeout")
+                    })??;
+                let _ = tokio::time::timeout(RELAY_SHUTDOWN_TIMEOUT, upstream.shutdown()).await;
             }
             Ok(Err(e)) => return Err(e.into()),
             Err(_) => {
                 // Server-speaks-first: flush proxy request header alone so upstream dials immediately.
-                upstream.flush().await?;
+                tokio::time::timeout(RELAY_WRITE_TIMEOUT, upstream.flush())
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "relay header flush timeout")
+                    })??;
             }
         }
     }
 
     if !pre_buf.is_empty() {
-        upstream.write_all(&pre_buf).await?;
-        upstream.flush().await?;
+        tokio::time::timeout(RELAY_WRITE_TIMEOUT, async {
+            upstream.write_all(&pre_buf).await?;
+            upstream.flush().await
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "relay initial write timeout"))??;
         rt.stats.add_upload(&conn, pre_buf.len() as u64);
     }
 
@@ -616,12 +751,11 @@ where
         loop {
             let n = idle.read(upstream, &mut buf).await?;
             if n == 0 {
-                let _ = client.flush().await;
-                let _ = client.shutdown().await;
+                idle.shutdown(client).await;
                 return Ok::<(), io::Error>(());
             }
-            client.write_all(&buf[..n]).await?;
-            client.flush().await?;
+            idle.write_all(client, &buf[..n]).await?;
+            idle.flush(client).await?;
             stats.add_download(conn, n as u64);
         }
     };
@@ -654,12 +788,11 @@ where
             let n = idle.read(&mut cr, &mut buf).await?;
             if n == 0 {
                 idle.half_closed.store(true, Ordering::Relaxed);
-                let _ = uw.flush().await;
-                let _ = uw.shutdown().await;
+                idle.shutdown(&mut uw).await;
                 return Ok::<(), io::Error>(());
             }
-            uw.write_all(&buf[..n]).await?;
-            uw.flush().await?;
+            idle.write_all(&mut uw, &buf[..n]).await?;
+            idle.flush(&mut uw).await?;
             stats.add_upload(conn, n as u64);
         }
     };
@@ -670,12 +803,11 @@ where
             let n = idle.read(&mut ur, &mut buf).await?;
             if n == 0 {
                 idle.half_closed.store(true, Ordering::Relaxed);
-                let _ = cw.flush().await;
-                let _ = cw.shutdown().await;
+                idle.shutdown(&mut cw).await;
                 return Ok::<(), io::Error>(());
             }
-            cw.write_all(&buf[..n]).await?;
-            cw.flush().await?;
+            idle.write_all(&mut cw, &buf[..n]).await?;
+            idle.flush(&mut cw).await?;
             stats.add_download(conn, n as u64);
         }
     };

@@ -1162,7 +1162,7 @@ pub async fn run_wg_scan(
         }
     };
 
-    let candidates = match cfg.build_wg_candidates(&mut rng, &cancel) {
+    let candidates = match cfg.build_wg_candidates_async(&mut rng, &cancel).await {
         Ok(c) => c,
         Err(e) => {
             if writer.emit_error(&e.to_string()).is_err() {

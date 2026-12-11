@@ -231,9 +231,9 @@ async fn handle_http_stream(
         .await;
     }
 
-    let (host_port, origin_path): (&str, std::borrow::Cow<'_, str>) =
-        if let Some(pair) = split_http_absolute_url(target_str) {
-            pair
+    let (host_port, origin_path, is_absolute): (&str, std::borrow::Cow<'_, str>, bool) =
+        if let Some((h, p)) = split_http_absolute_url(target_str) {
+            (h, p, true)
         } else {
             let mut host_hdr = "";
             for line in head_str.split("\r\n").skip(1) {
@@ -244,22 +244,26 @@ async fn handle_http_stream(
                     break;
                 }
             }
-            (host_hdr, std::borrow::Cow::Borrowed(target_str))
+            (host_hdr, std::borrow::Cow::Borrowed(target_str), false)
         };
 
-    if host_port.is_empty() {
+    let Ok(target) = parse_http_authority(host_port, 80) else {
         let _ = stream
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
             .await;
-        bail!("HTTP proxy request missing host");
-    }
+        bail!("invalid HTTP proxy request target authority '{host_port}'");
+    };
 
-    let target = TargetAddr::parse_host_port(host_port)
-        .unwrap_or_else(|_| TargetAddr::from_host_port(host_port, 80));
-
-    let Ok((rebuilt, body_mode)) =
-        rebuild_plain_http_request(method, &origin_path, version, head_str, &leftover)
-    else {
+    let Ok((rebuilt, body_mode, is_upgrade)) = rebuild_plain_http_request(
+        method,
+        &origin_path,
+        version,
+        head_str,
+        &leftover,
+        is_absolute.then_some(host_port.trim()),
+    ) else {
         let _ = stream
             .write_all(
                 b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -271,9 +275,21 @@ async fn handle_http_stream(
     // M5 + H2: Enforce strict single-request body framing (both Content-Length and chunked)
     // and wake `up_fut` immediately on origin response EOF so keep-alive / pipelined follow-up
     // requests (and Proxy-Authorization headers) can NEVER leak to the origin server.
+    // Upgrade requests only transition to `ReqBodyMode::Tunnel` once the origin actually replies
+    // `HTTP/1.x 101 ` (RFC 9110 §7.8).
     let guarded = SingleHttpReqStream {
         inner: stream,
         body_mode,
+        upgrade_state: if is_upgrade {
+            UpgradeState::Pending {
+                head: Vec::with_capacity(32),
+                skip_interim_tail: false,
+                tail_match: 0,
+                client_has_buffered: false,
+            }
+        } else {
+            UpgradeState::None
+        },
         resp_done: false,
         read_waker: None,
     };
@@ -292,25 +308,44 @@ async fn handle_http_stream(
     .await
 }
 
+/// Validates and parses an HTTP authority (`host[:port]` or `[ipv6][:port]`),
+/// rejecting empty hosts, control/whitespace chars, `@` userinfo, path separators,
+/// port 0, and malformed host:port tokens.
+fn parse_http_authority(raw: &str, default_port: u16) -> Result<TargetAddr> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.bytes()
+            .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\'))
+    {
+        bail!("empty or invalid HTTP authority");
+    }
+    let target = if let Some(after_open) = s.strip_prefix('[') {
+        if let Some(ip_str) = after_open.strip_suffix(']') {
+            let ip: std::net::Ipv6Addr = ip_str
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid IPv6 authority '{s}'"))?;
+            TargetAddr::Ip(SocketAddr::new(std::net::IpAddr::V6(ip), default_port))
+        } else {
+            TargetAddr::parse_host_port(s)?
+        }
+    } else if s.contains(':') {
+        TargetAddr::parse_host_port(s)?
+    } else {
+        TargetAddr::from_host_port(s, default_port)
+    };
+    if target.port() == 0 {
+        bail!("HTTP port cannot be 0");
+    }
+    if target.domain().is_some_and(|d| d.is_empty()) {
+        bail!("HTTP host cannot be empty");
+    }
+    Ok(target)
+}
+
 /// Validates and parses an HTTP `CONNECT` authority (`host:port` or bare host -> `:443`),
 /// rejecting empty hosts, port 0, and malformed host:port tokens.
 fn parse_http_connect_target(raw: &str) -> Result<TargetAddr> {
-    let s = raw.trim();
-    if s.is_empty() || s.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
-        bail!("empty or invalid CONNECT target");
-    }
-    let target = if s.starts_with('[') || s.contains(':') {
-        TargetAddr::parse_host_port(s)?
-    } else {
-        TargetAddr::from_host_port(s, 443)
-    };
-    if target.port() == 0 {
-        bail!("CONNECT port cannot be 0");
-    }
-    if target.domain().is_some_and(|d| d.is_empty()) {
-        bail!("CONNECT host cannot be empty");
-    }
-    Ok(target)
+    parse_http_authority(raw, 443)
 }
 
 /// Splits an absolute `http://` proxy request target (case-insensitive scheme), handling both
@@ -527,7 +562,8 @@ fn rebuild_plain_http_request(
     version: &str,
     head_str: &str,
     leftover: &[u8],
-) -> Result<(Vec<u8>, ReqBodyMode)> {
+    override_host: Option<&str>,
+) -> Result<(Vec<u8>, ReqBodyMode, bool)> {
     if !validate_http_head_lines(head_str) {
         bail!("malformed HTTP header lines");
     }
@@ -598,14 +634,20 @@ fn rebuild_plain_http_request(
     }
     let is_upgrade = conn_has_upgrade && has_upgrade_hdr;
 
-    let mut rebuilt = Vec::with_capacity(head_str.len() + leftover.len() + 32);
+    let mut rebuilt = Vec::with_capacity(head_str.len() + leftover.len() + 64);
     rebuilt.extend_from_slice(format!("{method} {origin_path} {version}\r\n").as_bytes());
+    if let Some(host_val) = override_host {
+        rebuilt.extend_from_slice(format!("Host: {host_val}\r\n").as_bytes());
+    }
     for line in head_str.split("\r\n").skip(1) {
         if line.is_empty() {
             continue;
         }
         if let Some((k, _)) = line.split_once(':') {
             let key = k.trim();
+            if override_host.is_some() && key.eq_ignore_ascii_case("host") {
+                continue;
+            }
             let protected = key.eq_ignore_ascii_case("content-length")
                 || key.eq_ignore_ascii_case("transfer-encoding")
                 || key.eq_ignore_ascii_case("host")
@@ -614,7 +656,7 @@ fn rebuild_plain_http_request(
                 && (key.eq_ignore_ascii_case("proxy-connection")
                     || key.eq_ignore_ascii_case("proxy-authorization")
                     || key.eq_ignore_ascii_case("keep-alive")
-                    || (!is_upgrade && key.eq_ignore_ascii_case("connection"))
+                    || key.eq_ignore_ascii_case("connection")
                     || hop_headers.iter().any(|h| key.eq_ignore_ascii_case(h)))
             {
                 continue;
@@ -623,15 +665,14 @@ fn rebuild_plain_http_request(
         rebuilt.extend_from_slice(line.as_bytes());
         rebuilt.extend_from_slice(b"\r\n");
     }
-    if !is_upgrade {
+    if is_upgrade {
+        rebuilt.extend_from_slice(b"Connection: close, Upgrade\r\n");
+    } else {
         rebuilt.extend_from_slice(b"Connection: close\r\n");
     }
     rebuilt.extend_from_slice(b"\r\n");
 
-    let body_mode = if is_upgrade {
-        rebuilt.extend_from_slice(leftover);
-        ReqBodyMode::Tunnel
-    } else if has_transfer_encoding {
+    let body_mode = if has_transfer_encoding {
         let mut tracker = ChunkedTracker::new();
         let (consumed, done) = tracker.feed(leftover)?;
         rebuilt.extend_from_slice(&leftover[..consumed]);
@@ -650,12 +691,127 @@ fn rebuild_plain_http_request(
         ReqBodyMode::Fixed(0)
     };
 
-    Ok((rebuilt, body_mode))
+    Ok((rebuilt, body_mode, is_upgrade))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpgradeStatusVerdict {
+    Confirmed101,
+    Interim1xx,
+    Rejected,
+}
+
+enum UpgradeState {
+    None,
+    Pending {
+        head: Vec<u8>,
+        skip_interim_tail: bool,
+        tail_match: u8,
+        client_has_buffered: bool,
+    },
+    Confirmed,
+    Rejected,
+}
+
+fn classify_upgrade_response_status(head: &[u8]) -> Option<UpgradeStatusVerdict> {
+    let line_end = head.iter().position(|&b| b == b'\n');
+    if head.len() < 13 && line_end.is_none() {
+        return None;
+    }
+    if head.len() >= 13
+        && head[..7].eq_ignore_ascii_case(b"http/1.")
+        && head[7].is_ascii_digit()
+        && head[8] == b' '
+        && head[9].is_ascii_digit()
+        && head[10].is_ascii_digit()
+        && head[11].is_ascii_digit()
+        && matches!(head[12], b' ' | b'\r' | b'\n')
+    {
+        if &head[9..12] == b"101" {
+            return Some(UpgradeStatusVerdict::Confirmed101);
+        }
+        if head[9] == b'1' {
+            return Some(UpgradeStatusVerdict::Interim1xx);
+        }
+    }
+    Some(UpgradeStatusVerdict::Rejected)
+}
+
+fn advance_crlf_crlf(state: &mut u8, b: u8) -> bool {
+    *state = match (*state, b) {
+        (0, b'\r') => 1,
+        (1, b'\n') => 2,
+        (2, b'\r') => 3,
+        (3, b'\n') => 4,
+        (_, b'\r') => 1,
+        _ => 0,
+    };
+    *state == 4
+}
+
+fn feed_upgrade_response_bytes(state: &mut UpgradeState, data: &[u8]) -> Option<bool> {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let UpgradeState::Pending {
+            head,
+            skip_interim_tail,
+            tail_match,
+            ..
+        } = state
+        else {
+            return None;
+        };
+        if *skip_interim_tail {
+            if advance_crlf_crlf(tail_match, data[pos]) {
+                *skip_interim_tail = false;
+                *tail_match = 0;
+                head.clear();
+            }
+            pos += 1;
+            continue;
+        }
+        head.push(data[pos]);
+        pos += 1;
+        if let Some(verdict) = classify_upgrade_response_status(head) {
+            match verdict {
+                UpgradeStatusVerdict::Confirmed101 => {
+                    *state = UpgradeState::Confirmed;
+                    return Some(true);
+                }
+                UpgradeStatusVerdict::Rejected => {
+                    *state = UpgradeState::Rejected;
+                    return Some(false);
+                }
+                UpgradeStatusVerdict::Interim1xx => {
+                    // RFC 9110 §15.2: skip interim `1xx` header block (e.g. `100 Continue`,
+                    // `103 Early Hints`) through `\r\n\r\n`, then inspect the next status line.
+                    *tail_match = 0;
+                    let mut ended = false;
+                    for &hb in head.iter() {
+                        if advance_crlf_crlf(tail_match, hb) {
+                            ended = true;
+                            break;
+                        }
+                    }
+                    if ended {
+                        *skip_interim_tail = false;
+                        *tail_match = 0;
+                        head.clear();
+                    } else {
+                        *skip_interim_tail = true;
+                        head.clear();
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 struct SingleHttpReqStream {
     inner: TcpStream,
     body_mode: ReqBodyMode,
+    upgrade_state: UpgradeState,
     resp_done: bool,
     read_waker: Option<Waker>,
 }
@@ -676,6 +832,29 @@ impl AsyncRead for SingleHttpReqStream {
                 Pin::new(&mut this.inner).poll_read(cx, buf)
             }
             ReqBodyMode::Fixed(0) => {
+                // If an Upgrade was requested, wait for the origin's status line before either
+                // switching to `Tunnel` (on 101) or discarding follow-up requests (on non-101),
+                // while still detecting early client disconnect via non-destructive `poll_peek`.
+                if let UpgradeState::Pending {
+                    ref mut client_has_buffered,
+                    ..
+                } = this.upgrade_state
+                {
+                    this.read_waker = Some(cx.waker().clone());
+                    if !*client_has_buffered {
+                        let mut peek = [0u8; 1];
+                        let mut pbuf = ReadBuf::new(&mut peek);
+                        match this.inner.poll_peek(cx, &mut pbuf) {
+                            Poll::Pending => {}
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
+                            Poll::Ready(Ok(_)) => {
+                                *client_has_buffered = true;
+                            }
+                        }
+                    }
+                    return Poll::Pending;
+                }
                 // Drain/discard any pipelined client bytes to detect client disconnect without
                 // ever forwarding a second request to the origin; wake immediately on response EOF.
                 this.read_waker = Some(cx.waker().clone());
@@ -744,7 +923,20 @@ impl AsyncWrite for SingleHttpReqStream {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.as_mut().get_mut().inner).poll_write(cx, buf)
+        let this = self.as_mut().get_mut();
+        let res = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = res
+            && n > 0
+            && let Some(confirmed) = feed_upgrade_response_bytes(&mut this.upgrade_state, &buf[..n])
+        {
+            if confirmed {
+                this.body_mode = ReqBodyMode::Tunnel;
+            }
+            if let Some(w) = this.read_waker.take() {
+                w.wake();
+            }
+        }
+        res
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -802,32 +994,116 @@ X-Hop: secret\r\n\
 User-Agent: test";
         let pipelined =
             b"GET http://b.example/ HTTP/1.1\r\nProxy-Authorization: Basic c2VjcmV0\r\n\r\n";
-        let (rebuilt, mode) =
-            rebuild_plain_http_request("GET", "/x", "HTTP/1.1", head, pipelined).unwrap();
+        let (rebuilt, mode, is_upg) =
+            rebuild_plain_http_request("GET", "/x", "HTTP/1.1", head, pipelined, Some("a.example"))
+                .unwrap();
         let s = String::from_utf8(rebuilt).unwrap();
-        assert!(s.starts_with("GET /x HTTP/1.1\r\n"));
+        assert!(s.starts_with("GET /x HTTP/1.1\r\nHost: a.example\r\n"));
         assert!(!s.contains("Proxy-Authorization"));
         assert!(!s.contains("X-Hop"));
         assert!(!s.contains("b.example"));
         assert!(s.contains("Connection: close\r\n"));
         assert_eq!(mode, ReqBodyMode::Fixed(0));
+        assert!(!is_upg);
+
+        // Absolute-form request overrides mismatched Host header and synthesizes missing Host
+        let mismatch =
+            "GET http://allowed.example/p HTTP/1.1\r\nHost: blocked.example\r\nUser-Agent: x";
+        let (rebuilt_m, _, _) = rebuild_plain_http_request(
+            "GET",
+            "/p",
+            "HTTP/1.1",
+            mismatch,
+            b"",
+            Some("allowed.example"),
+        )
+        .unwrap();
+        let sm = String::from_utf8(rebuilt_m).unwrap();
+        assert!(sm.contains("Host: allowed.example\r\n"));
+        assert!(!sm.contains("blocked.example"));
+
+        // Upgrade request strips keep-alive, forces `Connection: close, Upgrade`, drops pipelined
+        // bytes before 101, and stays in Fixed(0) until origin confirms `HTTP/1.1 101 `.
+        let upg_head = "GET http://ws.example/chat HTTP/1.1\r\n\
+Host: ws.example\r\n\
+Proxy-Authorization: Basic c2VjcmV0\r\n\
+Connection: Upgrade, keep-alive\r\n\
+Upgrade: websocket";
+        let (rebuilt_u, mode_u, is_upg_u) = rebuild_plain_http_request(
+            "GET",
+            "/chat",
+            "HTTP/1.1",
+            upg_head,
+            pipelined,
+            Some("ws.example"),
+        )
+        .unwrap();
+        let su = String::from_utf8(rebuilt_u).unwrap();
+        assert!(is_upg_u);
+        assert_eq!(mode_u, ReqBodyMode::Fixed(0));
+        assert!(su.contains("Connection: close, Upgrade\r\n"));
+        assert!(!su.contains("keep-alive"));
+        assert!(!su.contains("Proxy-Authorization"));
+        assert!(!su.contains("b.example"));
+        assert_eq!(
+            classify_upgrade_response_status(b"HTTP/1.1 101 Switching Protocols\r\n"),
+            Some(UpgradeStatusVerdict::Confirmed101)
+        );
+        assert_eq!(
+            classify_upgrade_response_status(b"HTTP/1.1 200 OK\r\n"),
+            Some(UpgradeStatusVerdict::Rejected)
+        );
+        // Interim 1xx (e.g. 100 Continue / 103 Early Hints) followed by 101 must still confirm Upgrade.
+        let mut upg_st = UpgradeState::Pending {
+            head: Vec::new(),
+            skip_interim_tail: false,
+            tail_match: 0,
+            client_has_buffered: false,
+        };
+        assert_eq!(
+            feed_upgrade_response_bytes(
+                &mut upg_st,
+                b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 101 Switching Protocols\r\n"
+            ),
+            Some(true)
+        );
+        let mut upg_st2 = UpgradeState::Pending {
+            head: Vec::new(),
+            skip_interim_tail: false,
+            tail_match: 0,
+            client_has_buffered: false,
+        };
+        assert_eq!(
+            feed_upgrade_response_bytes(&mut upg_st2, b"HTTP/1.1 100 Continue\r\n\r\n"),
+            None
+        );
+        assert_eq!(
+            feed_upgrade_response_bytes(&mut upg_st2, b"HTTP/1.1 200 OK\r\n"),
+            Some(false)
+        );
 
         // Reject ambiguous TE + CL smuggling
         let bad = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked\r\nContent-Length: 5";
-        assert!(rebuild_plain_http_request("POST", "/", "HTTP/1.1", bad, b"").is_err());
+        assert!(rebuild_plain_http_request("POST", "/", "HTTP/1.1", bad, b"", None).is_err());
 
         // Reject bare LF header smuggling (M4)
         let smuggled = "POST http://a.example/ HTTP/1.1\r\nX-Pad: a\nTransfer-Encoding: chunked\r\nContent-Length: 5";
-        assert!(rebuild_plain_http_request("POST", "/", "HTTP/1.1", smuggled, b"").is_err());
+        assert!(rebuild_plain_http_request("POST", "/", "HTTP/1.1", smuggled, b"", None).is_err());
 
         // Chunked body stops forwarding at terminal 0\r\n\r\n so pipelined 2nd req never leaks (H2)
         let chunked_head =
             "POST http://a.example/up HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked";
         let chunked_leftover =
             b"5\r\nhello\r\n0\r\n\r\nGET http://evil.example/ HTTP/1.1\r\nProxy-Authorization: Basic secret\r\n\r\n";
-        let (rebuilt_c, mode_c) =
-            rebuild_plain_http_request("POST", "/up", "HTTP/1.1", chunked_head, chunked_leftover)
-                .unwrap();
+        let (rebuilt_c, mode_c, _) = rebuild_plain_http_request(
+            "POST",
+            "/up",
+            "HTTP/1.1",
+            chunked_head,
+            chunked_leftover,
+            None,
+        )
+        .unwrap();
         let sc = String::from_utf8(rebuilt_c).unwrap();
         assert!(sc.ends_with("5\r\nhello\r\n0\r\n\r\n"));
         assert!(!sc.contains("evil.example"));
@@ -837,24 +1113,33 @@ User-Agent: test";
         // 4 GiB Content-Length preserves leftover body on 32-bit targets (M3)
         let huge_cl =
             "POST http://a.example/big HTTP/1.1\r\nHost: a.example\r\nContent-Length: 4294967296";
-        let (rebuilt_h, mode_h) =
-            rebuild_plain_http_request("POST", "/big", "HTTP/1.1", huge_cl, b"abcd").unwrap();
+        let (rebuilt_h, mode_h, _) =
+            rebuild_plain_http_request("POST", "/big", "HTTP/1.1", huge_cl, b"abcd", None).unwrap();
         assert!(rebuilt_h.ends_with(b"\r\n\r\nabcd"));
         assert_eq!(mode_h, ReqBodyMode::Fixed(4_294_967_292));
 
         // Reject Connection nominating Content-Length / Transfer-Encoding / Host (M1)
         let conn_cl = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nConnection: Content-Length\r\nContent-Length: 4";
-        assert!(rebuild_plain_http_request("POST", "/", "HTTP/1.1", conn_cl, b"abcd").is_err());
+        assert!(
+            rebuild_plain_http_request("POST", "/", "HTTP/1.1", conn_cl, b"abcd", None).is_err()
+        );
 
         // Reject TE.TE smuggling (multiple TE headers or duplicate chunked) (M2)
         let te_id = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity";
-        assert!(rebuild_plain_http_request("POST", "/", "HTTP/1.1", te_id, b"0\r\n\r\n").is_err());
+        assert!(
+            rebuild_plain_http_request("POST", "/", "HTTP/1.1", te_id, b"0\r\n\r\n", None).is_err()
+        );
         let te_dup = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked, chunked";
-        assert!(rebuild_plain_http_request("POST", "/", "HTTP/1.1", te_dup, b"0\r\n\r\n").is_err());
+        assert!(
+            rebuild_plain_http_request("POST", "/", "HTTP/1.1", te_dup, b"0\r\n\r\n", None)
+                .is_err()
+        );
 
         // Reject +5 Content-Length and +5 / leading-WS chunk sizes (L1)
         let plus_cl = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nContent-Length: +5";
-        assert!(rebuild_plain_http_request("POST", "/", "HTTP/1.1", plus_cl, b"hello").is_err());
+        assert!(
+            rebuild_plain_http_request("POST", "/", "HTTP/1.1", plus_cl, b"hello", None).is_err()
+        );
         let mut tr = ChunkedTracker::new();
         assert!(tr.feed(b"+5\r\nhello\r\n0\r\n\r\n").is_err());
         let mut tr2 = ChunkedTracker::new();
@@ -866,6 +1151,13 @@ User-Agent: test";
         assert!(parse_http_connect_target("").is_err());
         assert!(parse_http_connect_target(":0").is_err());
         assert!(parse_http_connect_target("example.com:0").is_err());
+        assert!(parse_http_authority("example.com:0", 80).is_err());
+        assert!(parse_http_authority("example.com:99999", 80).is_err());
+        assert!(parse_http_authority("user:pass@example.com", 80).is_err());
+        assert_eq!(
+            parse_http_authority("[2001:db8::1]", 80).unwrap(),
+            TargetAddr::from_host_port("2001:db8::1", 80)
+        );
         assert_eq!(
             parse_http_connect_target("example.com:443").unwrap(),
             TargetAddr::Domain("example.com".into(), 443)

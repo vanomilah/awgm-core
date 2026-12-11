@@ -28,7 +28,12 @@ use awgm_router::{MatchContext, RouteAction};
 use crate::l3_nat::{L3NatTable, OutboundNatAction};
 use crate::relay::{InboundRuntime, normalize_sockaddr, relay_tcp, relay_tcp_forced};
 
+#[cfg(target_pointer_width = "64")]
 const MAX_TUN_TCP_FLOWS: usize = 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_TUN_TCP_FLOWS: usize = 512;
+#[cfg(target_os = "linux")]
+const MAX_TUN_SYN_HALF_OPEN: usize = 64;
 const MAX_TUN_UDP_FLOWS: usize = 1024;
 const MAX_L3_PINNED_FLOWS: usize = 4096;
 const MAX_L3_STAGED_PACKETS: usize = 32;
@@ -46,18 +51,21 @@ const TUN_CHAN_SLOTS: usize = 16;
 #[cfg(all(target_os = "linux", not(target_pointer_width = "64")))]
 const TUN_CHAN_SLOTS: usize = 8;
 // Per-flow smoltcp buffers are allocated eagerly, so the worst case is
-// `MAX_TUN_TCP_FLOWS * (RX + TX)`: ~192 MiB on 64-bit, ~96 MiB on 32-bit MIPS.
+// `MAX_TUN_TCP_FLOWS * (RX + TX)`: ~192 MiB on 64-bit, ~24 MiB on 32-bit MIPS.
 // RX (client upload) is smaller than TX (download to client) since LAN RTT is tiny.
 #[cfg(target_pointer_width = "64")]
 const TUN_TCP_RX_BUF_BYTES: usize = 64 * 1024;
 #[cfg(target_pointer_width = "64")]
 const TUN_TCP_TX_BUF_BYTES: usize = 128 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
-const TUN_TCP_RX_BUF_BYTES: usize = 32 * 1024;
+const TUN_TCP_RX_BUF_BYTES: usize = 16 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
-const TUN_TCP_TX_BUF_BYTES: usize = 64 * 1024;
+const TUN_TCP_TX_BUF_BYTES: usize = 32 * 1024;
 /// Upper bound on establishing an upstream UDP session (blackholed servers must not pin flows).
 const TUN_UDP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on sending a single UDP datagram over a potentially stalled TCP-tunneled outbound.
+#[cfg(target_os = "linux")]
+const TUN_UDP_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Cross-architecture `TUNSETIFF` ioctl constant (`_IOW('T', 202, int)`):
 /// MIPS uses `_IOC_WRITE = 0x8000_0000`, while x86_64/aarch64 use `0x4000_0000`.
@@ -339,6 +347,25 @@ async fn run_tun_loop(
         for (key, flow) in tcp_flows.iter_mut() {
             let sock = sockets.get_mut::<tcp::Socket>(flow.handle);
 
+            // Spawn deferred `relay_tcp` only once the client completes the 3-way TCP handshake
+            // (leaving `SynReceived`), preventing half-open SYN floods or immediately-reset
+            // `Closed` sockets (with no unread data) from dialing upstreams.
+            if sock.state() == TcpState::Closed && !sock.can_recv() {
+                flow.pending_relay = None;
+            } else if !matches!(sock.state(), TcpState::SynReceived | TcpState::Listen)
+                && let Some(stream) = flow.pending_relay.take()
+            {
+                spawn_tun_tcp_relay(
+                    Arc::clone(&rt),
+                    tag.clone(),
+                    forced_outbound.clone(),
+                    sniff,
+                    sniff_override,
+                    *key,
+                    stream,
+                );
+            }
+
             // C4 + M2: Drain all immediately available slices while channel has capacity
             // (reserving BEFORE dequeuing so backpressure shrinks TCP receive window losslessly).
             let mut sender_closed = false;
@@ -436,7 +463,8 @@ async fn run_tun_loop(
             if matches!(
                 sock.state(),
                 TcpState::CloseWait | TcpState::Established | TcpState::SynReceived
-            ) && flow.pending_down_pos >= flow.pending_down.len()
+            ) && flow.pending_relay.is_none()
+                && flow.pending_down_pos >= flow.pending_down.len()
                 && (flow.down_eof || (flow.from_relay.is_closed() && flow.from_relay.is_empty()))
             {
                 if sock.state() == TcpState::SynReceived
@@ -621,11 +649,53 @@ struct TcpFlowEntry {
     handle: SocketHandle,
     to_relay: Option<mpsc::Sender<Vec<u8>>>,
     from_relay: mpsc::Receiver<Vec<u8>>,
+    pending_relay: Option<ChannelStream>,
     pending_down: Vec<u8>,
     pending_down_pos: usize,
     down_eof: bool,
     created_at: Instant,
     closing_since: Option<Instant>,
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_tun_tcp_relay(
+    rt_c: Arc<InboundRuntime>,
+    tag_s: String,
+    forced: Option<String>,
+    sniff: bool,
+    sniff_override: bool,
+    key: FlowKey,
+    stream: ChannelStream,
+) {
+    tokio::spawn(async move {
+        let res = if let Some(ob_tag) = forced {
+            relay_tcp_forced(
+                rt_c,
+                &tag_s,
+                key.src,
+                stream,
+                TargetAddr::Ip(key.dst),
+                &ob_tag,
+            )
+            .await
+        } else {
+            relay_tcp(
+                rt_c,
+                &tag_s,
+                "tun",
+                key.src,
+                stream,
+                TargetAddr::Ip(key.dst),
+                None,
+                sniff,
+                sniff_override,
+            )
+            .await
+        };
+        if let Err(e) = res {
+            log::debug!("tun tcp {} -> {} error: {e:#}", key.src, key.dst);
+        }
+    });
 }
 
 struct UdpFlowEntry {
@@ -1384,6 +1454,15 @@ fn handle_incoming_ip_packet(
                 if tcp_flows.len() >= MAX_TUN_TCP_FLOWS {
                     return;
                 }
+                let syn_half_open = tcp_flows
+                    .values()
+                    .filter(|f| {
+                        sockets.get::<tcp::Socket>(f.handle).state() == TcpState::SynReceived
+                    })
+                    .count();
+                if syn_half_open >= MAX_TUN_SYN_HALF_OPEN {
+                    return;
+                }
                 let rx_buf = tcp::SocketBuffer::new(vec![0u8; TUN_TCP_RX_BUF_BYTES]);
                 let tx_buf = tcp::SocketBuffer::new(vec![0u8; TUN_TCP_TX_BUF_BYTES]);
                 let mut sock = tcp::Socket::new(rx_buf, tx_buf);
@@ -1400,33 +1479,24 @@ fn handle_incoming_ip_packet(
                 iface.poll(smol_now(start_instant), device, sockets);
 
                 let expected_remote = IpEndpoint::new(to_smol_ip(src_ip), src_port);
-                let accepted = {
+                let sock_state = {
                     let s = sockets.get::<tcp::Socket>(handle);
-                    s.state() != TcpState::Listen
+                    if s.state() != TcpState::Listen
                         && s.state() != TcpState::Closed
                         && s.remote_endpoint() == Some(expected_remote)
+                    {
+                        Some(s.state())
+                    } else {
+                        None
+                    }
                 };
-                if !accepted {
+                let Some(sock_state) = sock_state else {
                     sockets.remove(handle);
                     return;
-                }
+                };
 
                 let (to_relay_tx, to_relay_rx) = mpsc::channel::<Vec<u8>>(TUN_CHAN_SLOTS);
                 let (from_relay_tx, from_relay_rx) = mpsc::channel::<Vec<u8>>(TUN_CHAN_SLOTS);
-                tcp_flows.insert(
-                    key,
-                    TcpFlowEntry {
-                        handle,
-                        to_relay: Some(to_relay_tx),
-                        from_relay: from_relay_rx,
-                        pending_down: Vec::new(),
-                        pending_down_pos: 0,
-                        down_eof: false,
-                        created_at: now,
-                        closing_since: None,
-                    },
-                );
-
                 let stream = ChannelStream {
                     rx: to_relay_rx,
                     rx_buf: Vec::new(),
@@ -1435,38 +1505,34 @@ fn handle_incoming_ip_packet(
                     reserve_fut: None,
                     wake: Arc::clone(wake_notify),
                 };
-                let rt_c = Arc::clone(rt);
-                let tag_s = tag.to_string();
-                let forced = forced_outbound.map(|s| s.to_string());
-                tokio::spawn(async move {
-                    let res = if let Some(ob_tag) = forced {
-                        relay_tcp_forced(
-                            rt_c,
-                            &tag_s,
-                            key.src,
-                            stream,
-                            TargetAddr::Ip(key.dst),
-                            &ob_tag,
-                        )
-                        .await
-                    } else {
-                        relay_tcp(
-                            rt_c,
-                            &tag_s,
-                            "tun",
-                            key.src,
-                            stream,
-                            TargetAddr::Ip(key.dst),
-                            None,
-                            sniff,
-                            sniff_override,
-                        )
-                        .await
-                    };
-                    if let Err(e) = res {
-                        log::debug!("tun tcp {} -> {} error: {e:#}", key.src, key.dst);
-                    }
-                });
+                let pending_relay = if sock_state == TcpState::SynReceived {
+                    Some(stream)
+                } else {
+                    spawn_tun_tcp_relay(
+                        Arc::clone(rt),
+                        tag.to_string(),
+                        forced_outbound.map(|s| s.to_string()),
+                        sniff,
+                        sniff_override,
+                        key,
+                        stream,
+                    );
+                    None
+                };
+                tcp_flows.insert(
+                    key,
+                    TcpFlowEntry {
+                        handle,
+                        to_relay: Some(to_relay_tx),
+                        from_relay: from_relay_rx,
+                        pending_relay,
+                        pending_down: Vec::new(),
+                        pending_down_pos: 0,
+                        down_eof: false,
+                        created_at: now,
+                        closing_since: None,
+                    },
+                );
                 return;
             }
             device.push_rx(ip_pkt);
@@ -1713,7 +1779,14 @@ fn handle_incoming_ip_packet(
                                 break;
                             };
                             deadline.as_mut().reset(tokio::time::Instant::now() + idle);
-                            if pkt_arc.send_to(&data, &dial_target).await.is_err() {
+                            if !matches!(
+                                tokio::time::timeout(
+                                    TUN_UDP_SEND_TIMEOUT,
+                                    pkt_arc.send_to(&data, &dial_target)
+                                )
+                                .await,
+                                Ok(Ok(_))
+                            ) {
                                 break;
                             }
                         }
@@ -2294,8 +2367,9 @@ fn open_linux_tun(
         .collect();
     let actual_name = String::from_utf8_lossy(&actual_bytes).into_owned();
 
-    if !external_configuration {
-        let _ = configure_tun_interface(&actual_name, mtu, addrs);
+    if !external_configuration && let Err(e) = configure_tun_interface(&actual_name, mtu, addrs) {
+        unsafe { libc::close(fd) };
+        return Err(e).with_context(|| format!("configure TUN interface '{actual_name}'"));
     }
     Ok((fd, actual_name))
 }
@@ -2320,42 +2394,58 @@ fn configure_tun_interface(name: &str, mtu: usize, addrs: &[String]) -> Result<(
     }
 
     ifr.ifr_ifru.ifru_mtu = mtu as libc::c_int;
-    unsafe { libc::ioctl(ctl, libc::SIOCSIFMTU as _, &ifr) };
+    if unsafe { libc::ioctl(ctl, libc::SIOCSIFMTU as _, &ifr) } < 0 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("SIOCSIFMTU({mtu}) failed on '{name}'"));
+    }
 
     for addr_str in addrs {
         if let Ok(net) = addr_str.parse::<ipnet::Ipv4Net>() {
             let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
             sa.sin_family = libc::AF_INET as libc::sa_family_t;
             sa.sin_addr.s_addr = u32::from_ne_bytes(net.addr().octets());
-            unsafe {
+            let rc_addr = unsafe {
                 std::ptr::copy_nonoverlapping(
                     (&sa as *const libc::sockaddr_in).cast::<u8>(),
                     (&mut ifr.ifr_ifru.ifru_addr as *mut libc::sockaddr).cast::<u8>(),
                     std::mem::size_of::<libc::sockaddr_in>(),
                 );
-                libc::ioctl(ctl, libc::SIOCSIFADDR as _, &ifr);
+                libc::ioctl(ctl, libc::SIOCSIFADDR as _, &ifr)
+            };
+            if rc_addr < 0 {
+                return Err(io::Error::last_os_error())
+                    .with_context(|| format!("SIOCSIFADDR({net}) failed on '{name}'"));
             }
 
             let mut mask_sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
             mask_sa.sin_family = libc::AF_INET as libc::sa_family_t;
             mask_sa.sin_addr.s_addr = u32::from_ne_bytes(net.netmask().octets());
-            unsafe {
+            let rc_mask = unsafe {
                 std::ptr::copy_nonoverlapping(
                     (&mask_sa as *const libc::sockaddr_in).cast::<u8>(),
                     (&mut ifr.ifr_ifru.ifru_addr as *mut libc::sockaddr).cast::<u8>(),
                     std::mem::size_of::<libc::sockaddr_in>(),
                 );
-                libc::ioctl(ctl, libc::SIOCSIFNETMASK as _, &ifr);
+                libc::ioctl(ctl, libc::SIOCSIFNETMASK as _, &ifr)
+            };
+            if rc_mask < 0 {
+                return Err(io::Error::last_os_error())
+                    .with_context(|| format!("SIOCSIFNETMASK({net}) failed on '{name}'"));
             }
             break;
         }
     }
 
+    if unsafe { libc::ioctl(ctl, libc::SIOCGIFFLAGS as _, &mut ifr) } < 0 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("SIOCGIFFLAGS failed on '{name}'"));
+    }
     unsafe {
-        if libc::ioctl(ctl, libc::SIOCGIFFLAGS as _, &mut ifr) == 0 {
-            ifr.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
-            libc::ioctl(ctl, libc::SIOCSIFFLAGS as _, &ifr);
-        }
+        ifr.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+    }
+    if unsafe { libc::ioctl(ctl, libc::SIOCSIFFLAGS as _, &ifr) } < 0 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("SIOCSIFFLAGS(IFF_UP) failed on '{name}'"));
     }
 
     // Configure IPv6 address(es) on the TUN interface via AF_INET6 SIOCSIFADDR (`in6_ifreq`)
@@ -2382,8 +2472,14 @@ fn configure_tun_interface(name: &str, mtu: usize, addrs: &[String]) -> Result<(
                                 ifr6_prefixlen: u32::from(net6.prefix_len()),
                                 ifr6_ifindex: ifindex as libc::c_int,
                             };
-                            unsafe {
-                                libc::ioctl(ctl6, libc::SIOCSIFADDR as _, &req6);
+                            let rc6 = unsafe { libc::ioctl(ctl6, libc::SIOCSIFADDR as _, &req6) };
+                            if rc6 < 0 {
+                                let err = io::Error::last_os_error();
+                                if err.raw_os_error() != Some(libc::EEXIST) {
+                                    log::warn!(
+                                        "TUN '{name}': optional IPv6 SIOCSIFADDR({net6}) failed: {err}"
+                                    );
+                                }
                             }
                         }
                     }
@@ -3073,6 +3169,7 @@ mod tests {
                 handle: srv_h,
                 to_relay: Some(tx_a),
                 from_relay: rx_down_a,
+                pending_relay: None,
                 pending_down: Vec::new(),
                 pending_down_pos: 0,
                 down_eof: false,
@@ -3206,6 +3303,7 @@ mod tests {
                 handle: srv_h,
                 to_relay: Some(to_tx),
                 from_relay: from_rx,
+                pending_relay: None,
                 pending_down: Vec::new(),
                 pending_down_pos: 0,
                 down_eof: false,
@@ -3282,6 +3380,7 @@ mod tests {
                 handle: srv2_h,
                 to_relay: Some(to_tx2),
                 from_relay: from_rx2,
+                pending_relay: None,
                 pending_down: Vec::new(),
                 pending_down_pos: 0,
                 down_eof: false,

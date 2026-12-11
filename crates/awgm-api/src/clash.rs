@@ -866,9 +866,40 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             });
         }
         let mut results = std::collections::BTreeMap::new();
-        while let Some(joined) = join_set.join_next().await {
-            if let Ok((member, Some(delay))) = joined {
-                results.insert(member, delay);
+        let outer_deadline = tokio::time::Instant::now()
+            + Duration::from_millis(timeout_ms.clamp(100, 60_000))
+                .saturating_mul(2)
+                .clamp(Duration::from_secs(5), Duration::from_secs(60));
+        let mut eof_buf = [0u8; 16];
+        let mut watch_eof = true;
+        loop {
+            tokio::select! {
+                joined = join_set.join_next() => {
+                    match joined {
+                        Some(Ok((member, Some(delay)))) => {
+                            results.insert(member, delay);
+                        }
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+                _ = tokio::time::sleep_until(outer_deadline) => {
+                    join_set.abort_all();
+                    break;
+                }
+                r = stream.read(&mut eof_buf), if watch_eof => {
+                    match r {
+                        Ok(0) | Err(_) => {
+                            // Client disconnected: cancel all remaining delay probes immediately.
+                            join_set.abort_all();
+                            return Ok(());
+                        }
+                        Ok(_) => {
+                            // Unexpected trailing client bytes: stop reading to avoid spinning.
+                            watch_eof = false;
+                        }
+                    }
+                }
             }
         }
         if results.is_empty() {

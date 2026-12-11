@@ -1,21 +1,156 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{Semaphore, mpsc};
 
 use awgm_proto::config::{InboundConfig, InboundUser};
-use awgm_proto::{Network, PacketStream, TargetAddr};
+use awgm_proto::{Network, TargetAddr};
 use awgm_router::{MatchContext, RouteAction};
 
 use crate::relay::{InboundRuntime, normalize_sockaddr, parse_listen_addr, relay_tcp};
 
 const SOCKS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(target_pointer_width = "32")]
+const MAX_SOCKS_UDP_ASSOCS: usize = 32;
+#[cfg(not(target_pointer_width = "32"))]
+const MAX_SOCKS_UDP_ASSOCS: usize = 128;
+#[cfg(target_pointer_width = "32")]
+const MAX_UDP_ASSOC_UPSTREAMS: usize = 16;
+#[cfg(not(target_pointer_width = "32"))]
 const MAX_UDP_ASSOC_UPSTREAMS: usize = 64;
+#[cfg(target_pointer_width = "32")]
+const SOCKS_UDP_BUF_SIZE: usize = 4096;
+#[cfg(not(target_pointer_width = "32"))]
+const SOCKS_UDP_BUF_SIZE: usize = 8192;
+const MAX_SOCKS_DNS_TASKS: usize = 64;
+const SOCKS_UDP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const SOCKS_UDP_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const SOCKS_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+static SOCKS_UDP_ASSOC_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static SOCKS_DNS_TASK_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn has_dynamic_selector_in_udp_path(
+    root_tag: &str,
+    outbounds: &awgm_outbound::OutboundRegistry,
+) -> bool {
+    let mut visited = HashSet::new();
+    let mut stack = vec![root_tag.to_string()];
+    while let Some(tag) = stack.pop() {
+        if visited.len() >= 64 {
+            return true;
+        }
+        if !visited.insert(tag.clone()) {
+            continue;
+        }
+        let Some(ob) = outbounds.get(&tag) else {
+            return true;
+        };
+        if ob.kind() == "Selector" {
+            return true;
+        }
+        if let Some(members) = ob.all_members() {
+            for m in members {
+                if !visited.contains(&m) {
+                    stack.push(m);
+                }
+            }
+        } else if ob.kind().eq_ignore_ascii_case("direct")
+            && let Some(detour) = ob.detour_tag()
+            && !visited.contains(detour)
+        {
+            stack.push(detour.to_string());
+        }
+    }
+    false
+}
+
+/// Resolve the concrete outbound to dial for a SOCKS5 UDP associate packet and whether its
+/// `PacketStream` can safely be shared across multiple destinations (`can_mux`).
+///
+/// Unwraps top-level `Selector` groups to pin the chosen member before inspecting
+/// `udp_multiplexes_targets()` and dialing, preventing a TOCTOU race where a concurrent Clash API
+/// switch swaps a multiplexing member for a single-target one. Does not unwrap
+/// `URLTest`/`Fallback` (preserving failover) or `detour` chains, and fails closed (`can_mux =
+/// false`) if any nested `Selector` is reachable (including via `Direct` detours) or if the
+/// currently selected primary leaf does not support UDP.
+fn resolve_socks_udp_mux_policy(
+    outbound_tag: &str,
+    outbounds: &awgm_outbound::OutboundRegistry,
+) -> Option<(awgm_proto::OutboundRef, String, String, bool)> {
+    let mut dial_ob = outbounds.get(outbound_tag)?;
+    let mut resolved_tag = outbound_tag.to_string();
+    let mut seen_sel = HashSet::new();
+    seen_sel.insert(resolved_tag.clone());
+    for _ in 0..8 {
+        if dial_ob.kind() != "Selector" {
+            break;
+        }
+        let Some(next) = dial_ob.selected() else {
+            break;
+        };
+        if !seen_sel.insert(next.clone()) {
+            break;
+        }
+        let Some(next_ob) = outbounds.get(&next) else {
+            break;
+        };
+        resolved_tag = next;
+        dial_ob = next_ob;
+    }
+
+    let mut selected_ob = Arc::clone(&dial_ob);
+    let mut seen_grp = HashSet::new();
+    seen_grp.insert(resolved_tag.clone());
+    for _ in 0..8 {
+        let next = if let Some(sel) = selected_ob.selected() {
+            sel
+        } else if selected_ob.kind().eq_ignore_ascii_case("direct")
+            && let Some(detour) = selected_ob.detour_tag()
+        {
+            detour.to_string()
+        } else {
+            break;
+        };
+        if !seen_grp.insert(next.clone()) {
+            break;
+        }
+        let Some(next_ob) = outbounds.get(&next) else {
+            break;
+        };
+        selected_ob = next_ob;
+    }
+
+    let chain = outbounds.resolve_chain(&resolved_tag);
+    let leaf_tag = chain
+        .last()
+        .cloned()
+        .unwrap_or_else(|| resolved_tag.clone());
+    let selected_has_unresolved_direct_detour =
+        selected_ob.kind().eq_ignore_ascii_case("direct") && selected_ob.detour_tag().is_some();
+    let can_mux = dial_ob.kind() != "Selector"
+        && selected_ob.selected().is_none()
+        && !selected_has_unresolved_direct_detour
+        && selected_ob.supports_udp()
+        && dial_ob.supports_udp()
+        && dial_ob.udp_multiplexes_targets()
+        && !has_dynamic_selector_in_udp_path(&resolved_tag, outbounds);
+    Some((dial_ob, resolved_tag, leaf_tag, can_mux))
+}
+
+fn socks_udp_assoc_sem() -> &'static Arc<Semaphore> {
+    SOCKS_UDP_ASSOC_SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_SOCKS_UDP_ASSOCS)))
+}
+
+fn socks_dns_task_sem() -> &'static Arc<Semaphore> {
+    SOCKS_DNS_TASK_SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_SOCKS_DNS_TASKS)))
+}
 
 pub async fn run_socks_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> Result<()> {
     let host = cfg.listen.as_deref().unwrap_or("127.0.0.1");
@@ -178,6 +313,12 @@ async fn handle_socks5_udp_associate(
     cfg: &InboundConfig,
     rt: Arc<InboundRuntime>,
 ) -> Result<()> {
+    let Ok(_assoc_permit) = Arc::clone(socks_udp_assoc_sem()).try_acquire_owned() else {
+        let _ = tcp_ctrl
+            .write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+        bail!("SOCKS5 UDP associate concurrency limit reached");
+    };
     let peer = normalize_sockaddr(peer);
     let local_ip = normalize_sockaddr(tcp_ctrl.local_addr()?).ip();
     let udp_bind = SocketAddr::new(local_ip, 0);
@@ -199,19 +340,29 @@ async fn handle_socks5_udp_associate(
     reply.extend_from_slice(&bound.port().to_be_bytes());
     tcp_ctrl.write_all(&reply).await?;
 
-    let mut buf = vec![0u8; 65_535];
+    let mut buf = vec![0u8; SOCKS_UDP_BUF_SIZE + 512];
     let mut ctrl_buf = [0u8; 16];
     let mut client_udp: Option<SocketAddr> = None;
 
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
     struct UdpUpstreamEntry {
-        stream: Arc<Box<dyn PacketStream>>,
-        recv_task: tokio::task::JoinHandle<()>,
+        tx: mpsc::Sender<(Vec<u8>, TargetAddr)>,
+        task: AbortOnDrop,
         last_used: Instant,
     }
 
-    // M6: Couple upstream streams with their receiver tasks so errors and LRU eviction abort
-    // tasks immediately without leaking memory or locking out new VLESS UDP destinations.
+    // Couple each upstream relay (dial + TX + RX) in one task fed via bounded channel so slow
+    // dials never freeze other flows or TCP control EOF, and eviction/close cancels cleanly.
     let mut upstreams: HashMap<String, UdpUpstreamEntry> = HashMap::new();
+    let (down_act_tx, mut down_act_rx) = mpsc::channel::<()>(16);
+    let deadline = tokio::time::sleep(SOCKS_UDP_IDLE_TIMEOUT);
+    tokio::pin!(deadline);
 
     loop {
         tokio::select! {
@@ -221,8 +372,15 @@ async fn handle_socks5_udp_associate(
                     Ok(_) => {}
                 }
             }
-            udp_res = tokio::time::timeout(Duration::from_secs(60), udp_sock.recv_from(&mut buf)) => {
-                let Ok(Ok((n, src))) = udp_res else {
+            _ = &mut deadline => break,
+            act = down_act_rx.recv() => {
+                if act.is_none() {
+                    break;
+                }
+                deadline.as_mut().reset(tokio::time::Instant::now() + SOCKS_UDP_IDLE_TIMEOUT);
+            }
+            udp_res = udp_sock.recv_from(&mut buf) => {
+                let Ok((n, src)) = udp_res else {
                     break;
                 };
                 let src = normalize_sockaddr(src);
@@ -237,6 +395,7 @@ async fn handle_socks5_udp_associate(
                 } else {
                     client_udp = Some(src);
                 }
+                deadline.as_mut().reset(tokio::time::Instant::now() + SOCKS_UDP_IDLE_TIMEOUT);
 
                 if n < 4 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
                     continue;
@@ -258,18 +417,23 @@ async fn handle_socks5_udp_associate(
                     continue;
                 }
                 if decision.action == RouteAction::HijackDns {
-                    if let Some(dns) = rt.dns.clone() {
+                    if let Some(dns) = rt.dns.clone()
+                        && let Ok(dns_permit) = Arc::clone(socks_dns_task_sem()).try_acquire_owned()
+                    {
                         let query = payload.to_vec();
                         let reply_target = target.clone();
                         let sock_tx = Arc::clone(&udp_sock);
+                        let act_tx = down_act_tx.clone();
                         let client_ip = peer.ip();
                         tokio::spawn(async move {
+                            let _dns_permit = dns_permit;
                             if let Some(reply) =
                                 dns.handle_query_with_client(&query, Some(client_ip)).await
                             {
                                 let mut frame = Vec::with_capacity(32 + reply.len());
                                 frame.extend_from_slice(&[0x00, 0x00, 0x00]);
                                 if reply_target.encode_socks5(&mut frame).is_ok() {
+                                    let _ = act_tx.try_send(());
                                     frame.extend_from_slice(&reply);
                                     let _ = sock_tx.send_to(&frame, src).await;
                                 }
@@ -283,73 +447,69 @@ async fn handle_socks5_udp_associate(
                 } else {
                     target
                 };
-                let Some(ob) = rt.outbounds.get(&decision.outbound) else {
+                // Prune finished upstream tasks so dead upstreams are redialed cleanly.
+                upstreams.retain(|_, v| !v.task.0.is_finished());
+
+                let Some((dial_ob, resolved_tag, leaf_tag, can_mux)) =
+                    resolve_socks_udp_mux_policy(&decision.outbound, &rt.outbounds)
+                else {
                     continue;
                 };
-
-                // Prune finished receiver tasks so dead upstreams are redialed cleanly.
-                upstreams.retain(|_, v| !v.recv_task.is_finished());
-
-                // Resolve leaf outbound (through Selector/URLTest) to check whether UDP
-                // multiplexes targets (false for VLESS; DirectPacketStream is dual-stack).
-                // When the selected leaf is TCP-only (UDP routed to a dynamic backup), key per
-                // target so health-check failover is never pinned to a stale shared backup entry.
-                let chain = rt.outbounds.resolve_chain(&decision.outbound);
-                let leaf_tag = chain
-                    .last()
-                    .map(|s| s.as_str())
-                    .unwrap_or(decision.outbound.as_str());
-                let leaf_supports_udp = rt
-                    .outbounds
-                    .get(leaf_tag)
-                    .is_some_and(|leaf| leaf.supports_udp());
-                let can_mux = leaf_supports_udp && ob.udp_multiplexes_targets();
-                let mut cache_key = if !can_mux {
-                    format!("{}|{}|{}", decision.outbound, leaf_tag, dial_target.to_host_port())
+                let cache_key = if !can_mux {
+                    format!(
+                        "{}|{}|{}|{}",
+                        decision.outbound,
+                        resolved_tag,
+                        leaf_tag,
+                        dial_target.to_host_port()
+                    )
                 } else {
-                    format!("{}|{}", decision.outbound, leaf_tag)
+                    format!("{}|{}|{}", decision.outbound, resolved_tag, leaf_tag)
                 };
 
-                let stream_arc = if let Some(existing) = upstreams.get_mut(&cache_key) {
+                if let Some(existing) = upstreams.get_mut(&cache_key) {
                     existing.last_used = Instant::now();
-                    Arc::clone(&existing.stream)
-                } else {
-                    if upstreams.len() >= MAX_UDP_ASSOC_UPSTREAMS
-                        && let Some(oldest_key) = upstreams
-                            .iter()
-                            .min_by_key(|(_, v)| v.last_used)
-                            .map(|(k, _)| k.clone())
-                        && let Some(evicted) = upstreams.remove(&oldest_key)
+                    if let Err(mpsc::error::TrySendError::Closed(_)) =
+                        existing.tx.try_send((payload.to_vec(), dial_target.clone()))
                     {
-                        evicted.recv_task.abort();
+                        upstreams.remove(&cache_key);
+                    } else {
+                        continue;
                     }
-                    // Bounded so a hung upstream cannot stall the whole association loop.
+                }
+
+                if upstreams.len() >= MAX_UDP_ASSOC_UPSTREAMS
+                    && let Some(oldest_key) = upstreams
+                        .iter()
+                        .min_by_key(|(_, v)| v.last_used)
+                        .map(|(k, _)| k.clone())
+                {
+                    upstreams.remove(&oldest_key);
+                }
+
+                let (tx, mut rx) = mpsc::channel::<(Vec<u8>, TargetAddr)>(32);
+                let _ = tx.try_send((payload.to_vec(), dial_target.clone()));
+                let sock_tx = Arc::clone(&udp_sock);
+                let act_tx = down_act_tx.clone();
+                let c_addr = src;
+                let client_ip = peer.ip();
+                let first_target = dial_target;
+                let task = AbortOnDrop(tokio::spawn(async move {
                     let Ok(Ok(pkt_stream)) = tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
-                        awgm_proto::scope_client_ip(peer.ip(), ob.dial_udp(&dial_target)),
+                        SOCKS_UDP_DIAL_TIMEOUT,
+                        awgm_proto::scope_client_ip(client_ip, dial_ob.dial_udp(&first_target)),
                     )
                     .await
                     else {
-                        continue;
+                        return;
                     };
-                    // Re-check multiplexing after async dial to close any TOCTOU window if a
-                    // group selection switched to a non-multiplexing member while dialing.
-                    if can_mux && !ob.udp_multiplexes_targets() {
-                        cache_key = format!(
-                            "{}|{}|{}",
-                            decision.outbound,
-                            leaf_tag,
-                            dial_target.to_host_port()
-                        );
-                    }
-                    let pkt_arc = Arc::new(pkt_stream);
-                    let pkt_rx = Arc::clone(&pkt_arc);
-                    let sock_tx = Arc::clone(&udp_sock);
-                    let c_addr = src;
-                    let recv_task = tokio::spawn(async move {
-                        let mut rbuf = vec![0u8; 65_535];
-                        let mut frame = Vec::with_capacity(65_535);
-                        while let Ok((rn, from_addr)) = pkt_rx.recv_from(&mut rbuf).await {
+                    let pkt_stream: Arc<dyn awgm_proto::PacketStream> = Arc::from(pkt_stream);
+                    let rx_stream = Arc::clone(&pkt_stream);
+                    let mut rx_task = AbortOnDrop(tokio::spawn(async move {
+                        let mut rbuf = vec![0u8; SOCKS_UDP_BUF_SIZE];
+                        let mut frame = Vec::with_capacity(SOCKS_UDP_BUF_SIZE + 64);
+                        while let Ok((rn, from_addr)) = rx_stream.recv_from(&mut rbuf).await {
+                            let _ = act_tx.try_send(());
                             frame.clear();
                             frame.extend_from_slice(&[0x00, 0x00, 0x00]);
                             if from_addr.encode_socks5(&mut frame).is_ok() {
@@ -357,31 +517,106 @@ async fn handle_socks5_udp_associate(
                                 let _ = sock_tx.send_to(&frame, c_addr).await;
                             }
                         }
-                    });
-                    if let Some(replaced) = upstreams.insert(
-                        cache_key.clone(),
-                        UdpUpstreamEntry {
-                            stream: Arc::clone(&pkt_arc),
-                            recv_task,
-                            last_used: Instant::now(),
-                        },
-                    ) {
-                        replaced.recv_task.abort();
+                    }));
+                    loop {
+                        tokio::select! {
+                            _ = &mut rx_task.0 => break,
+                            send_item = rx.recv() => {
+                                let Some((data, tgt)) = send_item else {
+                                    break;
+                                };
+                                if !matches!(
+                                    tokio::time::timeout(
+                                        SOCKS_UDP_SEND_TIMEOUT,
+                                        pkt_stream.send_to(&data, &tgt)
+                                    )
+                                    .await,
+                                    Ok(Ok(_))
+                                ) {
+                                    break;
+                                }
+                            }
+                        }
                     }
-                    pkt_arc
-                };
-
-                if stream_arc.send_to(payload, &dial_target).await.is_err()
-                    && let Some(removed) = upstreams.remove(&cache_key)
-                {
-                    removed.recv_task.abort();
-                }
+                }));
+                upstreams.insert(
+                    cache_key,
+                    UdpUpstreamEntry {
+                        tx,
+                        task,
+                        last_used: Instant::now(),
+                    },
+                );
             }
         }
     }
 
-    for (_, entry) in upstreams {
-        entry.recv_task.abort();
-    }
+    drop(upstreams);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use awgm_outbound::OutboundRegistry;
+    use awgm_proto::config::Config;
+
+    #[test]
+    fn socks_udp_mux_policy_handles_direct_detours_and_nested_selectors() {
+        let cfg = Config::from_json_str(
+            r#"{
+                "outbounds": [
+                    {"tag": "direct-a", "type": "direct"},
+                    {"tag": "direct-b", "type": "direct"},
+                    {"tag": "http-tcp", "type": "http", "server": "127.0.0.1", "server_port": 8080},
+                    {"tag": "sel", "type": "selector", "outbounds": ["direct-a", "http-tcp"], "default": "direct-a"},
+                    {"tag": "direct-via-sel", "type": "direct", "detour": "sel"},
+                    {"tag": "auto-with-direct-sel", "type": "urltest", "outbounds": ["direct-via-sel", "direct-b"]},
+                    {"tag": "auto-tcp-primary", "type": "fallback", "outbounds": ["http-tcp", "direct-a", "direct-b"]},
+                    {"tag": "direct-via-tcp-auto", "type": "direct", "detour": "auto-tcp-primary"},
+                    {"tag": "auto-all-udp", "type": "urltest", "outbounds": ["direct-a", "direct-b"]}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let reg = OutboundRegistry::from_config(&cfg).unwrap();
+
+        // Plain Direct multiplexes safely.
+        let (dial_ob, resolved, _, can_mux) =
+            resolve_socks_udp_mux_policy("direct-a", &reg).unwrap();
+        assert_eq!(dial_ob.tag(), "direct-a");
+        assert_eq!(resolved, "direct-a");
+        assert!(can_mux);
+
+        // Top-level Selector pins the selected member directly and multiplexes safely.
+        let (dial_ob, resolved, _, can_mux) = resolve_socks_udp_mux_policy("sel", &reg).unwrap();
+        assert_eq!(dial_ob.tag(), "direct-a");
+        assert_eq!(resolved, "direct-a");
+        assert!(can_mux);
+
+        // Direct detouring into a Selector must NOT multiplex (nested Selector TOCTOU).
+        let (dial_ob, _, _, can_mux) =
+            resolve_socks_udp_mux_policy("direct-via-sel", &reg).unwrap();
+        assert_eq!(dial_ob.tag(), "direct-via-sel");
+        assert!(!can_mux);
+
+        // URLTest containing Direct(detour = Selector) must NOT multiplex.
+        let (dial_ob, _, _, can_mux) =
+            resolve_socks_udp_mux_policy("auto-with-direct-sel", &reg).unwrap();
+        assert_eq!(dial_ob.tag(), "auto-with-direct-sel");
+        assert!(!can_mux);
+
+        // Fallback with TCP-only primary (and Direct detouring to it) must NOT multiplex.
+        let (_, _, _, can_mux_auto) =
+            resolve_socks_udp_mux_policy("auto-tcp-primary", &reg).unwrap();
+        assert!(!can_mux_auto);
+        let (_, _, _, can_mux_detour) =
+            resolve_socks_udp_mux_policy("direct-via-tcp-auto", &reg).unwrap();
+        assert!(!can_mux_detour);
+
+        // URLTest whose primary and backups all multiplex UDP without nested Selectors multiplexes.
+        let (dial_ob, _, _, can_mux) = resolve_socks_udp_mux_policy("auto-all-udp", &reg).unwrap();
+        assert_eq!(dial_ob.tag(), "auto-all-udp");
+        assert!(can_mux);
+    }
 }

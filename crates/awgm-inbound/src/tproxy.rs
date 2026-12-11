@@ -14,10 +14,21 @@ use awgm_proto::config::InboundConfig;
 use awgm_proto::{Network, TargetAddr};
 use awgm_router::{MatchContext, RouteAction};
 
-use crate::relay::{InboundRuntime, normalize_sockaddr, parse_listen_addr, relay_tcp};
+use crate::relay::{
+    InboundRuntime, is_self_listen_target, normalize_sockaddr, parse_listen_addr, relay_tcp,
+};
 
+#[cfg(target_pointer_width = "32")]
+const MAX_TPROXY_UDP_SESSIONS: usize = 256;
+#[cfg(not(target_pointer_width = "32"))]
 const MAX_TPROXY_UDP_SESSIONS: usize = 512;
+#[cfg(target_pointer_width = "32")]
+const TPROXY_UDP_BUF_SIZE: usize = 4096;
+#[cfg(not(target_pointer_width = "32"))]
+const TPROXY_UDP_BUF_SIZE: usize = 8192;
 const TPROXY_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(target_os = "linux")]
+const TPROXY_UDP_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn parse_inbound_udp_timeout(raw: Option<&str>) -> Duration {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -51,64 +62,7 @@ const TPROXY_UDP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// router's tproxy port, or a rule without a local-address bypass). Relaying such traffic dials
 /// the listener again and recurses until FDs/ports are exhausted.
 fn is_tproxy_self_target(orig_dst: SocketAddr, bind_addr: SocketAddr) -> bool {
-    if orig_dst.port() != bind_addr.port() {
-        return false;
-    }
-    let ip = orig_dst.ip();
-    if ip.is_loopback() || ip.is_unspecified() {
-        return true;
-    }
-    let bind_ip = normalize_sockaddr(bind_addr).ip();
-    if !bind_ip.is_unspecified() {
-        return ip == bind_ip;
-    }
-    is_local_interface_ip(ip)
-}
-
-#[cfg(target_os = "linux")]
-fn is_local_interface_ip(ip: std::net::IpAddr) -> bool {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: getifaddrs fills `head` with a heap list we free below with freeifaddrs.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return false;
-    }
-    let mut found = false;
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: `cur` walks the list returned by getifaddrs until the null terminator.
-        let ifa = unsafe { &*cur };
-        if !ifa.ifa_addr.is_null() {
-            // SAFETY: family read decides which sockaddr layout is valid for the pointer.
-            let fam = i32::from(unsafe { (*ifa.ifa_addr).sa_family });
-            let addr = if fam == libc::AF_INET {
-                // SAFETY: AF_INET entries point at sockaddr_in.
-                let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-                Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(
-                    sin.sin_addr.s_addr,
-                ))))
-            } else if fam == libc::AF_INET6 {
-                // SAFETY: AF_INET6 entries point at sockaddr_in6.
-                let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
-                Some(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)))
-            } else {
-                None
-            };
-            if addr == Some(ip) {
-                found = true;
-                break;
-            }
-        }
-        cur = ifa.ifa_next;
-    }
-    // SAFETY: `head` came from a successful getifaddrs call.
-    unsafe { libc::freeifaddrs(head) };
-    found
-}
-
-#[cfg(not(target_os = "linux"))]
-fn is_local_interface_ip(_ip: std::net::IpAddr) -> bool {
-    false
+    is_self_listen_target(orig_dst, bind_addr)
 }
 
 pub async fn run_tproxy_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> Result<()> {
@@ -436,7 +390,7 @@ async fn run_tproxy_udp(
             let (down_act_tx, mut down_act_rx) = mpsc::channel::<()>(8);
 
             let mut rx_task = tokio::spawn(async move {
-                let mut rbuf = vec![0u8; 65_535];
+                let mut rbuf = vec![0u8; TPROXY_UDP_BUF_SIZE];
                 while let Ok((rn, from_addr)) = pkt_rx.recv_from(&mut rbuf).await {
                     if !sender_matches_expected(&expected_target, &from_addr) {
                         continue;
@@ -451,7 +405,7 @@ async fn run_tproxy_udp(
             // Poll BOTH the listener channel (`rx`) and the 4-tuple connected transparent `reply_sock`
             // so packets diverted directly to `reply_sock` under Linux `-m socket` / `DIVERT` rules
             // are forwarded seamlessly without blackholing or stealing other clients' flows.
-            let mut direct_buf = vec![0u8; 65_535];
+            let mut direct_buf = vec![0u8; TPROXY_UDP_BUF_SIZE];
             let deadline = tokio::time::sleep(udp_idle_timeout);
             tokio::pin!(deadline);
 
@@ -472,7 +426,14 @@ async fn run_tproxy_udp(
                         };
                         last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
                         deadline.as_mut().reset(tokio::time::Instant::now() + udp_idle_timeout);
-                        if pkt_arc.send_to(&data, &dial_target).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(
+                                TPROXY_UDP_SEND_TIMEOUT,
+                                pkt_arc.send_to(&data, &dial_target)
+                            )
+                            .await,
+                            Ok(Ok(_))
+                        ) {
                             break;
                         }
                     }
@@ -485,7 +446,14 @@ async fn run_tproxy_udp(
                         }
                         last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
                         deadline.as_mut().reset(tokio::time::Instant::now() + udp_idle_timeout);
-                        if pkt_arc.send_to(&direct_buf[..rn], &dial_target).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(
+                                TPROXY_UDP_SEND_TIMEOUT,
+                                pkt_arc.send_to(&direct_buf[..rn], &dial_target)
+                            )
+                            .await,
+                            Ok(Ok(_))
+                        ) {
                             break;
                         }
                     }

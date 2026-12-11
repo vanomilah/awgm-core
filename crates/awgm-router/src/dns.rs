@@ -316,7 +316,17 @@ impl Drop for QuicDnsConn {
     }
 }
 
-type QuicDnsPool = Arc<tokio::sync::Mutex<Option<Arc<QuicDnsConn>>>>;
+#[derive(Default)]
+struct QuicDnsPoolInner {
+    conn: Mutex<Option<Arc<QuicDnsConn>>>,
+    dial_mu: tokio::sync::Mutex<()>,
+}
+
+type QuicDnsPool = Arc<QuicDnsPoolInner>;
+
+fn new_quic_dns_pool() -> QuicDnsPool {
+    Arc::new(QuicDnsPoolInner::default())
+}
 
 impl DnsUpstream {
     fn has_detour(&self) -> bool {
@@ -993,13 +1003,22 @@ impl DnsServer {
             self.default_mark
         );
 
-        let mut buf = [0u8; 4096];
+        let mut buf = vec![0u8; 4096];
+        let task_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_FORWARDS * 2));
         loop {
             let (n, peer) = sock.recv_from(&mut buf).await?;
+            let Ok(task_permit) = Arc::clone(&task_sem).try_acquire_owned() else {
+                if let Some((_, _, qend)) = parse_dns_question(&buf[..n]) {
+                    let servfail = build_empty_rcode_response(&buf[..n], qend, RCODE_SERVFAIL);
+                    let _ = sock.send_to(&servfail, peer).await;
+                }
+                continue;
+            };
             let packet = buf[..n].to_vec();
             let this = Arc::clone(&self);
             let s = Arc::clone(&sock);
             tokio::spawn(async move {
+                let _task_permit = task_permit;
                 if let Some(reply) = this
                     .handle_query_with_client(&packet, Some(peer.ip()))
                     .await
@@ -1157,7 +1176,8 @@ impl DnsServer {
             .try_with(Arc::clone)
             .unwrap_or_else(|_| Arc::new(Vec::new()));
         if prev_stack.len() >= MAX_DNS_RESOLVE_DEPTH || prev_stack.iter().any(|t| t == &srv.tag) {
-            return None;
+            return parsed
+                .map(|(_, _, qend)| build_empty_rcode_response(query, qend, RCODE_SERVFAIL));
         }
         let mut next_stack = (*prev_stack).clone();
         next_stack.push(srv.tag.clone());
@@ -1169,18 +1189,24 @@ impl DnsServer {
             None => (std::borrow::Cow::Borrowed(query), cache_key),
         };
         let query_epoch = self.net_epoch.load(AtomicOrdering::Acquire);
-        let reply = DNS_RESOLVE_STACK
+        let reply = match DNS_RESOLVE_STACK
             .scope(
                 Arc::new(next_stack),
-                self.forward_to_upstream(
+                Box::pin(self.forward_to_upstream(
                     &srv.upstream,
                     srv.domain_resolver.as_deref(),
                     srv.domain_strategy.as_deref(),
                     &wire_query,
-                ),
+                )),
             )
             .await
-            .ok()?;
+        {
+            Ok(r) => r,
+            Err(_) => {
+                return parsed
+                    .map(|(_, _, qend)| build_empty_rcode_response(query, qend, RCODE_SERVFAIL));
+            }
+        };
 
         // Store cacheable responses (NOERROR / NXDOMAIN, non-truncated) only if no network change
         // flushed the cache while this upstream query was in flight.
@@ -1489,10 +1515,20 @@ impl DnsServer {
             guard.pop(&cache_key);
         }
 
-        let _permit = self
-            .forward_sem
-            .try_acquire()
-            .map_err(|_| anyhow::anyhow!("DNS forward concurrency limit reached"))?;
+        // Bypass `forward_sem` ONLY when already inside a nested `domain_resolver` / detour
+        // resolution (`DNS_RESOLVE_STACK.len() > 1`: top-level `DomainResolver::resolve_domain`
+        // and `lookup_ech_config` push 1 frame before calling here, while nested calls from
+        // `handle_query_with_client` or recursive `resolve_domain` have >= 2 frames).
+        let is_nested = DNS_RESOLVE_STACK.try_with(|s| s.len() > 1).unwrap_or(false);
+        let _permit = if is_nested {
+            None
+        } else {
+            Some(
+                self.forward_sem
+                    .try_acquire()
+                    .map_err(|_| anyhow::anyhow!("DNS forward concurrency limit reached"))?,
+            )
+        };
         let (wire_query, cache_ok) = match &effective_ecs {
             Some(ecs) => match try_inject_edns0_client_subnet(&query, ecs) {
                 Some(injected) => (injected, true),
@@ -1501,9 +1537,8 @@ impl DnsServer {
             None => (query, true),
         };
         let query_epoch = self.net_epoch.load(AtomicOrdering::Acquire);
-        let reply = self
-            .forward_to_upstream(upstream, dr_tag, dr_strat, &wire_query)
-            .await?;
+        let reply =
+            Box::pin(self.forward_to_upstream(upstream, dr_tag, dr_strat, &wire_query)).await?;
 
         if cache_ok
             && let Some(cache) = &self.cache
@@ -1973,7 +2008,7 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
                     target: TargetAddr::from_host_port(&h, p),
                     server_name: sni,
                     quic_cfg,
-                    pool: Arc::new(tokio::sync::Mutex::new(None)),
+                    pool: new_quic_dns_pool(),
                 });
             }
             "h3" | "doh3" => {
@@ -2013,7 +2048,7 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
                     server_name: sni,
                     path,
                     quic_cfg,
-                    pool: Arc::new(tokio::sync::Mutex::new(None)),
+                    pool: new_quic_dns_pool(),
                 });
             }
             other => {
@@ -2063,7 +2098,7 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
             server_name: sni,
             path,
             quic_cfg,
-            pool: Arc::new(tokio::sync::Mutex::new(None)),
+            pool: new_quic_dns_pool(),
         });
     }
     if let Some(rest) = raw.strip_prefix("quic://") {
@@ -2078,7 +2113,7 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
             target: TargetAddr::from_host_port(&h, p),
             server_name: sni,
             quic_cfg,
-            pool: Arc::new(tokio::sync::Mutex::new(None)),
+            pool: new_quic_dns_pool(),
         });
     }
     if let Some(rest) = raw.strip_prefix("https://") {
@@ -2302,6 +2337,24 @@ async fn resolve_dns_target(
                         };
                         if let Ok(resp) = forward_raw_udp_dns_timeout(&q, *sa, mark, per_try).await
                         {
+                            let resp = if (resp[2] & 0x02) != 0 {
+                                let tcp_rem =
+                                    deadline.saturating_duration_since(tokio::time::Instant::now());
+                                if !tcp_rem.is_zero() {
+                                    forward_raw_tcp_dns_timeout(
+                                        &q,
+                                        *sa,
+                                        mark,
+                                        tcp_rem.min(Duration::from_secs(2)),
+                                    )
+                                    .await
+                                    .unwrap_or(resp)
+                                } else {
+                                    resp
+                                }
+                            } else {
+                                resp
+                            };
                             let ips = extract_dns_answer_ips(&resp, qtype);
                             if !ips.is_empty() {
                                 return Ok(ips
@@ -2367,8 +2420,90 @@ fn dns_sender_matches(expected: &TargetAddr, from: &TargetAddr) -> bool {
     }
 }
 
+fn decode_dns_question_raw(pkt: &[u8]) -> Option<(Vec<u8>, u16, u16)> {
+    if pkt.len() < 12 {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut name = Vec::new();
+    let mut jumped = false;
+    let mut end_pos = 0usize;
+    let mut hops = 0usize;
+    loop {
+        if pos >= pkt.len() || hops > 64 {
+            return None;
+        }
+        let len = pkt[pos] as usize;
+        if len == 0 {
+            if !jumped {
+                end_pos = pos + 1;
+            }
+            break;
+        }
+        if (len & 0xC0) == 0xC0 {
+            if pos + 1 >= pkt.len() {
+                return None;
+            }
+            let ptr = ((len & 0x3F) << 8) | (pkt[pos + 1] as usize);
+            if ptr < 12 || ptr >= pkt.len() {
+                return None;
+            }
+            if !jumped {
+                end_pos = pos + 2;
+                jumped = true;
+            }
+            pos = ptr;
+            hops += 1;
+            continue;
+        }
+        // RFC 1035 §2.3.4: max label length is 63 and total wire QNAME <= 255 bytes (incl. root 0).
+        if (len & 0xC0) != 0 || pos + 1 + len > pkt.len() || name.len() + 1 + len >= 255 {
+            return None;
+        }
+        // Encode length-prefixed wire labels (never joining with '.') so literal dots inside
+        // a label cannot be conflated with label boundaries.
+        name.push(len as u8);
+        for &b in &pkt[pos + 1..pos + 1 + len] {
+            name.push(b.to_ascii_lowercase());
+        }
+        pos += 1 + len;
+    }
+    if end_pos + 4 > pkt.len() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([pkt[end_pos], pkt[end_pos + 1]]);
+    let qclass = u16::from_be_bytes([pkt[end_pos + 2], pkt[end_pos + 3]]);
+    Some((name, qtype, qclass))
+}
+
 fn is_valid_dns_reply(query: &[u8], resp: &[u8]) -> bool {
-    resp.len() >= 12 && resp[..2] == query[..2] && (resp[2] & 0x80) != 0
+    if query.len() < 12 || resp.len() < 12 {
+        return false;
+    }
+    if resp[..2] != query[..2] || (resp[2] & 0x80) == 0 || (resp[2] & 0x78) != (query[2] & 0x78) {
+        return false;
+    }
+    let q_qd = u16::from_be_bytes([query[4], query[5]]);
+    let r_qd = u16::from_be_bytes([resp[4], resp[5]]);
+    if q_qd == 1 {
+        let rcode = resp[3] & 0x0F;
+        if r_qd == 0 {
+            return rcode != RCODE_NOERROR && rcode != RCODE_NXDOMAIN;
+        }
+        if r_qd != 1 {
+            return false;
+        }
+        let (Some((qn, qt, qc)), Some((rn, rt, rc))) = (
+            decode_dns_question_raw(query),
+            decode_dns_question_raw(resp),
+        ) else {
+            return false;
+        };
+        if qt != rt || qc != rc || qn != rn {
+            return false;
+        }
+    }
+    true
 }
 
 async fn dial_dns_tcp(
@@ -2469,6 +2604,7 @@ where
         stream.flush().await?;
 
         let mut buf = Vec::with_capacity(1024);
+        let mut hdr_tmp = vec![0u8; 2048];
         let header_end = loop {
             if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 break pos;
@@ -2476,12 +2612,11 @@ where
             if buf.len() > MAX_DOH_HEADER_BYTES {
                 bail!("DoH HTTP response headers exceeded {MAX_DOH_HEADER_BYTES} bytes");
             }
-            let mut tmp = [0u8; 2048];
-            let n = stream.read(&mut tmp).await?;
+            let n = stream.read(&mut hdr_tmp).await?;
             if n == 0 {
                 bail!("DoH connection closed before HTTP headers completed");
             }
-            buf.extend_from_slice(&tmp[..n]);
+            buf.extend_from_slice(&hdr_tmp[..n]);
         };
 
         let head_str = std::str::from_utf8(&buf[..header_end])
@@ -2529,7 +2664,7 @@ where
             }
             body.truncate(cl);
         } else {
-            let mut tmp = [0u8; 4096];
+            let mut tmp = vec![0u8; 4096];
             loop {
                 let n = stream.read(&mut tmp).await?;
                 if n == 0 {
@@ -2555,7 +2690,7 @@ async fn read_http_chunked_body<S>(stream: &mut S, mut raw: Vec<u8>) -> Result<V
 where
     S: tokio::io::AsyncRead + Unpin,
 {
-    let mut tmp = [0u8; 4096];
+    let mut tmp = vec![0u8; 4096];
     loop {
         match try_decode_http_chunked(&raw)? {
             Some(decoded) => return Ok(decoded),
@@ -2633,9 +2768,10 @@ async fn get_or_connect_quic_dns(
     listen_addr: Option<SocketAddr>,
     is_h3: bool,
 ) -> Result<Arc<QuicDnsConn>> {
-    let dial_epoch = net_epoch.load(AtomicOrdering::Acquire);
+    // Fast path: check cached connection without taking the async dial lock.
     {
-        let mut guard = pool.lock().await;
+        let dial_epoch = net_epoch.load(AtomicOrdering::Acquire);
+        let mut guard = pool.conn.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = guard.as_ref() {
             if cached.epoch == dial_epoch && cached.conn.close_reason().is_none() {
                 return Ok(Arc::clone(cached));
@@ -2644,7 +2780,30 @@ async fn get_or_connect_quic_dns(
         }
     }
 
-    let addrs = resolve_dns_target(target, default_mark, listen_addr).await?;
+    // Enforce a single shared deadline across dial-lock wait, DNS target resolution, QUIC
+    // handshake across candidate IPs, and DoH3 control-stream setup so unreachable DoQ/DoH3
+    // servers never serialize waiters for minutes.
+    let dial_deadline = tokio::time::Instant::now() + DNS_UPSTREAM_TIMEOUT;
+    let _dial_guard = tokio::time::timeout_at(dial_deadline, pool.dial_mu.lock())
+        .await
+        .context("QUIC DNS dial queue timeout")?;
+    let dial_epoch = net_epoch.load(AtomicOrdering::Acquire);
+    {
+        let mut guard = pool.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            if cached.epoch == dial_epoch && cached.conn.close_reason().is_none() {
+                return Ok(Arc::clone(cached));
+            }
+            let _ = guard.take();
+        }
+    }
+
+    let addrs = tokio::time::timeout_at(
+        dial_deadline,
+        resolve_dns_target(target, default_mark, listen_addr),
+    )
+    .await
+    .context("QUIC DNS target resolve timeout")??;
     let sni_clean = server_name.trim_start_matches('[').trim_end_matches(']');
     let mut transport = quinn::TransportConfig::default();
     if let Ok(idle) = Duration::from_secs(30).try_into() {
@@ -2655,7 +2814,18 @@ async fn get_or_connect_quic_dns(
     client_cfg.transport_config(Arc::new(transport));
 
     let mut last_err = None;
-    for sa in addrs {
+    let total_addrs = addrs.len();
+    for (idx, sa) in addrs.into_iter().enumerate() {
+        let Some(rem_total) = dial_deadline.checked_duration_since(tokio::time::Instant::now())
+        else {
+            last_err = Some(anyhow::anyhow!("QUIC DNS handshake timeout"));
+            break;
+        };
+        let rem_addrs = (total_addrs - idx) as u32;
+        let per_addr_budget = (rem_total / rem_addrs)
+            .max(Duration::from_millis(500))
+            .min(rem_total);
+        let addr_deadline = tokio::time::Instant::now() + per_addr_budget;
         let domain = if sa.is_ipv6() {
             Domain::IPV6
         } else {
@@ -2710,13 +2880,13 @@ async fn get_or_connect_quic_dns(
                 continue;
             }
         };
-        match tokio::time::timeout(DNS_UPSTREAM_TIMEOUT, connecting).await {
+        match tokio::time::timeout_at(addr_deadline, connecting).await {
             Ok(Ok(conn)) => {
                 // RFC 9114 §6.2.1: client MUST open an HTTP/3 unidirectional control stream and
                 // send an initial SETTINGS frame, and MUST keep the stream open for the lifetime
                 // of the connection (closing it triggers H3_CLOSED_CRITICAL_STREAM).
                 let h3_ctrl = if is_h3 {
-                    match tokio::time::timeout(DNS_UPSTREAM_TIMEOUT, async {
+                    match tokio::time::timeout_at(addr_deadline, async {
                         let mut ctrl = conn.open_uni().await.context("DoH3 open_uni failed")?;
                         // Stream type 0x00 (Control), Frame type 0x04 (SETTINGS), len 0x00
                         ctrl.write_all(&[0x00, 0x04, 0x00])
@@ -2742,7 +2912,7 @@ async fn get_or_connect_quic_dns(
                     None
                 };
 
-                let mut guard = pool.lock().await;
+                let mut guard = pool.conn.lock().unwrap_or_else(|e| e.into_inner());
                 let cur_epoch = net_epoch.load(AtomicOrdering::Acquire);
                 if let Some(existing) = guard.as_ref()
                     && existing.epoch == cur_epoch
@@ -2773,7 +2943,7 @@ async fn get_or_connect_quic_dns(
 }
 
 async fn evict_quic_dns_conn(pool: &QuicDnsPool, failed_stable_id: usize) {
-    let mut guard = pool.lock().await;
+    let mut guard = pool.conn.lock().unwrap_or_else(|e| e.into_inner());
     if guard
         .as_ref()
         .is_some_and(|c| c.conn.stable_id() == failed_stable_id)
@@ -2855,11 +3025,6 @@ async fn forward_doq_dns(
                     .await
                     .context("DoQ read response body failed")
                     .map_err(QuicDnsErr::Transport)?;
-                if (resp[2] & 0x80) == 0 {
-                    return Err(QuicDnsErr::App(anyhow::anyhow!(
-                        "DoQ response missing QR bit"
-                    )));
-                }
                 if resp[..2] != [0, 0] && resp[..2] != query[..2] {
                     return Err(QuicDnsErr::App(anyhow::anyhow!(
                         "DoQ response transaction ID mismatch"
@@ -2867,6 +3032,11 @@ async fn forward_doq_dns(
                 }
                 resp[0] = query[0];
                 resp[1] = query[1];
+                if !is_valid_dns_reply(query, &resp) {
+                    return Err(QuicDnsErr::App(anyhow::anyhow!(
+                        "DoQ response failed DNS question/opcode validation"
+                    )));
+                }
                 Ok(resp)
             })
             .await
@@ -2950,7 +3120,7 @@ async fn forward_doh3_dns(
                     .context("DoH3 read response failed")
                     .map_err(QuicDnsErr::Transport)?;
                 let mut body = parse_doh3_response(&raw).map_err(QuicDnsErr::App)?;
-                if body.len() < 12 || (body[2] & 0x80) == 0 {
+                if body.len() < 12 {
                     return Err(QuicDnsErr::App(anyhow::anyhow!(
                         "DoH3 invalid DNS response"
                     )));
@@ -2962,6 +3132,11 @@ async fn forward_doh3_dns(
                 }
                 body[0] = query[0];
                 body[1] = query[1];
+                if !is_valid_dns_reply(query, &body) {
+                    return Err(QuicDnsErr::App(anyhow::anyhow!(
+                        "DoH3 DNS response failed question/opcode validation"
+                    )));
+                }
                 Ok(body)
             })
             .await
@@ -3386,12 +3561,65 @@ async fn forward_raw_udp_dns_timeout(
     sock.connect(upstream).await?;
     sock.send(query).await?;
     let mut resp = vec![0u8; 4096];
-    let n = tokio::time::timeout(timeout, sock.recv(&mut resp)).await??;
-    if !is_valid_dns_reply(query, &resp[..n]) {
-        bail!("DNS upstream response invalid or transaction ID mismatch");
+    let deadline = tokio::time::Instant::now() + timeout;
+    for _ in 0..8 {
+        let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            bail!("DNS upstream UDP timeout");
+        };
+        let n = tokio::time::timeout(rem, sock.recv(&mut resp)).await??;
+        if is_valid_dns_reply(query, &resp[..n]) {
+            resp.truncate(n);
+            return Ok(resp);
+        }
     }
-    resp.truncate(n);
-    Ok(resp)
+    bail!("DNS upstream UDP returned only invalid or mismatched replies")
+}
+
+async fn forward_raw_tcp_dns_timeout(
+    query: &[u8],
+    upstream: SocketAddr,
+    default_mark: Option<u32>,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    if query.len() > u16::MAX as usize {
+        bail!("DNS query exceeds u16::MAX");
+    }
+    let domain = if upstream.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_nonblocking(true)?;
+    if !is_loopback_ip(upstream.ip()) {
+        apply_mark(&sock, default_mark)?;
+    }
+    let _ = sock.set_nodelay(true);
+    let std_sock: std::net::TcpStream = sock.into();
+    let tokio_sock = TcpSocket::from_std_stream(std_sock);
+    let mut frame = Vec::with_capacity(2 + query.len());
+    frame.extend_from_slice(&(query.len() as u16).to_be_bytes());
+    frame.extend_from_slice(query);
+    tokio::time::timeout(timeout, async {
+        let mut stream = tokio_sock.connect(upstream).await?;
+        let _ = stream.set_nodelay(true);
+        stream.write_all(&frame).await?;
+        stream.flush().await?;
+        let mut len_b = [0u8; 2];
+        stream.read_exact(&mut len_b).await?;
+        let resp_len = u16::from_be_bytes(len_b) as usize;
+        if resp_len < 12 {
+            bail!("short TCP DNS response ({resp_len} bytes)");
+        }
+        let mut resp = vec![0u8; resp_len];
+        stream.read_exact(&mut resp).await?;
+        if !is_valid_dns_reply(query, &resp) {
+            bail!("TCP DNS invalid response or question mismatch");
+        }
+        Ok(resp)
+    })
+    .await
+    .context("raw TCP DNS timeout")?
 }
 
 /// Parses QNAME, QTYPE, and end offset of the first standard DNS IN query (QR=0, OPCODE=0, QCLASS=IN).
@@ -3576,7 +3804,11 @@ pub(crate) fn build_dns_query_packet(txid: u16, host: &str, qtype: u16) -> Resul
 /// section of a DNS wire response.
 pub(crate) fn extract_dns_answer_ips(pkt: &[u8], expected_qtype: u16) -> Vec<IpAddr> {
     let mut ips = Vec::new();
-    if pkt.len() < 12 || (pkt[2] & 0x80) == 0 || (pkt[3] & 0x0F) != RCODE_NOERROR {
+    if pkt.len() < 12
+        || (pkt[2] & 0x80) == 0
+        || (pkt[2] & 0x02) != 0
+        || (pkt[3] & 0x0F) != RCODE_NOERROR
+    {
         return ips;
     }
     let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
@@ -4647,7 +4879,11 @@ mod tests {
             .unwrap(),
         );
         let _ = cyc_slot.set(Arc::clone(&cyc_srv));
-        assert!(cyc_srv.handle_query(&q).await.is_none());
+        let cyc_resp = cyc_srv
+            .handle_query(&q)
+            .await
+            .expect("cyclic DNS resolver must reply SERVFAIL instead of silently dropping");
+        assert_eq!(cyc_resp[3] & 0x0F, RCODE_SERVFAIL);
 
         // 3. Self-loop filter excludes listener loopback / unspecified port-53 aliases
         assert!(is_self_dns_resolver(
@@ -4958,5 +5194,120 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_nx[3] & 0x0F, RCODE_NXDOMAIN);
+    }
+
+    #[tokio::test]
+    async fn dns_reply_validation_udp_retry_tc_rejection_and_nested_sem_bypass() {
+        let q = make_query(0x4242, "Example.COM", QTYPE_A);
+        let (_, _, qend) = parse_dns_question(&q).unwrap();
+
+        // 1. Valid reply with different QNAME casing passes; mismatched QNAME/QTYPE/OPCODE rejected.
+        let mut good = build_fakeip_response(&q, qend, QTYPE_A, &[1, 2, 3, 4]);
+        assert!(is_valid_dns_reply(&q, &good));
+        for b in &mut good[12..qend - 4] {
+            *b = b.to_ascii_lowercase();
+        }
+        assert!(is_valid_dns_reply(&q, &good));
+
+        // Mismatched QNAME with same TXID must be rejected.
+        let q_other = make_query(0x4242, "evil.example", QTYPE_A);
+        let (_, _, oend) = parse_dns_question(&q_other).unwrap();
+        let bad_qname = build_fakeip_response(&q_other, oend, QTYPE_A, &[6, 6, 6, 6]);
+        assert!(!is_valid_dns_reply(&q, &bad_qname));
+
+        // Non-zero OPCODE with matching TXID must be rejected.
+        let mut bad_opcode = good.clone();
+        bad_opcode[2] |= 0x08;
+        assert!(!is_valid_dns_reply(&q, &bad_opcode));
+
+        // Compression pointer into header (< 12) or >255-byte compressed QNAME loop must be rejected.
+        let mut ptr_hdr = good.clone();
+        ptr_hdr[12] = 0xC0;
+        ptr_hdr[13] = 0x00;
+        assert!(!is_valid_dns_reply(&q, &ptr_hdr));
+
+        // Literal dot inside a single label must NOT match separate labels (`a\.b.com` != `a.b.com`).
+        let mut q_dot = vec![0x42, 0x42, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        q_dot.extend_from_slice(&[3, b'a', b'.', b'b', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1]);
+        let q_sep = make_query(0x4242, "a.b.com", QTYPE_A);
+        let (_, _, s_end) = parse_dns_question(&q_sep).unwrap();
+        let rep_sep = build_fakeip_response(&q_sep, s_end, QTYPE_A, &[1, 1, 1, 1]);
+        assert!(!is_valid_dns_reply(&q_dot, &rep_sep));
+
+        // TC=1 truncated reply must yield empty IPs from extract_dns_answer_ips.
+        let mut trunc = good.clone();
+        trunc[2] |= 0x02;
+        assert!(extract_dns_answer_ips(&trunc, QTYPE_A).is_empty());
+        assert_eq!(
+            extract_dns_answer_ips(&good, QTYPE_A),
+            vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]
+        );
+
+        // 2. forward_raw_udp_dns_timeout discards mismatched leading datagram and accepts valid 2nd.
+        let mock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock.local_addr().unwrap();
+        let bad_clone = bad_qname.clone();
+        let good_clone = good.clone();
+        let mock_task = tokio::spawn(async move {
+            let mut b = [0u8; 512];
+            let (_, peer) = mock.recv_from(&mut b).await.unwrap();
+            let _ = mock.send_to(&bad_clone, peer).await;
+            let _ = mock.send_to(&good_clone, peer).await;
+        });
+        let got = forward_raw_udp_dns_timeout(&q, mock_addr, None, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(got, good);
+        let _ = mock_task.await;
+
+        // 3. Re-entrant nested domain_resolver does NOT self-starve even when forward_sem has 0 free permits.
+        let dr_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dr_addr = dr_sock.local_addr().unwrap();
+        let dr_task = tokio::spawn(async move {
+            let mut b = [0u8; 512];
+            if let Ok((n, peer)) = dr_sock.recv_from(&mut b).await
+                && let Some((_, qt, qe)) = parse_dns_question(&b[..n])
+            {
+                let rep = if qt == QTYPE_A {
+                    build_fakeip_response(&b[..n], qe, QTYPE_A, &[127, 0, 0, 1])
+                } else {
+                    build_empty_rcode_response(&b[..n], qe, RCODE_NOERROR)
+                };
+                let _ = dr_sock.send_to(&rep, peer).await;
+            }
+        });
+        let cfg: DnsConfig = serde_json::from_str(&format!(
+            r#"{{
+                "servers": [
+                    {{"tag": "dr", "type": "udp", "server": "127.0.0.1", "server_port": {}}}
+                ],
+                "final": "dr"
+            }}"#,
+            dr_addr.port()
+        ))
+        .unwrap();
+        let srv = DnsServer::from_config(&cfg, None, None).unwrap();
+        let _held = srv
+            .forward_sem
+            .acquire_many(MAX_CONCURRENT_DNS_FORWARDS as u32)
+            .await
+            .unwrap();
+        // Top-level DomainResolver::resolve_host (stack len == 1) MUST still respect forward_sem.
+        assert!(
+            srv.resolve_host("toplevel.test", Some("dr"), Some("ipv4_only"))
+                .await
+                .is_err(),
+            "top-level DomainResolver call must respect forward_sem when exhausted"
+        );
+        // Nested resolution inside an outer query (stack len >= 2) bypasses forward_sem cleanly.
+        let nested_res = DNS_RESOLVE_STACK
+            .scope(
+                Arc::new(vec!["outer".to_string()]),
+                srv.resolve_host("upstream.test", Some("dr"), Some("ipv4_only")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(nested_res, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        dr_task.abort();
     }
 }

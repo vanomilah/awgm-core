@@ -1662,7 +1662,13 @@ struct ServerEgressPacketStream {
     aux_buf: tokio::sync::Mutex<Vec<u8>>,
     dns_tx_map: Mutex<std::collections::VecDeque<(u16, TargetAddr)>>,
     last_dns_target: Mutex<Option<TargetAddr>>,
+    dns_cache: Mutex<EgressDnsCache>,
 }
+
+type EgressDnsCache = HashMap<(String, u16), (Instant, SocketAddr, bool)>;
+
+const EGRESS_UDP_DNS_CACHE_MAX: usize = 64;
+const EGRESS_UDP_DNS_CACHE_TTL: Duration = Duration::from_secs(30);
 
 impl ServerEgressPacketStream {
     async fn get_or_dial_primary(&self, target: &TargetAddr) -> io::Result<Arc<dyn PacketStream>> {
@@ -1780,27 +1786,65 @@ impl ServerEgressPacketStream {
             }
             TargetAddr::Domain(ref host, port) => {
                 if self.bypass_lan && (!self.primary_is_socks || is_local_or_keendns_host(host)) {
-                    let cfg = if self.primary_is_socks {
-                        DnsResolveConfig {
-                            servers: Vec::new(),
-                            strategy: self.dns_cfg.strategy,
-                            bypass_local_for_custom: true,
+                    let cache_key = (host.to_ascii_lowercase(), port);
+                    let cached = {
+                        let mut cache = self.dns_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        match cache.get(&cache_key).copied() {
+                            Some((ts, sa, all_lan)) if ts.elapsed() < EGRESS_UDP_DNS_CACHE_TTL => {
+                                Some((sa, all_lan))
+                            }
+                            Some(_) => {
+                                cache.remove(&cache_key);
+                                None
+                            }
+                            None => None,
                         }
-                    } else {
-                        self.dns_cfg.clone()
                     };
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-                    if let Ok(addrs) =
-                        resolve_host_addrs_with_config(host, port, &cfg, deadline).await
-                        && !addrs.is_empty()
-                    {
-                        if addrs.iter().all(|sa| is_private_lan_ip(sa.ip())) {
-                            let t = TargetAddr::Ip(addrs[0]);
+                    let resolved = if let Some(hit) = cached {
+                        Some(hit)
+                    } else {
+                        let cfg = if self.primary_is_socks {
+                            DnsResolveConfig {
+                                servers: Vec::new(),
+                                strategy: self.dns_cfg.strategy,
+                                bypass_local_for_custom: true,
+                            }
+                        } else {
+                            self.dns_cfg.clone()
+                        };
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                        if let Ok(addrs) =
+                            resolve_host_addrs_with_config(host, port, &cfg, deadline).await
+                            && !addrs.is_empty()
+                        {
+                            let all_lan = addrs.iter().all(|sa| is_private_lan_ip(sa.ip()));
+                            let first = addrs[0];
+                            let mut cache =
+                                self.dns_cache.lock().unwrap_or_else(|e| e.into_inner());
+                            if cache.len() >= EGRESS_UDP_DNS_CACHE_MAX
+                                && !cache.contains_key(&cache_key)
+                            {
+                                cache.retain(|_, (ts, _, _)| {
+                                    ts.elapsed() < EGRESS_UDP_DNS_CACHE_TTL
+                                });
+                                if cache.len() >= EGRESS_UDP_DNS_CACHE_MAX {
+                                    cache.clear();
+                                }
+                            }
+                            cache.insert(cache_key, (Instant::now(), first, all_lan));
+                            Some((first, all_lan))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((first, all_lan)) = resolved {
+                        if all_lan {
+                            let t = TargetAddr::Ip(first);
                             let pkt = self.get_or_dial_direct(&t).await?;
                             return pkt.send_to(data, &t).await;
                         }
                         if !self.primary_is_socks {
-                            let t = TargetAddr::Ip(addrs[0]);
+                            let t = TargetAddr::Ip(first);
                             let pkt = self.get_or_dial_primary(&t).await?;
                             return pkt.send_to(data, &t).await;
                         }
@@ -1942,9 +1986,14 @@ const DNAT_CMD_TIMEOUT: Duration = Duration::from_millis(1500);
 #[cfg(target_os = "linux")]
 const DNAT_MAX_CAPTURE: usize = 65_536;
 
-struct DnatCacheState {
+struct DnatEntry {
     generation: u64,
-    entries: HashMap<Ipv4Addr, (Instant, u64)>,
+    synced_at: Option<Instant>,
+}
+
+struct DnatCacheState {
+    entries: HashMap<Ipv4Addr, DnatEntry>,
+    evict_epoch: u64,
 }
 
 struct FircFakeIpDnatSync {
@@ -1957,8 +2006,8 @@ impl FircFakeIpDnatSync {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             cache: Mutex::new(DnatCacheState {
-                generation: 0,
                 entries: HashMap::new(),
+                evict_epoch: 0,
             }),
             #[cfg(target_os = "linux")]
             sync_mu: tokio::sync::Mutex::new(()),
@@ -1967,16 +2016,37 @@ impl FircFakeIpDnatSync {
 
     fn invalidate(&self, fake_ip: Ipv4Addr) {
         let mut st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        st.generation = st.generation.wrapping_add(1);
-        st.entries.remove(&fake_ip);
+        if let Some(entry) = st.entries.get_mut(&fake_ip) {
+            entry.generation = entry.generation.wrapping_add(1);
+            entry.synced_at = None;
+            return;
+        }
+        if st.entries.len() >= DNAT_CACHE_MAX {
+            let before = st.entries.len();
+            st.entries
+                .retain(|_, e| e.synced_at.is_some_and(|t| t.elapsed() < DNAT_CACHE_TTL));
+            if st.entries.len() >= DNAT_CACHE_MAX {
+                st.entries.clear();
+            }
+            if st.entries.len() < before {
+                st.evict_epoch = st.evict_epoch.wrapping_add(1);
+            }
+        }
+        st.entries.insert(
+            fake_ip,
+            DnatEntry {
+                generation: 1,
+                synced_at: None,
+            },
+        );
     }
 
     fn is_fresh(&self, fake_ip: Ipv4Addr) -> bool {
         let st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(&(synced_at, generation)) = st.entries.get(&fake_ip) else {
-            return false;
-        };
-        generation == st.generation && synced_at.elapsed() < DNAT_CACHE_TTL
+        st.entries
+            .get(&fake_ip)
+            .and_then(|e| e.synced_at)
+            .is_some_and(|t| t.elapsed() < DNAT_CACHE_TTL)
     }
 
     #[cfg(target_os = "linux")]
@@ -1991,28 +2061,51 @@ impl FircFakeIpDnatSync {
         if self.is_fresh(fake_ip) {
             return true;
         }
-        let generation = {
+        let (gen_before, evict_before) = {
             let st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            st.generation
+            (
+                st.entries.get(&fake_ip).map_or(0, |e| e.generation),
+                st.evict_epoch,
+            )
         };
         let ok = tokio::task::spawn_blocking(move || run_sync_fext_dnat_blocking(fake_ip))
             .await
             .unwrap_or(false);
         let mut st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if ok {
+        let cur_gen = st.entries.get(&fake_ip).map_or(0, |e| e.generation);
+        if ok && cur_gen == gen_before && st.evict_epoch == evict_before {
             if st.entries.len() >= DNAT_CACHE_MAX && !st.entries.contains_key(&fake_ip) {
-                st.entries.clear();
+                let before = st.entries.len();
+                st.entries
+                    .retain(|_, e| e.synced_at.is_some_and(|t| t.elapsed() < DNAT_CACHE_TTL));
+                if st.entries.len() >= DNAT_CACHE_MAX {
+                    st.entries.clear();
+                }
+                if st.entries.len() < before {
+                    st.evict_epoch = st.evict_epoch.wrapping_add(1);
+                }
             }
-            st.entries.insert(fake_ip, (Instant::now(), generation));
-        } else {
-            st.entries.remove(&fake_ip);
+            st.entries.insert(
+                fake_ip,
+                DnatEntry {
+                    generation: cur_gen,
+                    synced_at: Some(Instant::now()),
+                },
+            );
+        } else if !ok && let Some(entry) = st.entries.get_mut(&fake_ip) {
+            entry.synced_at = None;
         }
         ok
     }
 
     #[cfg(not(target_os = "linux"))]
     async fn sync(&self, fake_ip: Ipv4Addr) -> bool {
-        let _ = (fake_ip, self.is_fresh(fake_ip));
+        let evict = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .evict_epoch;
+        let _ = (fake_ip, evict, self.is_fresh(fake_ip));
         false
     }
 }
@@ -2315,6 +2408,7 @@ impl ServerEgressOutbound {
             aux_buf: tokio::sync::Mutex::new(Vec::new()),
             dns_tx_map: Mutex::new(std::collections::VecDeque::new()),
             last_dns_target: Mutex::new(None),
+            dns_cache: Mutex::new(HashMap::new()),
         }) as Box<dyn PacketStream>
     }
 
@@ -6115,5 +6209,56 @@ mod tests {
                 Some("1.2.3.4")
             );
         }
+
+        // 4. FircFakeIpDnatSync::invalidate must only invalidate the target FakeIP, preserving others.
+        let dnat = FircFakeIpDnatSync::new();
+        let ip_a = Ipv4Addr::new(198, 18, 0, 10);
+        let ip_b = Ipv4Addr::new(198, 18, 0, 11);
+        {
+            let mut st = dnat.cache.lock().unwrap();
+            st.entries.insert(
+                ip_a,
+                DnatEntry {
+                    generation: 0,
+                    synced_at: Some(Instant::now()),
+                },
+            );
+            st.entries.insert(
+                ip_b,
+                DnatEntry {
+                    generation: 0,
+                    synced_at: Some(Instant::now()),
+                },
+            );
+        }
+        assert!(dnat.is_fresh(ip_a));
+        assert!(dnat.is_fresh(ip_b));
+        dnat.invalidate(ip_a);
+        assert!(!dnat.is_fresh(ip_a));
+        assert!(
+            dnat.is_fresh(ip_b),
+            "invalidating one FakeIP must not evict unrelated healthy FakeIP DNAT entries"
+        );
+        // Eviction under capacity pressure must advance evict_epoch to prevent ABA races.
+        let epoch_before = dnat.cache.lock().unwrap().evict_epoch;
+        {
+            let mut st = dnat.cache.lock().unwrap();
+            for i in 0..DNAT_CACHE_MAX {
+                let ip = Ipv4Addr::new(198, 18, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8);
+                st.entries.insert(
+                    ip,
+                    DnatEntry {
+                        generation: 1,
+                        synced_at: None,
+                    },
+                );
+            }
+        }
+        dnat.invalidate(Ipv4Addr::new(198, 18, 255, 250));
+        assert_ne!(
+            dnat.cache.lock().unwrap().evict_epoch,
+            epoch_before,
+            "eviction during invalidate must advance evict_epoch"
+        );
     }
 }

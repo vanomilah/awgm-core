@@ -833,6 +833,11 @@ pub fn parse_config_bytes(raw: &[u8]) -> Result<ScoutConfig> {
 
 use serde::Deserialize;
 
+#[cfg(target_pointer_width = "32")]
+pub const MAX_SCOUT_CANDIDATES: usize = 32_768;
+#[cfg(not(target_pointer_width = "32"))]
+pub const MAX_SCOUT_CANDIDATES: usize = 131_072;
+
 fn parse_config_value(root: &Value) -> Result<ScoutConfig> {
     let Some(o) = root.as_object() else {
         bail!("config must be a JSON object");
@@ -845,7 +850,8 @@ fn parse_config_value(root: &Value) -> Result<ScoutConfig> {
         Some(other) => bail!("mode: expected 'wg' or 'masque', got '{other}'"),
     };
 
-    let max_candidates = cfg_int(o, "max_candidates", 1500, 1, 1_000_000)? as usize;
+    let max_candidates =
+        cfg_int(o, "max_candidates", 1500, 1, MAX_SCOUT_CANDIDATES as i64)? as usize;
     let (default_conc, max_conc) = if mode == ScoutMode::Masque {
         (4, MAX_MASQUE_CONCURRENCY as i64)
     } else {
@@ -1230,107 +1236,186 @@ impl ScoutConfig {
             return Ok(out);
         }
 
-        let n_ports = self.ports.len() as u64;
-        if n_ports == 0 || self.prefixes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut hosts: u128 = 0;
-        for p in &self.prefixes {
-            hosts = hosts.saturating_add(1u128 << (32 - p.bits));
-        }
-        let total_u128 = hosts.saturating_mul(u128::from(n_ports));
-        if total_u128 == 0 {
-            return Ok(Vec::new());
-        }
-        let total: u64 = total_u128.min(u128::from(u64::MAX)) as u64;
-        let cap = self.max_candidates;
+        Ok(sample_prefix_candidates(
+            &self.prefixes,
+            &self.ports,
+            &self.exclude_endpoints,
+            self.max_candidates,
+            self.tunnel_ip,
+            self.reserved,
+            default_id,
+            rng,
+            cancel,
+        ))
+    }
 
-        let index_to_ep = |idx: u64| -> Endpoint4 {
-            let port_i = (idx % n_ports) as usize;
-            let mut host = idx / n_ports;
-            for p in &self.prefixes {
-                let sz = 1u64 << (32 - p.bits);
-                if host < sz {
-                    return Endpoint4 {
-                        ip: Ipv4Addr::from(p.net.wrapping_add(host as u32)),
-                        port: self.ports[port_i],
-                    };
-                }
-                host -= sz;
-            }
-            Endpoint4 {
-                ip: Ipv4Addr::UNSPECIFIED,
-                port: 0,
-            }
-        };
-
-        let mut out = Vec::with_capacity(cap.min(usize::try_from(total).unwrap_or(usize::MAX)));
-        if total <= 262_144 {
-            let mut all = Vec::with_capacity(total as usize);
-            for i in 0..total {
-                if cancel.is_cancelled() {
-                    break;
-                }
-                let ep = index_to_ep(i);
-                if !self.is_excluded(ep) {
-                    all.push(ep);
-                }
-            }
-            let n = all.len();
-            let take = n.min(cap);
-            for i in 0..take {
-                let j = i + (rng.next_u64() % ((n - i) as u64)) as usize;
-                all.swap(i, j);
-                out.push(WgCandidate {
-                    endpoint: all[i],
-                    identity: Arc::clone(&default_id),
-                    tunnel_ip: self.tunnel_ip,
-                    reserved: self.reserved,
-                    label: None,
-                });
-            }
-            return Ok(out);
+    /// Async wrapper that offloads large prefix-space candidate sampling (`> 4096`) to
+    /// `tokio::task::spawn_blocking` so Tokio worker threads never stall during scan startup.
+    pub async fn build_wg_candidates_async(
+        &self,
+        rng: &mut SplitMix64,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<WgCandidate>> {
+        if !self.targets.is_empty() || !self.endpoints.is_empty() || self.max_candidates <= 4096 {
+            return self.build_wg_candidates(rng, cancel);
         }
-
-        // Large prefix space: random sampling without replacement via open-addressing hash set.
-        let mut hsz: usize = 1;
-        while hsz < cap.saturating_mul(2).saturating_add(16) {
-            hsz <<= 1;
-        }
-        let mut set = vec![0u64; hsz];
-        let mut attempts = cap.saturating_mul(8).saturating_add(64);
-        let mut used = 0usize;
-        while out.len() < cap && attempts > 0 && used < hsz / 2 && !cancel.is_cancelled() {
-            attempts -= 1;
-            let idx = rng.next_u64() % total;
-            let key = idx.wrapping_add(1);
-            let mut h = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 20) as usize & (hsz - 1);
-            let mut dup = false;
-            while set[h] != 0 {
-                if set[h] == key {
-                    dup = true;
-                    break;
-                }
-                h = (h + 1) & (hsz - 1);
-            }
-            if dup {
-                continue;
-            }
-            set[h] = key;
-            used += 1;
-            let ep = index_to_ep(idx);
-            if !self.is_excluded(ep) {
-                out.push(WgCandidate {
-                    endpoint: ep,
-                    identity: Arc::clone(&default_id),
-                    tunnel_ip: self.tunnel_ip,
-                    reserved: self.reserved,
-                    label: None,
-                });
-            }
-        }
+        let priv_k = self
+            .private_key
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("private_key is required"))?;
+        let default_id = Arc::new(
+            WgIdentity::new(priv_k, &self.peer_public_key, &self.preshared_key)
+                .map_err(|_| anyhow::anyhow!("invalid key pair (degenerate shared secret)"))?,
+        );
+        let prefixes = self.prefixes.clone();
+        let ports = self.ports.clone();
+        let exclude_endpoints = self.exclude_endpoints.clone();
+        let max_candidates = self.max_candidates;
+        let tunnel_ip = self.tunnel_ip;
+        let reserved = self.reserved;
+        let cancel_c = cancel.clone();
+        let mut task_rng = std::mem::replace(rng, SplitMix64::new(0));
+        let (rng_out, out) = tokio::task::spawn_blocking(move || {
+            let out = sample_prefix_candidates(
+                &prefixes,
+                &ports,
+                &exclude_endpoints,
+                max_candidates,
+                tunnel_ip,
+                reserved,
+                default_id,
+                &mut task_rng,
+                &cancel_c,
+            );
+            (task_rng, out)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("candidate builder task failed: {e}"))?;
+        *rng = rng_out;
         Ok(out)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_prefix_candidates(
+    prefixes: &[Prefix4],
+    ports: &[u16],
+    exclude_endpoints: &[Endpoint4],
+    max_candidates: usize,
+    tunnel_ip: Ipv4Addr,
+    reserved: [u8; 3],
+    default_id: Arc<WgIdentity>,
+    rng: &mut SplitMix64,
+    cancel: &CancellationToken,
+) -> Vec<WgCandidate> {
+    let n_ports = ports.len() as u64;
+    if n_ports == 0 || prefixes.is_empty() {
+        return Vec::new();
+    }
+    let mut hosts: u128 = 0;
+    for p in prefixes {
+        hosts = hosts.saturating_add(1u128 << (32 - p.bits));
+    }
+    let total_u128 = hosts.saturating_mul(u128::from(n_ports));
+    if total_u128 == 0 {
+        return Vec::new();
+    }
+    let total: u64 = total_u128.min(u128::from(u64::MAX)) as u64;
+    let cap = max_candidates
+        .min(MAX_SCOUT_CANDIDATES)
+        .min(usize::try_from(total).unwrap_or(usize::MAX));
+
+    let is_excluded = |ep: Endpoint4| -> bool {
+        exclude_endpoints
+            .iter()
+            .any(|ex| ex.ip == ep.ip && (ex.port == 0 || ex.port == ep.port))
+    };
+
+    let index_to_ep = |idx: u64| -> Endpoint4 {
+        let port_i = (idx % n_ports) as usize;
+        let mut host = idx / n_ports;
+        for p in prefixes {
+            let sz = 1u64 << (32 - p.bits);
+            if host < sz {
+                return Endpoint4 {
+                    ip: Ipv4Addr::from(p.net.wrapping_add(host as u32)),
+                    port: ports[port_i],
+                };
+            }
+            host -= sz;
+        }
+        Endpoint4 {
+            ip: Ipv4Addr::UNSPECIFIED,
+            port: 0,
+        }
+    };
+
+    let mut out = Vec::with_capacity(cap);
+    if total <= 262_144 {
+        let mut all = Vec::with_capacity(total as usize);
+        for i in 0..total {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let ep = index_to_ep(i);
+            if !is_excluded(ep) {
+                all.push(ep);
+            }
+        }
+        let n = all.len();
+        let take = n.min(cap);
+        for i in 0..take {
+            let j = i + (rng.next_u64() % ((n - i) as u64)) as usize;
+            all.swap(i, j);
+            out.push(WgCandidate {
+                endpoint: all[i],
+                identity: Arc::clone(&default_id),
+                tunnel_ip,
+                reserved,
+                label: None,
+            });
+        }
+        return out;
+    }
+
+    // Large prefix space: random sampling without replacement via open-addressing hash set.
+    let mut hsz: usize = 1;
+    while hsz < cap.saturating_mul(2).saturating_add(16) {
+        hsz <<= 1;
+    }
+    let mut set = vec![0u64; hsz];
+    let mut attempts = cap.saturating_mul(8).saturating_add(64);
+    let mut used = 0usize;
+    while out.len() < cap && attempts > 0 && used < hsz / 2 && !cancel.is_cancelled() {
+        attempts -= 1;
+        let idx = rng.next_u64() % total;
+        let key = idx.wrapping_add(1);
+        let mut h = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 20) as usize & (hsz - 1);
+        let mut dup = false;
+        while set[h] != 0 {
+            if set[h] == key {
+                dup = true;
+                break;
+            }
+            h = (h + 1) & (hsz - 1);
+        }
+        if dup {
+            continue;
+        }
+        set[h] = key;
+        used += 1;
+        let ep = index_to_ep(idx);
+        if !is_excluded(ep) {
+            out.push(WgCandidate {
+                endpoint: ep,
+                identity: Arc::clone(&default_id),
+                tunnel_ip,
+                reserved,
+                label: None,
+            });
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1582,5 +1667,17 @@ mod tests {
             c.endpoint.ip != Ipv4Addr::new(10, 0, 0, 1)
                 && !(c.endpoint.ip == Ipv4Addr::new(10, 0, 0, 2) && c.endpoint.port == 500)
         }));
+
+        // Oversized max_candidates (> MAX_SCOUT_CANDIDATES) must be rejected at parse time.
+        assert!(
+            parse_config_bytes(
+                format!(
+                    r#"{{"private_key":"{priv_k}","prefixes":["10.0.0.0/8"],"ports":[2408],"max_candidates":{}}}"#,
+                    MAX_SCOUT_CANDIDATES + 1
+                )
+                .as_bytes()
+            )
+            .is_err()
+        );
     }
 }
