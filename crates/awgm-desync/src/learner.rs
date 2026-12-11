@@ -364,7 +364,7 @@ pub type ProbeFuture<'a> =
 pub trait StrategyProber: Send + Sync {
     /// Whether this prober can execute profiles that require raw IP/TCP packet injection
     /// (`DesyncProfile::requires_raw() == true`). Defaults to `true` for mock/custom probers;
-    /// socket-only probers such as [`TokioStrategyProber`] override this to `false`.
+    /// [`TokioStrategyProber`] probes Linux `CAP_NET_RAW` + `TCP_REPAIR` availability dynamically.
     fn supports_raw(&self) -> bool {
         true
     }
@@ -1747,7 +1747,7 @@ impl Default for TokioStrategyProber {
 #[cfg(unix)]
 impl StrategyProber for TokioStrategyProber {
     fn supports_raw(&self) -> bool {
-        false
+        crate::sock::probe_raw_tcp_capability()
     }
 
     fn probe<'a>(
@@ -1808,7 +1808,7 @@ impl TokioStrategyProber {
             &owned_hello
         };
         let plan = plan_tcp_desync(payload, tcp_cfg).map_err(|_| FailureKind::IoError)?;
-        if plan.requires_raw {
+        if plan.requires_raw && !self.supports_raw() {
             return Err(FailureKind::IoError);
         }
 
@@ -1820,11 +1820,13 @@ impl TokioStrategyProber {
         let connect_rem = deadline
             .checked_duration_since(Instant::now())
             .ok_or(FailureKind::Timeout)?;
-        let mut stream = crate::dialer::connect_tcp_with_options(
+        let want_obs = plan.requires_raw || plan.autottl;
+        let (mut stream, obs) = crate::dialer::connect_tcp_with_observer(
             dst,
             self.mark,
             self.bind_dev.as_deref(),
             connect_rem,
+            want_obs,
         )
         .await
         .map_err(|e| crate::dialer::classify_desync_error(&e))?;
@@ -1835,7 +1837,7 @@ impl TokioStrategyProber {
             .min(self.send_timeout);
         match tokio::time::timeout(
             send_rem,
-            crate::tcp::execute_tcp_stream_plan_tokio(&mut stream, &plan),
+            crate::tcp::execute_tcp_plan_tokio(&mut stream, &plan, obs.as_ref(), send_rem),
         )
         .await
         {

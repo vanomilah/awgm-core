@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, Read};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context as TaskContext, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -18,9 +18,14 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
-use awgm_outbound::direct::{DialOptions, DirectOutbound};
-use awgm_proto::{BoxFuture, Outbound, OutboundRef, PacketStream, ProxyStream, TargetAddr};
-use awgm_servers::acl::DestinationAcl;
+use awgm_outbound::direct::{DialOptions, DirectOutbound, DomainResolverSlot};
+use awgm_outbound::socks_out::SocksOutbound;
+use awgm_proto::config::OutboundConfig;
+use awgm_proto::{
+    BoxFuture, DomainResolver, Outbound, OutboundRef, PacketStream, ProxyStream, SecretString,
+    TargetAddr,
+};
+use awgm_servers::acl::{DestinationAcl, is_firc_fake_ip, is_private_lan_ip};
 use awgm_servers::config::{
     DestinationAclJson, FpCredentialJson, FpServerJsonConfig, RealityServerJsonConfig,
     TgWebLimitsJson, TgWebProfileJson, TgWebServerJsonConfig, TgWebTimeoutsJson,
@@ -43,6 +48,10 @@ use awgm_servers::tg_web::{
     default_trusted_proxies, token_hash, validate_base_path, validate_public_hostname,
 };
 use awgm_servers::vless::{VlessClientSpec, VlessXhttpConfig, VlessXhttpServer};
+use awgm_servers::{
+    DnsResolveConfig, DomainStrategy, TargetResolveOptions, is_local_or_keendns_host,
+    resolve_host_addrs_with_config,
+};
 
 const DEFAULT_CONTROL_LISTEN: &str = "127.0.0.1:9099";
 const DEFAULT_TLS_DOMAIN: &str = "ya.ru";
@@ -86,6 +95,34 @@ pub struct EgressConfig {
     pub routing_mark: Option<u32>,
     #[serde(default)]
     pub connect_timeout_secs: Option<u64>,
+    /// Optional SOCKS5 egress proxy address (`host:port` or `[ipv6]:port`, TCP + UDP ASSOCIATE).
+    #[serde(default)]
+    pub socks_addr: Option<String>,
+    #[serde(default)]
+    pub socks_username: Option<String>,
+    #[serde(default)]
+    pub socks_password: Option<SecretString>,
+    /// Optional single custom DNS server (`ip:port` or `[ipv6]:port`), e.g. FIRC `127.0.0.1:3553` or ndnproxy.
+    #[serde(default)]
+    pub dns_server: Option<String>,
+    /// Optional ordered list of custom DNS servers (`ip:port` or `[ipv6]:port`).
+    #[serde(default)]
+    pub dns_servers: Vec<String>,
+    /// When true and custom DNS is configured, redirect client port-53 requests to the first custom DNS server.
+    #[serde(default)]
+    pub dns_forward_port53: bool,
+    /// Optional IP family selection strategy: `""`/`"default"`, `"ipv4_only"`, `"prefer_ipv4"`, `"prefer_ipv6"`, `"ipv6_only"`.
+    #[serde(default)]
+    pub domain_strategy: Option<String>,
+    /// When true, private/LAN destinations bypass `routing_mark`, `bind_interface`, and `socks_addr`.
+    #[serde(default)]
+    pub bypass_lan: bool,
+    /// When true, local/KeenDNS hostnames bypass custom DNS and resolve via system DNS.
+    #[serde(default)]
+    pub bypass_local_dns: bool,
+    /// When true (FIRC router mode on Linux), sync FIRC `FEXT_DNAT` rules before dialing FakeIP addresses.
+    #[serde(default)]
+    pub sync_firc_fakeip_dnat: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -710,6 +747,7 @@ fn validate_servers_config(
                 tg.tls_domain
             );
         }
+        let _ = validate_egress_config(&tg.egress, "telegram")?;
         Some(ParsedTelegram {
             direct_listen,
             raw_listen,
@@ -789,6 +827,7 @@ fn validate_servers_config(
             }
             clean
         };
+        let vl_resolve_opts = validate_egress_config(&vl.egress, "vless")?;
         Some(ParsedVless {
             listen,
             config: VlessXhttpConfig {
@@ -801,6 +840,7 @@ fn validate_servers_config(
                 trusted_proxies,
                 trust_cf_connecting_ip: vl.trust_cf_connecting_ip,
                 skip_dns_acl: vl.skip_dns_acl,
+                resolve_opts: vl_resolve_opts,
             },
             blocked_ids,
             egress: vl.egress,
@@ -859,12 +899,14 @@ fn validate_servers_config(
             skip_dns_acl: r.skip_dns_acl,
             max_concurrent_conns: r.max_concurrent_conns,
         };
-        let rt_cfg = json_cfg.into_runtime().context("invalid reality config")?;
+        let mut rt_cfg = json_cfg.into_runtime().context("invalid reality config")?;
+        let r_egress = std::mem::take(&mut r.egress);
+        rt_cfg.resolve_opts = validate_egress_config(&r_egress, "reality")?;
         Some(ParsedReality {
             listen,
             config: rt_cfg,
             blocked_ids,
-            egress: std::mem::take(&mut r.egress),
+            egress: r_egress,
         })
     } else {
         None
@@ -915,9 +957,10 @@ fn validate_servers_config(
             max_sessions: fp.max_sessions,
             max_global_buf_bytes: fp.max_global_buf_bytes,
         };
-        let rt_cfg = json_cfg
+        let mut rt_cfg = json_cfg
             .into_runtime()
             .context("invalid finiteproto config")?;
+        rt_cfg.resolve_opts = validate_egress_config(&fp.egress, "finiteproto")?;
         Some(ParsedFiniteProto {
             listen,
             config: rt_cfg,
@@ -1302,6 +1345,10 @@ impl Outbound for FailoverOutbound {
         self.candidates.iter().any(|c| c.supports_udp())
     }
 
+    fn udp_multiplexes_targets(&self) -> bool {
+        self.candidates.len() == 1 && self.candidates[0].udp_multiplexes_targets()
+    }
+
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
         Box::pin(async move {
             let mut last_err = None;
@@ -1382,6 +1429,10 @@ impl Outbound for SwappableOutbound {
         self.current().supports_udp()
     }
 
+    fn udp_multiplexes_targets(&self) -> bool {
+        self.current().udp_multiplexes_targets()
+    }
+
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
         let ob = self.current();
         Box::pin(async move { ob.dial_tcp(target).await })
@@ -1427,55 +1478,1171 @@ fn resolve_egress_interfaces(cfg: &EgressConfig) -> Vec<String> {
     ifaces
 }
 
-fn build_egress_outbound(tag_prefix: &str, cfg: &EgressConfig) -> OutboundRef {
+fn parse_egress_host_port(raw: &str, field: &str) -> Result<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("{field} must not be empty");
+    }
+    let Some((_, port_part)) = trimmed.rsplit_once(':') else {
+        bail!("invalid {field} '{raw}': expected 'host:port' or '[ipv6]:port'");
+    };
+    if port_part.is_empty() || !port_part.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("invalid {field} '{raw}': port must be ASCII digits");
+    }
+    let parsed =
+        TargetAddr::parse_host_port(trimmed).with_context(|| format!("invalid {field} '{raw}'"))?;
+    if parsed.port() == 0 {
+        bail!("invalid {field} '{raw}': port must be non-zero");
+    }
+    if (matches!(parsed, TargetAddr::Ip(_)) || trimmed.contains('[') || trimmed.contains(']'))
+        && trimmed.parse::<SocketAddr>().is_err()
+    {
+        bail!("invalid {field} '{raw}': IP address must be valid 'ip:port' or '[ipv6]:port'");
+    }
+    if let TargetAddr::Domain(ref host, _) = parsed
+        && (host.is_empty()
+            || host.len() > 255
+            || host.contains(':')
+            || host.contains('/')
+            || host.bytes().any(|b| b <= 0x20 || b == 0x7f))
+    {
+        bail!("invalid {field} '{raw}': malformed domain host");
+    }
+    Ok((parsed.host_string(), parsed.port()))
+}
+
+fn collect_egress_dns_servers(cfg: &EgressConfig, section: &str) -> Result<Vec<SocketAddr>> {
+    let mut servers = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(raw) = cfg.dns_server.as_deref() {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let sa: SocketAddr = trimmed.parse().with_context(|| {
+                format!("invalid {section}.egress.dns_server '{raw}': expected 'ip:port'")
+            })?;
+            if sa.port() == 0 {
+                bail!("invalid {section}.egress.dns_server '{raw}': port must be non-zero");
+            }
+            if seen.insert(sa) {
+                servers.push(sa);
+            }
+        }
+    }
+    for raw in &cfg.dns_servers {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("{section}.egress.dns_servers entries must not be empty");
+        }
+        let sa: SocketAddr = trimmed.parse().with_context(|| {
+            format!("invalid {section}.egress.dns_servers entry '{raw}': expected 'ip:port'")
+        })?;
+        if sa.port() == 0 {
+            bail!("invalid {section}.egress.dns_servers entry '{raw}': port must be non-zero");
+        }
+        if seen.insert(sa) {
+            servers.push(sa);
+        }
+    }
+    Ok(servers)
+}
+
+fn build_resolve_options(
+    cfg: &EgressConfig,
+    dns_servers: Vec<SocketAddr>,
+    strategy: DomainStrategy,
+) -> TargetResolveOptions {
+    let dns_forward_port53 = if cfg.dns_forward_port53 {
+        dns_servers.first().copied()
+    } else {
+        None
+    };
+    let sniff_override = !dns_servers.is_empty()
+        || cfg
+            .socks_addr
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    TargetResolveOptions {
+        dns: DnsResolveConfig {
+            servers: dns_servers,
+            strategy,
+            bypass_local_for_custom: cfg.bypass_local_dns,
+        },
+        dns_forward_port53,
+        sniff_override,
+    }
+}
+
+fn validate_egress_config(cfg: &EgressConfig, section: &str) -> Result<TargetResolveOptions> {
+    if let Some(ref iface) = cfg.bind_interface {
+        let trimmed = iface.trim();
+        if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            bail!("invalid {section}.egress.bind_interface '{iface}'");
+        }
+    }
+    for iface in &cfg.bind_interfaces {
+        let trimmed = iface.trim();
+        if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            bail!("invalid {section}.egress.bind_interfaces entry '{iface}'");
+        }
+    }
+    if let Some(ref u) = cfg.socks_username
+        && u.len() > 255
+    {
+        bail!("{section}.egress.socks_username exceeds 255 bytes");
+    }
+    if let Some(ref p) = cfg.socks_password
+        && p.as_str().len() > 255
+    {
+        bail!("{section}.egress.socks_password exceeds 255 bytes");
+    }
+    if let Some(raw_socks) = cfg
+        .socks_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = parse_egress_host_port(raw_socks, &format!("{section}.egress.socks_addr"))?;
+    }
+    let dns_servers = collect_egress_dns_servers(cfg, section)?;
+    let strategy = match cfg.domain_strategy.as_deref() {
+        Some(raw) => DomainStrategy::parse(raw)
+            .map_err(|e| anyhow::anyhow!("invalid {section}.egress.domain_strategy: {e}"))?,
+        None => DomainStrategy::Default,
+    };
+    // Verify outbound construction eagerly so invalid SOCKS5 configs fail `servers check` and reload.
+    let _ = build_egress_outbound(section, cfg)?;
+    Ok(build_resolve_options(cfg, dns_servers, strategy))
+}
+
+struct ServerDnsResolver {
+    cfg: DnsResolveConfig,
+}
+
+impl DomainResolver for ServerDnsResolver {
+    fn resolve_host<'a>(
+        &'a self,
+        host: &'a str,
+        _server_tag: Option<&'a str>,
+        strategy: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<IpAddr>>> {
+        Box::pin(async move {
+            let mut cfg = self.cfg.clone();
+            if let Some(s) = strategy
+                && let Ok(parsed) = DomainStrategy::parse(s)
+                && parsed != DomainStrategy::Default
+            {
+                cfg.strategy = parsed;
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let addrs = resolve_host_addrs_with_config(host, 0, &cfg, deadline)
+                .await
+                .map_err(|e| anyhow::anyhow!("DNS resolution failed for '{host}': {e}"))?;
+            Ok(addrs.into_iter().map(|sa| sa.ip()).collect())
+        })
+    }
+}
+
+/// Per-packet routing `PacketStream` backing `ServerEgressOutbound::dial_udp`.
+///
+/// Preserves multi-target UDP multiplexing (required for REALITY `packetEncoding=xudp`)
+/// even when `bypass_lan` or `dns_forward_port53` splits destinations between the primary
+/// outbound (`SO_MARK` / interface / SOCKS5) and plain unmarked direct egress.
+struct ServerEgressPacketStream {
+    primary_ob: OutboundRef,
+    plain_direct_ob: OutboundRef,
+    primary_is_socks: bool,
+    dns_cfg: DnsResolveConfig,
+    dns_forward_target: Option<SocketAddr>,
+    bypass_lan: bool,
+    initial_pinned: Option<(TargetAddr, TargetAddr)>,
+    primary_pkt: tokio::sync::OnceCell<Arc<dyn PacketStream>>,
+    direct_pkt: tokio::sync::OnceCell<Arc<dyn PacketStream>>,
+    notify_primary_ready: tokio::sync::Notify,
+    notify_direct_ready: tokio::sync::Notify,
+    aux_buf: tokio::sync::Mutex<Vec<u8>>,
+    dns_tx_map: Mutex<std::collections::VecDeque<(u16, TargetAddr)>>,
+    last_dns_target: Mutex<Option<TargetAddr>>,
+}
+
+impl ServerEgressPacketStream {
+    async fn get_or_dial_primary(&self, target: &TargetAddr) -> io::Result<Arc<dyn PacketStream>> {
+        let mut created = false;
+        let pkt = self
+            .primary_pkt
+            .get_or_try_init(|| {
+                created = true;
+                async {
+                    let ps = self
+                        .primary_ob
+                        .dial_udp(target)
+                        .await
+                        .map_err(io::Error::other)?;
+                    Ok::<Arc<dyn PacketStream>, io::Error>(Arc::from(ps))
+                }
+            })
+            .await?;
+        if created {
+            self.notify_primary_ready.notify_waiters();
+        }
+        Ok(Arc::clone(pkt))
+    }
+
+    async fn get_or_dial_direct(&self, target: &TargetAddr) -> io::Result<Arc<dyn PacketStream>> {
+        let mut created = false;
+        let pkt = self
+            .direct_pkt
+            .get_or_try_init(|| {
+                created = true;
+                async {
+                    let ps = self
+                        .plain_direct_ob
+                        .dial_udp(target)
+                        .await
+                        .map_err(io::Error::other)?;
+                    Ok::<Arc<dyn PacketStream>, io::Error>(Arc::from(ps))
+                }
+            })
+            .await?;
+        if created {
+            self.notify_direct_ready.notify_waiters();
+        }
+        Ok(Arc::clone(pkt))
+    }
+
+    fn record_dns_orig(&self, data: &[u8], orig: &TargetAddr) {
+        if data.len() >= 2 {
+            let txid = u16::from_be_bytes([data[0], data[1]]);
+            let mut map = self.dns_tx_map.lock().unwrap_or_else(|e| e.into_inner());
+            if map.len() >= 32 {
+                map.pop_front();
+            }
+            map.push_back((txid, orig.clone()));
+        }
+        *self
+            .last_dns_target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(orig.clone());
+    }
+
+    fn rewrite_direct_src(&self, data: &[u8], src: TargetAddr) -> TargetAddr {
+        let Some(dns_sa) = self.dns_forward_target else {
+            return src;
+        };
+        if src != TargetAddr::Ip(dns_sa) {
+            return src;
+        }
+        if data.len() >= 2 {
+            let txid = u16::from_be_bytes([data[0], data[1]]);
+            let mut map = self.dns_tx_map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = map.iter().rposition(|(id, _)| *id == txid)
+                && let Some((_, orig)) = map.remove(pos)
+            {
+                return orig;
+            }
+        }
+        self.last_dns_target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or(src)
+    }
+
+    async fn route_and_send(&self, data: &[u8], target: &TargetAddr) -> io::Result<usize> {
+        let effective = match self.initial_pinned {
+            Some((ref orig, ref pinned)) if orig == target => pinned.clone(),
+            _ => target.clone(),
+        };
+
+        if let Some(dns_sa) = self.dns_forward_target {
+            if effective == TargetAddr::Ip(dns_sa) {
+                let pkt = self.get_or_dial_direct(&effective).await?;
+                return pkt.send_to(data, &effective).await;
+            }
+            if effective.port() == 53 {
+                self.record_dns_orig(data, &effective);
+                let dns_target = TargetAddr::Ip(dns_sa);
+                let pkt = self.get_or_dial_direct(&dns_target).await?;
+                return pkt.send_to(data, &dns_target).await;
+            }
+        }
+
+        match effective {
+            TargetAddr::Ip(sa) => {
+                if self.bypass_lan && is_private_lan_ip(sa.ip()) {
+                    let t = TargetAddr::Ip(sa);
+                    let pkt = self.get_or_dial_direct(&t).await?;
+                    pkt.send_to(data, &t).await
+                } else {
+                    let t = TargetAddr::Ip(sa);
+                    let pkt = self.get_or_dial_primary(&t).await?;
+                    pkt.send_to(data, &t).await
+                }
+            }
+            TargetAddr::Domain(ref host, port) => {
+                if self.bypass_lan && (!self.primary_is_socks || is_local_or_keendns_host(host)) {
+                    let cfg = if self.primary_is_socks {
+                        DnsResolveConfig {
+                            servers: Vec::new(),
+                            strategy: self.dns_cfg.strategy,
+                            bypass_local_for_custom: true,
+                        }
+                    } else {
+                        self.dns_cfg.clone()
+                    };
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                    if let Ok(addrs) =
+                        resolve_host_addrs_with_config(host, port, &cfg, deadline).await
+                        && !addrs.is_empty()
+                    {
+                        if addrs.iter().all(|sa| is_private_lan_ip(sa.ip())) {
+                            let t = TargetAddr::Ip(addrs[0]);
+                            let pkt = self.get_or_dial_direct(&t).await?;
+                            return pkt.send_to(data, &t).await;
+                        }
+                        if !self.primary_is_socks {
+                            let t = TargetAddr::Ip(addrs[0]);
+                            let pkt = self.get_or_dial_primary(&t).await?;
+                            return pkt.send_to(data, &t).await;
+                        }
+                    }
+                }
+                let pkt = self.get_or_dial_primary(&effective).await?;
+                pkt.send_to(data, &effective).await
+            }
+        }
+    }
+}
+
+impl PacketStream for ServerEgressPacketStream {
+    fn send_to<'a>(
+        &'a self,
+        data: &'a [u8],
+        target: &'a TargetAddr,
+    ) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(async move { self.route_and_send(data, target).await })
+    }
+
+    fn recv_from<'a>(
+        &'a self,
+        buf: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
+        Box::pin(async move {
+            loop {
+                // Enable notify futures BEFORE checking `OnceCell::get()` to prevent lost wakeups.
+                let n_primary = self.notify_primary_ready.notified();
+                let n_direct = self.notify_direct_ready.notified();
+                tokio::pin!(n_primary);
+                tokio::pin!(n_direct);
+                n_primary.as_mut().enable();
+                n_direct.as_mut().enable();
+
+                match (self.primary_pkt.get(), self.direct_pkt.get()) {
+                    (Some(p), Some(d)) => {
+                        let mut aux_guard = self.aux_buf.lock().await;
+                        if aux_guard.len() < buf.len() {
+                            aux_guard.resize(buf.len(), 0);
+                        }
+                        let aux_slice = &mut aux_guard[..buf.len()];
+                        tokio::select! {
+                            r = p.recv_from(buf) => return r,
+                            r = d.recv_from(aux_slice) => {
+                                let (n, src) = r?;
+                                let copy_n = n.min(buf.len());
+                                buf[..copy_n].copy_from_slice(&aux_slice[..copy_n]);
+                                let src = self.rewrite_direct_src(&buf[..copy_n], src);
+                                return Ok((copy_n, src));
+                            }
+                        }
+                    }
+                    (Some(p), None) => {
+                        tokio::select! {
+                            r = p.recv_from(buf) => return r,
+                            _ = n_direct => continue,
+                        }
+                    }
+                    (None, Some(d)) => {
+                        tokio::select! {
+                            r = d.recv_from(buf) => {
+                                let (n, src) = r?;
+                                let src = self.rewrite_direct_src(&buf[..n], src);
+                                return Ok((n, src));
+                            }
+                            _ = n_primary => continue,
+                        }
+                    }
+                    (None, None) => {
+                        tokio::select! {
+                            _ = n_primary => continue,
+                            _ = n_direct => continue,
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+fn extract_to_destination(line: &str) -> Option<String> {
+    let idx = line.find("--to-destination")?;
+    let rest = line[idx + "--to-destination".len()..].trim_start_matches([' ', '\t']);
+    let tok = rest.split([' ', '\t', '\r', '\n']).next()?;
+    if tok.is_empty()
+        || tok.len() >= 48
+        || !tok
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b':' | b'-'))
+    {
+        return None;
+    }
+    Some(tok.to_string())
+}
+
+fn parse_firc_dnat_target(rules: &str, fake_ip: Ipv4Addr) -> Option<String> {
+    let needle = format!("-A FIRC_DNAT -d {fake_ip}/32 ");
+    for line in rules.lines() {
+        if line.starts_with(&needle)
+            && line.contains("-p tcp")
+            && let Some(target) = extract_to_destination(line)
+        {
+            return Some(target);
+        }
+    }
+    None
+}
+
+fn parse_fext_dnat_state(
+    rules: &str,
+    fake_ip: Ipv4Addr,
+    real_target: &str,
+) -> (bool, Vec<(bool, String)>) {
+    let needle = format!("-A FEXT_DNAT -d {fake_ip}/32 ");
+    let mut already_present = false;
+    let mut stale = Vec::new();
+    for line in rules.lines() {
+        if !line.starts_with(&needle) || !line.contains("-p tcp") {
+            continue;
+        }
+        let Some(t) = extract_to_destination(line) else {
+            continue;
+        };
+        let has_mark = line.contains("0x40000000");
+        if has_mark && t == real_target && !already_present {
+            already_present = true;
+        } else if stale.len() < 16 {
+            stale.push((has_mark, t));
+        }
+    }
+    (already_present, stale)
+}
+
+const DNAT_CACHE_TTL: Duration = Duration::from_secs(25);
+const DNAT_CACHE_MAX: usize = 256;
+#[cfg(target_os = "linux")]
+const DNAT_CMD_TIMEOUT: Duration = Duration::from_millis(1500);
+#[cfg(target_os = "linux")]
+const DNAT_MAX_CAPTURE: usize = 65_536;
+
+struct DnatCacheState {
+    generation: u64,
+    entries: HashMap<Ipv4Addr, (Instant, u64)>,
+}
+
+struct FircFakeIpDnatSync {
+    cache: Mutex<DnatCacheState>,
+    #[cfg(target_os = "linux")]
+    sync_mu: tokio::sync::Mutex<()>,
+}
+
+impl FircFakeIpDnatSync {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cache: Mutex::new(DnatCacheState {
+                generation: 0,
+                entries: HashMap::new(),
+            }),
+            #[cfg(target_os = "linux")]
+            sync_mu: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    fn invalidate(&self, fake_ip: Ipv4Addr) {
+        let mut st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.wrapping_add(1);
+        st.entries.remove(&fake_ip);
+    }
+
+    fn is_fresh(&self, fake_ip: Ipv4Addr) -> bool {
+        let st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(&(synced_at, generation)) = st.entries.get(&fake_ip) else {
+            return false;
+        };
+        generation == st.generation && synced_at.elapsed() < DNAT_CACHE_TTL
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn sync(&self, fake_ip: Ipv4Addr) -> bool {
+        if !is_firc_fake_ip(fake_ip) {
+            return false;
+        }
+        if self.is_fresh(fake_ip) {
+            return true;
+        }
+        let _guard = self.sync_mu.lock().await;
+        if self.is_fresh(fake_ip) {
+            return true;
+        }
+        let generation = {
+            let st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            st.generation
+        };
+        let ok = tokio::task::spawn_blocking(move || run_sync_fext_dnat_blocking(fake_ip))
+            .await
+            .unwrap_or(false);
+        let mut st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if ok {
+            if st.entries.len() >= DNAT_CACHE_MAX && !st.entries.contains_key(&fake_ip) {
+                st.entries.clear();
+            }
+            st.entries.insert(fake_ip, (Instant::now(), generation));
+        } else {
+            st.entries.remove(&fake_ip);
+        }
+        ok
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn sync(&self, fake_ip: Ipv4Addr) -> bool {
+        let _ = (fake_ip, self.is_fresh(fake_ip));
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_iptables_capture(
+    bin: &str,
+    args: &[&str],
+    want_stdout: bool,
+    line_filter: Option<&str>,
+) -> Option<String> {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(if want_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    let mut child = cmd.spawn().ok()?;
+
+    // Stream-read stdout to EOF on a background thread so large chains (>64 KiB) never trigger
+    // SIGPIPE in `iptables` and matching lines at the tail of FIRC_DNAT are never truncated.
+    let filter_owned = line_filter.map(str::to_string);
+    let stdout_handle = if want_stdout {
+        child.stdout.take().map(|out| {
+            std::thread::spawn(move || {
+                let mut reader = std::io::BufReader::new(out);
+                let mut kept = String::new();
+                let mut line_buf = Vec::with_capacity(256);
+                loop {
+                    line_buf.clear();
+                    match reader.read_until(b'\n', &mut line_buf) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if kept.len() >= DNAT_MAX_CAPTURE {
+                                // Continue draining to EOF so the child never receives SIGPIPE.
+                                continue;
+                            }
+                            let line = String::from_utf8_lossy(&line_buf);
+                            let keep = match filter_owned.as_deref() {
+                                Some(needle) => line.contains(needle),
+                                None => true,
+                            };
+                            if keep {
+                                let rem = DNAT_MAX_CAPTURE - kept.len();
+                                if line.len() <= rem {
+                                    kept.push_str(&line);
+                                } else {
+                                    let mut end = rem;
+                                    while end > 0 && !line.is_char_boundary(end) {
+                                        end -= 1;
+                                    }
+                                    kept.push_str(&line[..end]);
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                kept
+            })
+        })
+    } else {
+        None
+    };
+
+    let deadline = Instant::now() + DNAT_CMD_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let output = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if status.success() { Some(output) } else { None }
+}
+
+#[cfg(target_os = "linux")]
+fn run_sync_fext_dnat_blocking(fake_ip: Ipv4Addr) -> bool {
+    let bin = std::env::var("XHTTPD_IPTABLES_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "iptables".to_string());
+    let fake_cidr = format!("{fake_ip}/32");
+
+    let Some(firc_rules) = run_iptables_capture(
+        &bin,
+        &["-w", "-t", "nat", "-S", "FIRC_DNAT"],
+        true,
+        Some(&fake_cidr),
+    ) else {
+        return false;
+    };
+    let Some(real_target) = parse_firc_dnat_target(&firc_rules, fake_ip) else {
+        return false;
+    };
+
+    let fext_rules = match run_iptables_capture(
+        &bin,
+        &["-w", "-t", "nat", "-S", "FEXT_DNAT"],
+        true,
+        Some(&fake_cidr),
+    ) {
+        Some(rules) => rules,
+        None => {
+            let _ =
+                run_iptables_capture(&bin, &["-w", "-t", "nat", "-N", "FEXT_DNAT"], false, None);
+            match run_iptables_capture(
+                &bin,
+                &["-w", "-t", "nat", "-S", "FEXT_DNAT"],
+                true,
+                Some(&fake_cidr),
+            ) {
+                Some(rules) => rules,
+                None => return false,
+            }
+        }
+    };
+
+    let (already_present, stale_targets) =
+        parse_fext_dnat_state(&fext_rules, fake_ip, &real_target);
+
+    if !already_present
+        && run_iptables_capture(
+            &bin,
+            &[
+                "-w",
+                "-t",
+                "nat",
+                "-I",
+                "FEXT_DNAT",
+                "1",
+                "-d",
+                &fake_cidr,
+                "-p",
+                "tcp",
+                "-m",
+                "mark",
+                "--mark",
+                "0x40000000/0x40000000",
+                "-j",
+                "DNAT",
+                "--to-destination",
+                &real_target,
+            ],
+            false,
+            None,
+        )
+        .is_none()
+    {
+        return false;
+    }
+
+    for (stale_has_mark, stale_target) in stale_targets {
+        let deleted = if stale_has_mark {
+            run_iptables_capture(
+                &bin,
+                &[
+                    "-w",
+                    "-t",
+                    "nat",
+                    "-D",
+                    "FEXT_DNAT",
+                    "-d",
+                    &fake_cidr,
+                    "-p",
+                    "tcp",
+                    "-m",
+                    "mark",
+                    "--mark",
+                    "0x40000000/0x40000000",
+                    "-j",
+                    "DNAT",
+                    "--to-destination",
+                    &stale_target,
+                ],
+                false,
+                None,
+            )
+            .is_some()
+        } else {
+            run_iptables_capture(
+                &bin,
+                &[
+                    "-w",
+                    "-t",
+                    "nat",
+                    "-D",
+                    "FEXT_DNAT",
+                    "-d",
+                    &fake_cidr,
+                    "-p",
+                    "tcp",
+                    "-j",
+                    "DNAT",
+                    "--to-destination",
+                    &stale_target,
+                ],
+                false,
+                None,
+            )
+            .is_some()
+        };
+        if !deleted {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Server egress outbound combining:
+/// - primary transport (`DirectOutbound`, `FailoverOutbound`, or `SocksOutbound` with TCP+UDP),
+/// - direct un-marked/un-proxied bypass for local port-53 DNS forwarding and private LAN IPs (`bypass_lan`),
+/// - custom DNS resolution with `DomainStrategy`,
+/// - Linux FIRC `FEXT_DNAT` FakeIP synchronization with single retry.
+struct ServerEgressOutbound {
+    tag: String,
+    primary: OutboundRef,
+    primary_is_socks: bool,
+    plain_direct: OutboundRef,
+    dns_cfg: DnsResolveConfig,
+    dns_forward_target: Option<SocketAddr>,
+    bypass_lan: bool,
+    sync_firc_fakeip_dnat: bool,
+    dnat_sync: Arc<FircFakeIpDnatSync>,
+}
+
+impl ServerEgressOutbound {
+    async fn dial_tcp_ip(&self, sa: SocketAddr) -> Result<ProxyStream> {
+        let target = TargetAddr::Ip(sa);
+        if Some(sa) == self.dns_forward_target {
+            return self.plain_direct.dial_tcp(&target).await;
+        }
+        if self.bypass_lan && is_private_lan_ip(sa.ip()) {
+            return self.plain_direct.dial_tcp(&target).await;
+        }
+        if self.sync_firc_fakeip_dnat
+            && !self.primary_is_socks
+            && let IpAddr::V4(v4) = sa.ip()
+            && is_firc_fake_ip(v4)
+        {
+            let _ = self.dnat_sync.sync(v4).await;
+            match self.primary.dial_tcp(&target).await {
+                Ok(s) => return Ok(s),
+                Err(_) => {
+                    self.dnat_sync.invalidate(v4);
+                    let _ = self.dnat_sync.sync(v4).await;
+                    return self.primary.dial_tcp(&target).await;
+                }
+            }
+        }
+        self.primary.dial_tcp(&target).await
+    }
+
+    fn wrap_udp_stream(
+        &self,
+        stream: Box<dyn PacketStream>,
+        via_direct: bool,
+        initial_pinned: Option<(TargetAddr, TargetAddr)>,
+    ) -> Box<dyn PacketStream> {
+        let primary_pkt = tokio::sync::OnceCell::new();
+        let direct_pkt = tokio::sync::OnceCell::new();
+        if via_direct {
+            let _ = direct_pkt.set(Arc::from(stream));
+        } else {
+            let _ = primary_pkt.set(Arc::from(stream));
+        }
+        Box::new(ServerEgressPacketStream {
+            primary_ob: Arc::clone(&self.primary),
+            plain_direct_ob: Arc::clone(&self.plain_direct),
+            primary_is_socks: self.primary_is_socks,
+            dns_cfg: self.dns_cfg.clone(),
+            dns_forward_target: self.dns_forward_target,
+            bypass_lan: self.bypass_lan,
+            initial_pinned,
+            primary_pkt,
+            direct_pkt,
+            notify_primary_ready: tokio::sync::Notify::new(),
+            notify_direct_ready: tokio::sync::Notify::new(),
+            aux_buf: tokio::sync::Mutex::new(Vec::new()),
+            dns_tx_map: Mutex::new(std::collections::VecDeque::new()),
+            last_dns_target: Mutex::new(None),
+        }) as Box<dyn PacketStream>
+    }
+
+    async fn dial_udp_ip(
+        &self,
+        sa: SocketAddr,
+        initial_pinned: Option<(TargetAddr, TargetAddr)>,
+    ) -> Result<Box<dyn PacketStream>> {
+        let target = TargetAddr::Ip(sa);
+        let use_direct =
+            Some(sa) == self.dns_forward_target || (self.bypass_lan && is_private_lan_ip(sa.ip()));
+        let ps = if use_direct {
+            self.plain_direct.dial_udp(&target).await?
+        } else {
+            self.primary.dial_udp(&target).await?
+        };
+        if self.bypass_lan || self.dns_forward_target.is_some() || initial_pinned.is_some() {
+            Ok(self.wrap_udp_stream(ps, use_direct, initial_pinned))
+        } else {
+            Ok(ps)
+        }
+    }
+}
+
+impl Outbound for ServerEgressOutbound {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn kind(&self) -> &'static str {
+        if self.primary_is_socks {
+            "ServerSocksEgress"
+        } else {
+            "ServerDirectEgress"
+        }
+    }
+
+    fn supports_udp(&self) -> bool {
+        self.primary.supports_udp()
+    }
+
+    fn udp_multiplexes_targets(&self) -> bool {
+        self.primary.udp_multiplexes_targets()
+    }
+
+    fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
+        Box::pin(async move {
+            match target {
+                TargetAddr::Ip(sa) => self.dial_tcp_ip(*sa).await,
+                TargetAddr::Domain(host, port) => {
+                    if self.primary_is_socks {
+                        if self.bypass_lan && is_local_or_keendns_host(host) {
+                            let local_dns = DnsResolveConfig {
+                                servers: Vec::new(),
+                                strategy: self.dns_cfg.strategy,
+                                bypass_local_for_custom: true,
+                            };
+                            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                            if let Ok(addrs) =
+                                resolve_host_addrs_with_config(host, *port, &local_dns, deadline)
+                                    .await
+                                && !addrs.is_empty()
+                                && addrs.iter().all(|sa| is_private_lan_ip(sa.ip()))
+                            {
+                                let mut last_err = None;
+                                for sa in addrs {
+                                    match self.plain_direct.dial_tcp(&TargetAddr::Ip(sa)).await {
+                                        Ok(s) => return Ok(s),
+                                        Err(e) => last_err = Some(e),
+                                    }
+                                }
+                                return Err(last_err.unwrap_or_else(|| {
+                                    anyhow::anyhow!("LAN direct TCP dial failed for {target}")
+                                }));
+                            }
+                        }
+                        return self.primary.dial_tcp(target).await;
+                    }
+
+                    if self.bypass_lan || self.sync_firc_fakeip_dnat {
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                        let addrs =
+                            resolve_host_addrs_with_config(host, *port, &self.dns_cfg, deadline)
+                                .await
+                                .map_err(|e| {
+                                    anyhow::anyhow!("DNS resolution failed for {target}: {e}")
+                                })?;
+                        let mut last_err = None;
+                        for sa in addrs {
+                            match self.dial_tcp_ip(sa).await {
+                                Ok(s) => return Ok(s),
+                                Err(e) => last_err = Some(e),
+                            }
+                        }
+                        return Err(last_err.unwrap_or_else(|| {
+                            anyhow::anyhow!("TCP dial failed for all resolved IPs of {target}")
+                        }));
+                    }
+
+                    self.primary.dial_tcp(target).await
+                }
+            }
+        })
+    }
+
+    fn dial_udp<'a>(
+        &'a self,
+        target: &'a TargetAddr,
+    ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
+        Box::pin(async move {
+            match target {
+                TargetAddr::Ip(sa) => self.dial_udp_ip(*sa, None).await,
+                TargetAddr::Domain(host, port) => {
+                    if self.primary_is_socks {
+                        if self.bypass_lan && is_local_or_keendns_host(host) {
+                            let local_dns = DnsResolveConfig {
+                                servers: Vec::new(),
+                                strategy: self.dns_cfg.strategy,
+                                bypass_local_for_custom: true,
+                            };
+                            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                            if let Ok(addrs) =
+                                resolve_host_addrs_with_config(host, *port, &local_dns, deadline)
+                                    .await
+                                && !addrs.is_empty()
+                                && addrs.iter().all(|sa| is_private_lan_ip(sa.ip()))
+                            {
+                                let mut last_err = None;
+                                for sa in addrs {
+                                    let resolved = TargetAddr::Ip(sa);
+                                    match self.plain_direct.dial_udp(&resolved).await {
+                                        Ok(ps) => {
+                                            return Ok(self.wrap_udp_stream(
+                                                ps,
+                                                true,
+                                                Some((target.clone(), resolved)),
+                                            ));
+                                        }
+                                        Err(e) => last_err = Some(e),
+                                    }
+                                }
+                                return Err(last_err.unwrap_or_else(|| {
+                                    anyhow::anyhow!("LAN direct UDP dial failed for {target}")
+                                }));
+                            }
+                        }
+                        let ps = self.primary.dial_udp(target).await?;
+                        if self.bypass_lan || self.dns_forward_target.is_some() {
+                            return Ok(self.wrap_udp_stream(ps, false, None));
+                        }
+                        return Ok(ps);
+                    }
+
+                    if self.bypass_lan || self.sync_firc_fakeip_dnat {
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                        let addrs =
+                            resolve_host_addrs_with_config(host, *port, &self.dns_cfg, deadline)
+                                .await
+                                .map_err(|e| {
+                                    anyhow::anyhow!("DNS resolution failed for {target}: {e}")
+                                })?;
+                        let mut last_err = None;
+                        for sa in addrs {
+                            let resolved = TargetAddr::Ip(sa);
+                            match self.dial_udp_ip(sa, Some((target.clone(), resolved))).await {
+                                Ok(ps) => return Ok(ps),
+                                Err(e) => last_err = Some(e),
+                            }
+                        }
+                        return Err(last_err.unwrap_or_else(|| {
+                            anyhow::anyhow!("UDP dial failed for all resolved IPs of {target}")
+                        }));
+                    }
+
+                    let ps = self.primary.dial_udp(target).await?;
+                    if self.bypass_lan || self.dns_forward_target.is_some() {
+                        Ok(self.wrap_udp_stream(ps, false, None))
+                    } else {
+                        Ok(ps)
+                    }
+                }
+            }
+        })
+    }
+}
+
+fn build_egress_outbound(tag_prefix: &str, cfg: &EgressConfig) -> Result<OutboundRef> {
     let connect_timeout = Duration::from_secs(
         cfg.connect_timeout_secs
             .unwrap_or(DEFAULT_EGRESS_CONNECT_TIMEOUT_SECS)
             .clamp(1, 60),
     );
+    let dns_servers = collect_egress_dns_servers(cfg, tag_prefix)?;
+    let strategy = match cfg.domain_strategy.as_deref() {
+        Some(raw) => DomainStrategy::parse(raw)
+            .map_err(|e| anyhow::anyhow!("invalid {tag_prefix} domain_strategy: {e}"))?,
+        None => DomainStrategy::Default,
+    };
+    let dns_cfg = DnsResolveConfig {
+        servers: dns_servers.clone(),
+        strategy,
+        bypass_local_for_custom: cfg.bypass_local_dns,
+    };
+    let dns_forward_target = if cfg.dns_forward_port53 {
+        dns_servers.first().copied()
+    } else {
+        None
+    };
+
+    let resolver_slot: Option<DomainResolverSlot> =
+        if !dns_cfg.servers.is_empty() || dns_cfg.strategy != DomainStrategy::Default {
+            let resolver: Arc<dyn DomainResolver> = Arc::new(ServerDnsResolver {
+                cfg: dns_cfg.clone(),
+            });
+            Some(Arc::new(RwLock::new(Some(resolver))))
+        } else {
+            None
+        };
+
     let ifaces = resolve_egress_interfaces(cfg);
-
-    if ifaces.is_empty() {
-        let opts = DialOptions {
-            routing_mark: cfg.routing_mark,
-            bind_interface: None,
-            connect_timeout,
+    let primary_is_socks: bool;
+    let primary: OutboundRef = if let Some(raw_socks) = cfg
+        .socks_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        primary_is_socks = true;
+        let (host, port) = parse_egress_host_port(raw_socks, &format!("{tag_prefix}.socks_addr"))?;
+        let mut ob_cfg = OutboundConfig {
+            outbound_type: "socks".to_string(),
+            tag: format!("{tag_prefix}-socks"),
+            server: Some(host),
+            server_port: Some(port),
+            username: cfg.socks_username.clone().filter(|s| !s.is_empty()),
+            password: cfg
+                .socks_password
+                .as_ref()
+                .map(|s| s.as_str().to_string())
+                .filter(|s| !s.is_empty()),
             ..Default::default()
         };
-        return Arc::new(DirectOutbound::new(format!("{tag_prefix}-direct"), opts));
-    }
-
-    if ifaces.len() == 1 {
+        ob_cfg.version = Some("5".to_string());
         let opts = DialOptions {
             routing_mark: cfg.routing_mark,
-            bind_interface: Some(ifaces[0].clone()),
+            bind_interface: ifaces.first().cloned(),
             connect_timeout,
+            domain_resolver: resolver_slot.clone(),
             ..Default::default()
         };
-        return Arc::new(DirectOutbound::new(
-            format!("{tag_prefix}-{}", ifaces[0]),
-            opts,
-        ));
-    }
-
-    let per_candidate = failover_candidate_timeout(cfg, ifaces.len());
-    let candidates: Vec<OutboundRef> = ifaces
-        .into_iter()
-        .map(|iface| {
+        Arc::new(SocksOutbound::from_config(&ob_cfg, opts)?)
+    } else {
+        primary_is_socks = false;
+        if ifaces.is_empty() {
             let opts = DialOptions {
                 routing_mark: cfg.routing_mark,
-                bind_interface: Some(iface.clone()),
-                connect_timeout: per_candidate,
+                bind_interface: None,
+                connect_timeout,
+                domain_resolver: resolver_slot.clone(),
                 ..Default::default()
             };
-            Arc::new(DirectOutbound::new(format!("{tag_prefix}-{iface}"), opts)) as OutboundRef
-        })
-        .collect();
-    Arc::new(FailoverOutbound {
-        tag: format!("{tag_prefix}-failover"),
-        per_candidate_timeout: per_candidate,
-        candidates,
-    })
+            Arc::new(DirectOutbound::new(format!("{tag_prefix}-direct"), opts))
+        } else if ifaces.len() == 1 {
+            let opts = DialOptions {
+                routing_mark: cfg.routing_mark,
+                bind_interface: Some(ifaces[0].clone()),
+                connect_timeout,
+                domain_resolver: resolver_slot.clone(),
+                ..Default::default()
+            };
+            Arc::new(DirectOutbound::new(
+                format!("{tag_prefix}-{}", ifaces[0]),
+                opts,
+            ))
+        } else {
+            let per_candidate = failover_candidate_timeout(cfg, ifaces.len());
+            let candidates: Vec<OutboundRef> = ifaces
+                .into_iter()
+                .map(|iface| {
+                    let opts = DialOptions {
+                        routing_mark: cfg.routing_mark,
+                        bind_interface: Some(iface.clone()),
+                        connect_timeout: per_candidate,
+                        domain_resolver: resolver_slot.clone(),
+                        ..Default::default()
+                    };
+                    Arc::new(DirectOutbound::new(format!("{tag_prefix}-{iface}"), opts))
+                        as OutboundRef
+                })
+                .collect();
+            Arc::new(FailoverOutbound {
+                tag: format!("{tag_prefix}-failover"),
+                per_candidate_timeout: per_candidate,
+                candidates,
+            })
+        }
+    };
+
+    if !cfg.bypass_lan && !cfg.sync_firc_fakeip_dnat && dns_forward_target.is_none() {
+        return Ok(primary);
+    }
+
+    let plain_direct: OutboundRef = Arc::new(DirectOutbound::new(
+        format!("{tag_prefix}-plain-direct"),
+        DialOptions {
+            routing_mark: None,
+            bind_interface: None,
+            connect_timeout,
+            domain_resolver: if cfg.bypass_local_dns {
+                None
+            } else {
+                resolver_slot
+            },
+            ..Default::default()
+        },
+    ));
+
+    Ok(Arc::new(ServerEgressOutbound {
+        tag: format!("{tag_prefix}-egress"),
+        primary,
+        primary_is_socks,
+        plain_direct,
+        dns_cfg,
+        dns_forward_target,
+        bypass_lan: cfg.bypass_lan,
+        sync_firc_fakeip_dnat: cfg.sync_firc_fakeip_dnat,
+        dnat_sync: FircFakeIpDnatSync::new(),
+    }))
 }
 
 fn merge_max_ips(a: u32, b: u32) -> u32 {
@@ -2033,8 +3200,8 @@ impl ReloadState {
                     merge_vless_fp_guard_specs_from(&vl_next.config.clients, fp_prep.guard_specs());
                 let mut all_blocked = vl_next.blocked_ids;
                 all_blocked.extend(fp_next.blocked_ids);
-                let vl_ob = build_egress_outbound("vless", &vl_next.egress);
-                let fp_ob = build_egress_outbound("fp", &fp_next.egress);
+                let vl_ob = build_egress_outbound("vless", &vl_next.egress)?;
+                let fp_ob = build_egress_outbound("fp", &fp_next.egress)?;
                 Some(PreparedSharedVlessFp {
                     merged_specs,
                     all_blocked,
@@ -2052,7 +3219,7 @@ impl ReloadState {
 
         let prepared_vless_standalone = if !self.bindings.shared_vless_fp {
             if let (Some(_), Some(vl_next)) = (self.vless.as_ref(), next.vless.take()) {
-                let ob = build_egress_outbound("vless", &vl_next.egress);
+                let ob = build_egress_outbound("vless", &vl_next.egress)?;
                 Some((vl_next.config, vl_next.blocked_ids, ob))
             } else {
                 None
@@ -2064,7 +3231,7 @@ impl ReloadState {
         let prepared_fp_standalone = if !self.bindings.shared_vless_fp {
             if let (Some(_), Some(fp_next)) = (self.finiteproto.as_ref(), next.finiteproto.take()) {
                 let fp_prep = FpServer::prepare_reload(fp_next.config)?;
-                let ob = build_egress_outbound("fp", &fp_next.egress);
+                let ob = build_egress_outbound("fp", &fp_next.egress)?;
                 Some((fp_prep, fp_next.blocked_ids, ob))
             } else {
                 None
@@ -2076,7 +3243,7 @@ impl ReloadState {
         let prepared_reality: Option<(PreparedRealityReload, HashSet<String>, OutboundRef)> =
             if let (Some(_), Some(r_next)) = (self.reality.as_ref(), next.reality.take()) {
                 let r_prep = RealityVlessServer::prepare_reload(r_next.config)?;
-                let ob = build_egress_outbound("reality", &r_next.egress);
+                let ob = build_egress_outbound("reality", &r_next.egress)?;
                 Some((r_prep, r_next.blocked_ids, ob))
             } else {
                 None
@@ -2087,7 +3254,7 @@ impl ReloadState {
                 let merged_tg_specs =
                     merge_telegram_tg_web_guard_specs(&tg_next.config.users, &next.tg_web);
                 tg_next.blocked_ids.extend(tg_web_blocked.iter().cloned());
-                let ob = build_egress_outbound("tg", &tg_next.egress);
+                let ob = build_egress_outbound("tg", &tg_next.egress)?;
                 Some((tg_next.config, merged_tg_specs, tg_next.blocked_ids, ob))
             } else {
                 None
@@ -2437,7 +3604,7 @@ async fn run_servers_daemon(
             merge_telegram_tg_web_guard_specs(&tg.config.users, &validated.tg_web);
         guard.sync_clients(&merged_tg_specs);
         guard.set_blocked_clients(&tg.blocked_ids);
-        let egress = SwappableOutbound::new("tg", build_egress_outbound("tg", &tg.egress));
+        let egress = SwappableOutbound::new("tg", build_egress_outbound("tg", &tg.egress)?);
         let srv = TelegramProxyServer::new_without_guard_sync(
             Arc::clone(&egress) as OutboundRef,
             Arc::clone(&guard),
@@ -2522,8 +3689,9 @@ async fn run_servers_daemon(
         all_blocked.extend(fp.blocked_ids);
         shared_guard.set_blocked_clients(&all_blocked);
 
-        let vl_egress = SwappableOutbound::new("vless", build_egress_outbound("vless", &vl.egress));
-        let fp_egress = SwappableOutbound::new("fp", build_egress_outbound("fp", &fp.egress));
+        let vl_egress =
+            SwappableOutbound::new("vless", build_egress_outbound("vless", &vl.egress)?);
+        let fp_egress = SwappableOutbound::new("fp", build_egress_outbound("fp", &fp.egress)?);
         let vl_srv = VlessXhttpServer::new_without_guard_sync(
             Arc::clone(&vl_egress) as OutboundRef,
             Arc::clone(&shared_guard),
@@ -2565,7 +3733,7 @@ async fn run_servers_daemon(
             let guard = ServerClientGuard::new(validated.evict_cooldown);
             guard.set_blocked_clients(&vl.blocked_ids);
             let egress =
-                SwappableOutbound::new("vless", build_egress_outbound("vless", &vl.egress));
+                SwappableOutbound::new("vless", build_egress_outbound("vless", &vl.egress)?);
             let srv = VlessXhttpServer::new(
                 Arc::clone(&egress) as OutboundRef,
                 Arc::clone(&guard),
@@ -2595,7 +3763,7 @@ async fn run_servers_daemon(
         let fp_st = if let Some(fp) = validated.finiteproto {
             let guard = ServerClientGuard::new(validated.evict_cooldown);
             guard.set_blocked_clients(&fp.blocked_ids);
-            let egress = SwappableOutbound::new("fp", build_egress_outbound("fp", &fp.egress));
+            let egress = SwappableOutbound::new("fp", build_egress_outbound("fp", &fp.egress)?);
             let srv = FpServer::new(
                 fp.config,
                 Arc::clone(&guard),
@@ -2627,7 +3795,8 @@ async fn run_servers_daemon(
     let reality_state = if let Some(r) = validated.reality {
         let guard = ServerClientGuard::new(validated.evict_cooldown);
         guard.set_blocked_clients(&r.blocked_ids);
-        let egress = SwappableOutbound::new("reality", build_egress_outbound("reality", &r.egress));
+        let egress =
+            SwappableOutbound::new("reality", build_egress_outbound("reality", &r.egress)?);
         let srv = RealityVlessServer::new(
             r.config,
             Arc::clone(&guard),
@@ -3053,7 +4222,8 @@ mod tests {
         let parsed = load_servers_config_file(&cfg_path, None).unwrap();
         let vl = parsed.vless.unwrap();
         let guard = ServerClientGuard::new(DEFAULT_EVICT_COOLDOWN);
-        let egress = SwappableOutbound::new("vless", build_egress_outbound("vless", &vl.egress));
+        let egress =
+            SwappableOutbound::new("vless", build_egress_outbound("vless", &vl.egress).unwrap());
         let srv = VlessXhttpServer::new(
             Arc::clone(&egress) as OutboundRef,
             Arc::clone(&guard),
@@ -3510,7 +4680,10 @@ mod tests {
 
         let tg_parsed = parsed.telegram.unwrap();
         let tg_guard = ServerClientGuard::new(DEFAULT_EVICT_COOLDOWN);
-        let tg_ob = SwappableOutbound::new("tg", build_egress_outbound("tg", &tg_parsed.egress));
+        let tg_ob = SwappableOutbound::new(
+            "tg",
+            build_egress_outbound("tg", &tg_parsed.egress).unwrap(),
+        );
         let tg_srv = TelegramProxyServer::new(
             Arc::clone(&tg_ob) as OutboundRef,
             Arc::clone(&tg_guard),
@@ -3524,7 +4697,7 @@ mod tests {
         let r_guard = ServerClientGuard::new(DEFAULT_EVICT_COOLDOWN);
         let r_ob = SwappableOutbound::new(
             "reality",
-            build_egress_outbound("reality", &r_parsed.egress),
+            build_egress_outbound("reality", &r_parsed.egress).unwrap(),
         );
         let r_srv = RealityVlessServer::new(
             r_parsed.config,
@@ -4152,7 +5325,10 @@ mod tests {
         let tg_guard = ServerClientGuard::new(DEFAULT_EVICT_COOLDOWN);
         let merged = merge_telegram_tg_web_guard_specs(&tg_parsed.config.users, &parsed.tg_web);
         tg_guard.sync_clients(&merged);
-        let tg_ob = SwappableOutbound::new("tg", build_egress_outbound("tg", &tg_parsed.egress));
+        let tg_ob = SwappableOutbound::new(
+            "tg",
+            build_egress_outbound("tg", &tg_parsed.egress).unwrap(),
+        );
         let tg_srv = TelegramProxyServer::new_without_guard_sync(
             Arc::clone(&tg_ob) as OutboundRef,
             Arc::clone(&tg_guard),
@@ -4232,5 +5408,712 @@ mod tests {
         assert!(tg_guard.is_admissible("ext_carol", "203.0.113.6").is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn egress_config_validation_redaction_and_firc_dnat_parser() {
+        let ok_raw = r#"{
+            "vless": {
+                "listen": "127.0.0.1:0",
+                "allow_private": true,
+                "allow_fakeip": true,
+                "egress": {
+                    "routing_mark": 61932,
+                    "socks_addr": "127.0.0.1:1080",
+                    "socks_username": "alice",
+                    "socks_password": "super-secret-password",
+                    "dns_server": "127.0.0.1:3553",
+                    "dns_servers": ["127.0.0.1:40500"],
+                    "dns_forward_port53": true,
+                    "domain_strategy": "ipv4_only",
+                    "bypass_lan": true,
+                    "bypass_local_dns": true,
+                    "sync_firc_fakeip_dnat": true
+                }
+            }
+        }"#;
+        let parsed: ServersDaemonConfig = serde_json::from_str(ok_raw).unwrap();
+        let dbg = format!("{:?}", parsed.vless.as_ref().unwrap().egress);
+        assert!(
+            !dbg.contains("super-secret-password") && dbg.contains("[REDACTED]"),
+            "socks_password must be redacted in Debug output: {dbg}"
+        );
+        let validated = validate_servers_config(parsed, None).unwrap();
+        let vl = validated.vless.unwrap();
+        assert_eq!(vl.config.resolve_opts.dns.servers.len(), 2);
+        assert_eq!(
+            vl.config.resolve_opts.dns_forward_port53,
+            Some("127.0.0.1:3553".parse().unwrap())
+        );
+        assert_eq!(
+            vl.config.resolve_opts.dns.strategy,
+            DomainStrategy::Ipv4Only
+        );
+        assert!(vl.config.resolve_opts.sniff_override);
+
+        // Invalid socks_addr, dns_server, domain_strategy must fail upfront validation.
+        for bad_egress in [
+            r#"{ "socks_addr": "127.0.0.1" }"#,
+            r#"{ "socks_addr": "127.0.0.1:0" }"#,
+            r#"{ "socks_addr": "[::1:1080" }"#,
+            r#"{ "dns_server": "dns.example.com:53" }"#,
+            r#"{ "dns_server": "127.0.0.1:0" }"#,
+            r#"{ "dns_servers": [""] }"#,
+            r#"{ "domain_strategy": "bogus_mode" }"#,
+        ] {
+            let raw =
+                format!(r#"{{ "vless": {{ "listen": "127.0.0.1:0", "egress": {bad_egress} }} }}"#);
+            let cfg: ServersDaemonConfig = serde_json::from_str(&raw).unwrap();
+            assert!(
+                validate_servers_config(cfg, None).is_err(),
+                "expected egress {bad_egress} to be rejected"
+            );
+        }
+
+        // FIRC_DNAT / FEXT_DNAT parser parity check.
+        let fake_ip: Ipv4Addr = "198.18.0.42".parse().unwrap();
+        let firc_rules = "\
+-N FIRC_DNAT\n\
+-A FIRC_DNAT -d 198.18.0.42/32 -p udp -j DNAT --to-destination 127.0.0.1:9999\n\
+-A FIRC_DNAT -d 198.18.0.42/32 -p tcp -j DNAT --to-destination 127.0.0.1:12345\n";
+        assert_eq!(
+            parse_firc_dnat_target(firc_rules, fake_ip).as_deref(),
+            Some("127.0.0.1:12345")
+        );
+
+        let fext_rules = "\
+-N FEXT_DNAT\n\
+-A FEXT_DNAT -d 198.18.0.42/32 -p udp -m mark --mark 0x40000000/0x40000000 -j DNAT --to-destination 127.0.0.1:12345\n\
+-A FEXT_DNAT -d 198.18.0.42/32 -p tcp -m mark --mark 0x40000000/0x40000000 -j DNAT --to-destination 127.0.0.1:12345\n\
+-A FEXT_DNAT -d 198.18.0.42/32 -p tcp -m mark --mark 0x40000000/0x40000000 -j DNAT --to-destination 127.0.0.1:11111\n\
+-A FEXT_DNAT -d 198.18.0.42/32 -p tcp -j DNAT --to-destination 127.0.0.1:22222\n";
+        let (present, stale) = parse_fext_dnat_state(fext_rules, fake_ip, "127.0.0.1:12345");
+        assert!(present);
+        assert_eq!(
+            stale,
+            vec![
+                (true, "127.0.0.1:11111".to_string()),
+                (false, "127.0.0.1:22222".to_string()),
+            ]
+        );
+        // Unmarked TCP rule for same target + marked UDP rule must not trigger false already_present
+        // or delete the newly inserted marked TCP rule.
+        let unmarked_and_udp = "\
+-A FEXT_DNAT -d 198.18.0.42/32 -p udp -m mark --mark 0x40000000/0x40000000 -j DNAT --to-destination 127.0.0.1:12345\n\
+-A FEXT_DNAT -d 198.18.0.42/32 -p tcp -j DNAT --to-destination 127.0.0.1:12345\n";
+        let (present2, stale2) =
+            parse_fext_dnat_state(unmarked_and_udp, fake_ip, "127.0.0.1:12345");
+        assert!(!present2);
+        assert_eq!(stale2, vec![(false, "127.0.0.1:12345".to_string())]);
+    }
+
+    async fn spawn_mock_socks5_server(
+        tcp_hits: Arc<std::sync::atomic::AtomicUsize>,
+        udp_hits: Arc<std::sync::atomic::AtomicUsize>,
+        domain_redirect: SocketAddr,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        use std::sync::atomic::Ordering;
+        use tokio::net::UdpSocket;
+
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lis.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut cli, _)) = lis.accept().await else {
+                    break;
+                };
+                let tcp_hits = Arc::clone(&tcp_hits);
+                let udp_hits = Arc::clone(&udp_hits);
+                tokio::spawn(async move {
+                    let mut hdr = [0u8; 2];
+                    if cli.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x05 {
+                        return;
+                    }
+                    let mut methods = vec![0u8; hdr[1] as usize];
+                    if cli.read_exact(&mut methods).await.is_err() {
+                        return;
+                    }
+                    if cli.write_all(&[0x05, 0x00]).await.is_err() {
+                        return;
+                    }
+                    let mut req = [0u8; 4];
+                    if cli.read_exact(&mut req).await.is_err() || req[0] != 0x05 {
+                        return;
+                    }
+                    let cmd = req[1];
+                    let atyp = req[3];
+                    let dst: SocketAddr = match atyp {
+                        0x01 => {
+                            let mut b = [0u8; 6];
+                            if cli.read_exact(&mut b).await.is_err() {
+                                return;
+                            }
+                            let ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
+                            let port = u16::from_be_bytes([b[4], b[5]]);
+                            SocketAddr::new(IpAddr::V4(ip), port)
+                        }
+                        0x03 => {
+                            let mut len = [0u8; 1];
+                            if cli.read_exact(&mut len).await.is_err() {
+                                return;
+                            }
+                            let mut host = vec![0u8; len[0] as usize + 2];
+                            if cli.read_exact(&mut host).await.is_err() {
+                                return;
+                            }
+                            domain_redirect
+                        }
+                        _ => return,
+                    };
+
+                    if cmd == 0x01 {
+                        // TCP CONNECT
+                        tcp_hits.fetch_add(1, Ordering::Relaxed);
+                        let Ok(mut up) = TcpStream::connect(dst).await else {
+                            let _ = cli
+                                .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                                .await;
+                            return;
+                        };
+                        let _ = cli
+                            .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                            .await;
+                        let _ = tokio::io::copy_bidirectional(&mut cli, &mut up).await;
+                    } else if cmd == 0x03 {
+                        // UDP ASSOCIATE
+                        udp_hits.fetch_add(1, Ordering::Relaxed);
+                        let Ok(relay) = UdpSocket::bind("127.0.0.1:0").await else {
+                            return;
+                        };
+                        let rport = relay.local_addr().unwrap().port();
+                        let mut rep = vec![0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1];
+                        rep.extend_from_slice(&rport.to_be_bytes());
+                        if cli.write_all(&rep).await.is_err() {
+                            return;
+                        }
+                        let up = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                        let mut buf = [0u8; 2048];
+                        if let Ok((n, client_udp)) =
+                            timeout(Duration::from_secs(3), relay.recv_from(&mut buf))
+                                .await
+                                .unwrap_or(Err(io::Error::other("timeout")))
+                            && n >= 10
+                        {
+                            let parsed = if buf[3] == 0x01 {
+                                let dip = Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]);
+                                let dport = u16::from_be_bytes([buf[8], buf[9]]);
+                                Some((SocketAddr::new(IpAddr::V4(dip), dport), &buf[10..n]))
+                            } else if buf[3] == 0x03 {
+                                let dlen = buf[4] as usize;
+                                if n >= 7 + dlen {
+                                    let dport = u16::from_be_bytes([buf[5 + dlen], buf[6 + dlen]]);
+                                    Some((
+                                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dport),
+                                        &buf[7 + dlen..n],
+                                    ))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some((target_sa, payload)) = parsed {
+                                let _ = up.send_to(payload, target_sa).await;
+                                let mut rbuf = [0u8; 2048];
+                                if let Ok((rn, from_sa)) =
+                                    timeout(Duration::from_secs(3), up.recv_from(&mut rbuf))
+                                        .await
+                                        .unwrap_or(Err(io::Error::other("timeout")))
+                                    && let SocketAddr::V4(v4) = from_sa
+                                {
+                                    let mut pkt = vec![0x00, 0x00, 0x00, 0x01];
+                                    pkt.extend_from_slice(&v4.ip().octets());
+                                    pkt.extend_from_slice(&v4.port().to_be_bytes());
+                                    pkt.extend_from_slice(&rbuf[..rn]);
+                                    let _ = relay.send_to(&pkt, client_udp).await;
+                                }
+                            }
+                        }
+                        let mut hold = [0u8; 8];
+                        let _ = timeout(Duration::from_millis(200), cli.read(&mut hold)).await;
+                    }
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn egress_socks5_tcp_and_udp_and_lan_bypass_end_to_end() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::UdpSocket;
+
+        // TCP echo backend
+        let tcp_echo_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_echo_addr = tcp_echo_lis.local_addr().unwrap();
+        let tcp_echo_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = tcp_echo_lis.accept().await {
+                tokio::spawn(async move {
+                    let mut b = [0u8; 1024];
+                    while let Ok(n) = s.read(&mut b).await {
+                        if n == 0 || s.write_all(&b[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        // UDP echo backend
+        let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_echo_addr = udp_echo.local_addr().unwrap();
+        let udp_echo_task = tokio::spawn(async move {
+            let mut b = [0u8; 1024];
+            while let Ok((n, from)) = udp_echo.recv_from(&mut b).await {
+                let _ = udp_echo.send_to(&b[..n], from).await;
+            }
+        });
+
+        let tcp_hits = Arc::new(AtomicUsize::new(0));
+        let udp_hits = Arc::new(AtomicUsize::new(0));
+        let (socks_addr, socks_task) =
+            spawn_mock_socks5_server(Arc::clone(&tcp_hits), Arc::clone(&udp_hits), tcp_echo_addr)
+                .await;
+
+        // 1. SOCKS5 without bypass_lan: both TCP & UDP go through SOCKS5.
+        let cfg_socks = EgressConfig {
+            socks_addr: Some(socks_addr.to_string()),
+            ..Default::default()
+        };
+        let ob = build_egress_outbound("test", &cfg_socks).unwrap();
+        assert!(ob.supports_udp());
+        let mut s = ob.dial_tcp(&TargetAddr::Ip(tcp_echo_addr)).await.unwrap();
+        s.write_all(b"hello-socks-tcp").await.unwrap();
+        let mut got = [0u8; 15];
+        s.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hello-socks-tcp");
+        assert_eq!(tcp_hits.load(Ordering::Relaxed), 1);
+
+        let udp_target = TargetAddr::Ip(udp_echo_addr);
+        let ps = ob.dial_udp(&udp_target).await.unwrap();
+        ps.send_to(b"hello-socks-udp", &udp_target).await.unwrap();
+        let mut ubuf = [0u8; 64];
+        let (un, _) = timeout(Duration::from_secs(3), ps.recv_from(&mut ubuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&ubuf[..un], b"hello-socks-udp");
+        assert_eq!(udp_hits.load(Ordering::Relaxed), 1);
+
+        // 2. SOCKS5 WITH bypass_lan: loopback TCP/UDP bypass SOCKS5, remote domains still use
+        //    SOCKS5, and udp_multiplexes_targets() stays true via per-packet routing on a single
+        //    multiplexed ServerEgressPacketStream (propagated through SwappableOutbound).
+        let cfg_bypass = EgressConfig {
+            socks_addr: Some(socks_addr.to_string()),
+            bypass_lan: true,
+            ..Default::default()
+        };
+        let ob_bypass = build_egress_outbound("test", &cfg_bypass).unwrap();
+        let swappable = SwappableOutbound::new("test", ob_bypass);
+        assert!(
+            swappable.udp_multiplexes_targets(),
+            "per-packet ServerEgressPacketStream preserves cross-target UDP multiplexing"
+        );
+        let mut lan_s = swappable
+            .dial_tcp(&TargetAddr::Ip(tcp_echo_addr))
+            .await
+            .unwrap();
+        lan_s.write_all(b"direct-lan").await.unwrap();
+        let mut lgot = [0u8; 10];
+        lan_s.read_exact(&mut lgot).await.unwrap();
+        assert_eq!(&lgot, b"direct-lan");
+        assert_eq!(
+            tcp_hits.load(Ordering::Relaxed),
+            1,
+            "LAN loopback IP must bypass SOCKS5 when bypass_lan=true"
+        );
+
+        let mut dom_s = swappable
+            .dial_tcp(&TargetAddr::Domain("remote.example.com".to_string(), 80))
+            .await
+            .unwrap();
+        dom_s.write_all(b"via-socks").await.unwrap();
+        let mut dgot = [0u8; 9];
+        dom_s.read_exact(&mut dgot).await.unwrap();
+        assert_eq!(&dgot, b"via-socks");
+        assert_eq!(
+            tcp_hits.load(Ordering::Relaxed),
+            2,
+            "external domain must still traverse SOCKS5 when bypass_lan=true"
+        );
+
+        // Single multiplexed UDP stream routes LAN directly and remote domain via SOCKS5.
+        let mux_ps = swappable
+            .dial_udp(&TargetAddr::Ip(udp_echo_addr))
+            .await
+            .unwrap();
+        mux_ps
+            .send_to(b"direct-lan-udp", &TargetAddr::Ip(udp_echo_addr))
+            .await
+            .unwrap();
+        let (un_lan, _) = timeout(Duration::from_secs(3), mux_ps.recv_from(&mut ubuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&ubuf[..un_lan], b"direct-lan-udp");
+        assert_eq!(
+            udp_hits.load(Ordering::Relaxed),
+            1,
+            "LAN UDP must bypass SOCKS5 on multiplexed stream"
+        );
+
+        let remote_udp = TargetAddr::Domain("remote.example.com".to_string(), udp_echo_addr.port());
+        mux_ps.send_to(b"via-socks-udp", &remote_udp).await.unwrap();
+        let (un_rem, _) = timeout(Duration::from_secs(3), mux_ps.recv_from(&mut ubuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&ubuf[..un_rem], b"via-socks-udp");
+        assert_eq!(
+            udp_hits.load(Ordering::Relaxed),
+            2,
+            "external domain UDP must traverse SOCKS5 on the same multiplexed stream"
+        );
+
+        socks_task.abort();
+        tcp_echo_task.abort();
+        udp_echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn egress_custom_dns_port53_forward_and_vless_hot_reload() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::UdpSocket;
+
+        // Mock custom DNS server returning 127.0.0.1 for any A query.
+        let dns_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns_addr = dns_sock.local_addr().unwrap();
+        let dns_hits = Arc::new(AtomicUsize::new(0));
+        let dns_hits_bg = Arc::clone(&dns_hits);
+        let dns_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = dns_sock.recv_from(&mut buf).await {
+                if n < 12 {
+                    continue;
+                }
+                dns_hits_bg.fetch_add(1, Ordering::Relaxed);
+                let mut resp = Vec::with_capacity(n + 16);
+                resp.extend_from_slice(&buf[..2]); // TxID
+                resp.extend_from_slice(&[0x81, 0x80]); // QR=1, RD=1, RA=1
+                resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+                resp.extend_from_slice(&buf[12..n]);
+                resp.extend_from_slice(&[
+                    0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 127, 0,
+                    0, 1,
+                ]);
+                let _ = dns_sock.send_to(&resp, from).await;
+            }
+        });
+
+        // TCP echo backend
+        let echo_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_lis.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo_lis.accept().await {
+                tokio::spawn(async move {
+                    let mut b = [0u8; 1024];
+                    while let Ok(n) = s.read(&mut b).await {
+                        if n == 0 || s.write_all(&b[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("awgm-egress-dns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("servers.json");
+        let uuid_str = "11111111-1111-1111-1111-111111111111";
+        let uuid = Uuid::parse_str(uuid_str).unwrap();
+
+        let v1 = format!(
+            r#"{{
+                "vless": {{
+                    "listen": "127.0.0.1:0",
+                    "path_prefixes": ["/xhttp/"],
+                    "allow_private": true,
+                    "clients": [{{ "uuid": "{uuid_str}", "max_ips": 4 }}],
+                    "egress": {{
+                        "dns_server": "{dns_addr}",
+                        "dns_forward_port53": true,
+                        "domain_strategy": "ipv4_only",
+                        "bypass_lan": true
+                    }}
+                }}
+            }}"#
+        );
+        std::fs::write(&cfg_path, &v1).unwrap();
+        let parsed = load_servers_config_file(&cfg_path, None).unwrap();
+        let vl = parsed.vless.unwrap();
+        let guard = ServerClientGuard::new(DEFAULT_EVICT_COOLDOWN);
+        let egress =
+            SwappableOutbound::new("vless", build_egress_outbound("vless", &vl.egress).unwrap());
+        let srv = VlessXhttpServer::new(
+            Arc::clone(&egress) as OutboundRef,
+            Arc::clone(&guard),
+            vl.config,
+        );
+
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = lis.local_addr().unwrap();
+        let sd = CancellationToken::new();
+        let sd_run = sd.clone();
+        let srv_run = Arc::clone(&srv);
+        let srv_task = tokio::spawn(async move {
+            let _ = srv_run.serve_listener(lis, sd_run).await;
+        });
+
+        // 1. VLESS XHTTP TCP to custom domain "custom.test" resolves through mock custom DNS -> 127.0.0.1.
+        {
+            let mut body = vec![0x00];
+            body.extend_from_slice(uuid.as_bytes());
+            body.push(0x00); // addons_len
+            body.push(0x01); // TCP
+            body.extend_from_slice(&echo_port.to_be_bytes());
+            body.push(0x02); // DOMAIN
+            body.push(11);
+            body.extend_from_slice(b"custom.test");
+            body.extend_from_slice(b"DNS-OK");
+
+            let mut cli = TcpStream::connect(srv_addr).await.unwrap();
+            let req = format!(
+                "POST /xhttp/ HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            cli.write_all(req.as_bytes()).await.unwrap();
+            cli.write_all(&body).await.unwrap();
+            cli.flush().await.unwrap();
+
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 512];
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                let n = timeout(Duration::from_secs(2), cli.read(&mut tmp))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                if raw.windows(6).any(|w| w == b"DNS-OK") {
+                    break;
+                }
+            }
+            assert!(
+                raw.windows(6).any(|w| w == b"DNS-OK"),
+                "expected custom DNS TCP echo 'DNS-OK', got: {:?}",
+                String::from_utf8_lossy(&raw)
+            );
+            assert!(
+                dns_hits.load(Ordering::Relaxed) >= 1,
+                "custom DNS server must have been queried"
+            );
+        }
+
+        // 2. VLESS XHTTP UDP targeting 8.8.8.8:53 must forward directly to mock custom DNS server!
+        {
+            let hits_before = dns_hits.load(Ordering::Relaxed);
+            // Minimal valid DNS A query for "a.test"
+            let dns_query: [u8; 24] = [
+                0xab, 0xcd, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, b'a',
+                0x04, b't', b'e', b's', b't', 0x00, 0x00, 0x01, 0x00, 0x01,
+            ];
+            let mut body = vec![0x00];
+            body.extend_from_slice(uuid.as_bytes());
+            body.push(0x00); // addons
+            body.push(0x02); // UDP
+            body.extend_from_slice(&53u16.to_be_bytes());
+            body.push(0x01); // IPv4
+            body.extend_from_slice(&[8, 8, 8, 8]);
+            body.extend_from_slice(&(dns_query.len() as u16).to_be_bytes());
+            body.extend_from_slice(&dns_query);
+
+            let mut cli = TcpStream::connect(srv_addr).await.unwrap();
+            let req = format!(
+                "POST /xhttp/ HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            cli.write_all(req.as_bytes()).await.unwrap();
+            cli.write_all(&body).await.unwrap();
+            cli.flush().await.unwrap();
+
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 512];
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                let n = timeout(Duration::from_secs(2), cli.read(&mut tmp))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                if raw.windows(2).any(|w| w == [0xab, 0xcd]) {
+                    break;
+                }
+            }
+            assert!(
+                raw.windows(2).any(|w| w == [0xab, 0xcd]),
+                "port-53 UDP query must be forwarded to custom DNS proxy"
+            );
+            assert!(
+                dns_hits.load(Ordering::Relaxed) > hits_before,
+                "custom DNS proxy must receive forwarded port-53 query"
+            );
+        }
+
+        // 3. Hot-reload swapping egress to SOCKS5 without restart must succeed!
+        let mut rs = ReloadState {
+            config_path: cfg_path.clone(),
+            env_token: None,
+            bindings: parsed.bindings,
+            ctrl_token: None,
+            tg: None,
+            tg_web: Vec::new(),
+            tg_web_standalone_guard: None,
+            vless: Some((Arc::clone(&srv), Arc::clone(&guard), Arc::clone(&egress))),
+            reality: None,
+            finiteproto: None,
+        };
+        let v2 = format!(
+            r#"{{
+                "vless": {{
+                    "listen": "127.0.0.1:0",
+                    "path_prefixes": ["/xhttp/"],
+                    "allow_private": false,
+                    "clients": [{{ "uuid": "{uuid_str}", "max_ips": 4 }}],
+                    "egress": {{
+                        "socks_addr": "127.0.0.1:1080",
+                        "bypass_lan": false
+                    }}
+                }}
+            }}"#
+        );
+        std::fs::write(&cfg_path, &v2).unwrap();
+        rs.reload()
+            .expect("hot-reload switching egress to SOCKS5 must succeed");
+        assert_eq!(egress.current().kind(), "Socks5");
+
+        sd.cancel();
+        let _ = srv_task.await;
+        dns_task.abort();
+        echo_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn egress_multitarget_udp_mux_and_socks_sniff_and_large_iptables_capture() {
+        use tokio::net::UdpSocket;
+        use tokio::time::timeout;
+
+        // 1. SOCKS5 egress enables SNI/Host sniffing parity.
+        let socks_cfg = EgressConfig {
+            socks_addr: Some("127.0.0.1:1080".to_string()),
+            ..Default::default()
+        };
+        let socks_opts = validate_egress_config(&socks_cfg, "vless").unwrap();
+        assert!(
+            socks_opts.sniff_override,
+            "SOCKS5 egress must enable sniff_override"
+        );
+
+        // 2. ServerEgressOutbound preserves multi-target UDP multiplexing (XUDP) even when
+        //    both `dns_forward_port53` and `bypass_lan` are enabled, and rewrites forwarded
+        //    port-53 reply sources back to the original client destination.
+        let fake_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fake_dns_addr = fake_dns.local_addr().unwrap();
+        let dns_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            if let Ok((n, peer)) = fake_dns.recv_from(&mut buf).await
+                && n >= 2
+            {
+                let mut resp = vec![buf[0], buf[1], 0x81, 0x80];
+                resp.extend_from_slice(b"dns-ok");
+                let _ = fake_dns.send_to(&resp, peer).await;
+            }
+        });
+
+        let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_echo_addr = udp_echo.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            if let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await {
+                let _ = udp_echo.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let egress_cfg = EgressConfig {
+            dns_server: Some(fake_dns_addr.to_string()),
+            dns_forward_port53: true,
+            bypass_lan: true,
+            ..Default::default()
+        };
+        let ob = build_egress_outbound("reality", &egress_cfg).unwrap();
+        assert!(
+            ob.udp_multiplexes_targets(),
+            "ServerEgressOutbound must keep udp_multiplexes_targets()=true for REALITY XUDP"
+        );
+
+        let pkt = ob.dial_udp(&TargetAddr::Ip(udp_echo_addr)).await.unwrap();
+        // Send to LAN echo target AND to 8.8.8.8:53 on the SAME PacketStream.
+        pkt.send_to(b"lan-ping", &TargetAddr::Ip(udp_echo_addr))
+            .await
+            .unwrap();
+        let dns_dst = TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53));
+        pkt.send_to(&[0x42, 0x99, 0x01, 0x00], &dns_dst)
+            .await
+            .unwrap();
+
+        let mut got_lan = false;
+        let mut got_dns = false;
+        let mut rbuf = [0u8; 512];
+        for _ in 0..2 {
+            let (n, src) = timeout(Duration::from_secs(3), pkt.recv_from(&mut rbuf))
+                .await
+                .unwrap()
+                .unwrap();
+            if src == TargetAddr::Ip(udp_echo_addr) && &rbuf[..n] == b"lan-ping" {
+                got_lan = true;
+            } else if src == dns_dst && &rbuf[..n] == b"\x42\x99\x81\x80dns-ok" {
+                got_dns = true;
+            }
+        }
+        assert!(
+            got_lan,
+            "must receive LAN UDP echo reply on multiplexed stream"
+        );
+        assert!(
+            got_dns,
+            "must receive forwarded port-53 reply with source translated back to 8.8.8.8:53"
+        );
+        dns_task.abort();
+        echo_task.abort();
+
+        // 3. Large (>128 KiB) iptables output must drain cleanly without SIGPIPE and still match tail rules.
+        #[cfg(target_os = "linux")]
+        {
+            let script = "i=0; while [ $i -lt 2200 ]; do printf -- '-A FIRC_DNAT -d 198.18.1.%d/32 -p tcp -j DNAT --to-destination 93.184.216.34\\n' $((i % 250)); i=$((i+1)); done; printf -- '-A FIRC_DNAT -d 198.18.0.77/32 -p tcp -j DNAT --to-destination 1.2.3.4\\n'";
+            let captured =
+                run_iptables_capture("/bin/sh", &["-c", script], true, Some("198.18.0.77/32"))
+                    .expect("large iptables output must not fail with SIGPIPE");
+            assert_eq!(
+                parse_firc_dnat_target(&captured, Ipv4Addr::new(198, 18, 0, 77)).as_deref(),
+                Some("1.2.3.4")
+            );
+        }
     }
 }

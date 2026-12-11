@@ -263,6 +263,7 @@ impl Outbound for SocksOutbound {
                 ctrl_closed_rx,
                 ctrl_task,
                 backend,
+                rx_scratch: tokio::sync::Mutex::new(vec![0u8; 65_535]),
             }) as Box<dyn PacketStream>)
         })
     }
@@ -277,6 +278,7 @@ struct Socks5UdpStream {
     ctrl_closed_rx: watch::Receiver<bool>,
     ctrl_task: tokio::task::JoinHandle<()>,
     backend: SocksUdpBackend,
+    rx_scratch: tokio::sync::Mutex<Vec<u8>>,
 }
 
 impl Drop for Socks5UdpStream {
@@ -342,7 +344,7 @@ impl PacketStream for Socks5UdpStream {
         buf: &'a mut [u8],
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
-            let mut raw = vec![0u8; 65_535];
+            let mut raw = self.rx_scratch.lock().await;
             let mut closed_rx = self.ctrl_closed_rx.clone();
             loop {
                 if *closed_rx.borrow() {
@@ -351,7 +353,9 @@ impl PacketStream for Socks5UdpStream {
                         "SOCKS5 UDP control TCP connection closed",
                     ));
                 }
-                raw.resize(65_535, 0);
+                if raw.len() < 65_535 {
+                    raw.resize(65_535, 0);
+                }
                 let n = match &self.backend {
                     SocksUdpBackend::Direct(sock) => {
                         tokio::select! {

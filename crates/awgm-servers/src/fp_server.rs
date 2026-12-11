@@ -43,12 +43,13 @@ use crate::guard::{
     ClientLease, ClientSpec, ConnKind, ServerClientGuard, normalize_client_id, parse_client_ip,
 };
 use crate::util::{
-    SecretKey32, cancel_or_timeout, is_http_token, link_cancellation, parse_ascii_hex_usize,
-    parse_ascii_u64, read_bounded_line, strip_http_line_ending, write_all_vectored,
+    SecretKey32, TargetResolveOptions, cancel_or_timeout, is_http_token, link_cancellation,
+    parse_ascii_hex_usize, parse_ascii_u64, read_bounded_line, strip_http_line_ending,
+    write_all_vectored,
 };
 use crate::vless::{
     ResolveAclError, VLESS_CMD_TCP, VLESS_CMD_UDP, VlessClientSpec, dial_tcp_targets,
-    dial_udp_targets, parse_vless_header, resolve_and_check_targets,
+    dial_udp_targets, parse_vless_header, resolve_and_check_targets_with_options,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -144,6 +145,8 @@ pub struct FpServerConfig {
     /// Skip local DNS resolution for domain targets when `acl.allow_private == false`
     /// (only set `true` when dialing through a remote proxy outbound that resolves DNS remotely).
     pub skip_dns_acl: bool,
+    /// Optional custom DNS, port-53 forwarding, and SNI/Host sniffing resolution policy.
+    pub resolve_opts: TargetResolveOptions,
     /// Session idle timeout (defaults to 120s).
     pub idle_timeout: Duration,
     /// Maximum active/dialing sessions (defaults to `FP_MAX_SESSIONS = 512`).
@@ -165,6 +168,7 @@ impl Default for FpServerConfig {
             ],
             trust_cf_connecting_ip: false,
             skip_dns_acl: false,
+            resolve_opts: TargetResolveOptions::default(),
             idle_timeout: FP_DEFAULT_IDLE_TIMEOUT,
             max_sessions: FP_MAX_SESSIONS,
             max_global_buf_bytes: FP_MAX_GLOBAL_BUF,
@@ -900,6 +904,7 @@ struct RuntimeConfig {
     trusted_proxies: Vec<IpAddr>,
     trust_cf_connecting_ip: bool,
     skip_dns_acl: bool,
+    resolve_opts: TargetResolveOptions,
     idle_timeout: Duration,
     max_sessions: usize,
 }
@@ -958,6 +963,7 @@ impl RuntimeConfig {
             trusted_proxies: cfg.trusted_proxies,
             trust_cf_connecting_ip: cfg.trust_cf_connecting_ip,
             skip_dns_acl: cfg.skip_dns_acl,
+            resolve_opts: cfg.resolve_opts,
             idle_timeout,
             max_sessions: cfg.max_sessions,
         })
@@ -1735,7 +1741,16 @@ impl FpServer {
                     FpResponseEnvelope::error(FP_STATUS_DIAL_ERROR, 0, req.sid, 0),
                 );
             }
-            r = timeout(FP_DIAL_TIMEOUT, resolve_and_check_targets(&target, cfg.acl, cfg.skip_dns_acl)) => r,
+            r = timeout(
+                FP_DIAL_TIMEOUT,
+                resolve_and_check_targets_with_options(
+                    &target,
+                    (!is_udp && !initial_up.is_empty()).then_some(initial_up),
+                    cfg.acl,
+                    cfg.skip_dns_acl,
+                    &cfg.resolve_opts,
+                ),
+            ) => r,
         };
         let dial_targets = match resolve_res {
             Ok(Ok(t)) => t,

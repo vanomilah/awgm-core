@@ -314,9 +314,15 @@ fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<ClientHelloOu
     rec.extend_from_slice(&[0, 0]);
     let exts_start = rec.len();
 
-    // 1. SNI (0x0000)
-    if !cfg.server_name.is_empty() {
-        let sni_bytes = cfg.server_name.as_bytes();
+    // 1. SNI (0x0000) — RFC 6066 §3 forbids IPv4/IPv6 literals in host_name.
+    let sni_trimmed = cfg.server_name.trim();
+    let sni_is_ip = sni_trimmed
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .is_ok();
+    if !sni_trimmed.is_empty() && !sni_is_ip {
+        let sni_bytes = sni_trimmed.as_bytes();
         if sni_bytes.len() > 255 {
             bail!(
                 "REALITY server_name exceeds 255 bytes ({})",
@@ -848,22 +854,30 @@ fn encrypt_tls13_record_into(
     Ok(())
 }
 
+const MAX_POST_HS_BUF: usize = 65_536;
+const MAX_PENDING_KEY_UPDATES: usize = 8;
+
 /// Pure-Rust TLS 1.3 stream supporting seamless zero-copy switch to direct raw underlying I/O
 /// in either direction for `xtls-rprx-vision` (`VISION_CMD_DIRECT`).
 pub struct Tls13Stream<S = TcpStream> {
     io: S,
+    suite: Tls13Suite,
     read_cipher: AeadCipher,
     read_iv: [u8; AEAD_NONCE_LEN],
     read_seq: u64,
+    server_app_secret: Vec<u8>,
     write_cipher: AeadCipher,
     write_iv: [u8; AEAD_NONCE_LEN],
     write_seq: u64,
+    client_app_secret: Vec<u8>,
 
     // Read state
     raw_in: Vec<u8>,
     raw_in_pos: usize,
     plain_in: Vec<u8>,
     plain_in_pos: usize,
+    post_hs_buf: Vec<u8>,
+    pending_key_updates: usize,
     read_eof: bool,
     read_direct: bool,
     batch_read: bool,
@@ -873,6 +887,9 @@ pub struct Tls13Stream<S = TcpStream> {
     enc_out: Vec<u8>,
     enc_out_pos: usize,
     write_direct: bool,
+    /// True ONLY while an `AsyncWrite` call is parked (`Poll::Pending`) on `io`,
+    /// so `poll_read` KeyUpdate(0) best-effort flush never steals the writer's epoll waker.
+    writer_parked: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
@@ -1097,16 +1114,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
 
         Ok(Self {
             io: stream,
+            suite,
             read_cipher,
             read_iv,
             read_seq: 0,
+            server_app_secret,
             write_cipher,
             write_iv,
             write_seq: 0,
+            client_app_secret,
             raw_in: Vec::with_capacity(32 * 1024),
             raw_in_pos: 0,
             plain_in: Vec::with_capacity(32 * 1024),
             plain_in_pos: 0,
+            post_hs_buf: Vec::new(),
+            pending_key_updates: 0,
             read_eof: false,
             read_direct: false,
             batch_read: true,
@@ -1114,6 +1136,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
             enc_out: Vec::with_capacity(32 * 1024),
             enc_out_pos: 0,
             write_direct: false,
+            writer_parked: false,
         })
     }
 }
@@ -1155,15 +1178,148 @@ impl<S> Tls13Stream<S> {
             self.raw_in_pos = 0;
         }
     }
+
+    fn enqueue_client_key_update(&mut self) -> io::Result<()> {
+        let ku = [0x18, 0x00, 0x00, 0x01, 0x00];
+        encrypt_tls13_record_into(
+            &self.write_cipher,
+            &self.write_iv,
+            &mut self.write_seq,
+            0x16,
+            &ku,
+            &mut self.enc_out,
+        )
+        .map_err(|e| io::Error::other(e.to_string()))?;
+
+        let next_c = hkdf_expand_label(
+            self.suite,
+            &self.client_app_secret,
+            b"traffic upd",
+            &[],
+            self.suite.hash_len(),
+        )
+        .map_err(|e| io::Error::other(e.to_string()))?;
+        let (new_wcip, new_wiv) = derive_traffic_keys(self.suite, &next_c)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        self.write_cipher = new_wcip;
+        self.write_iv = new_wiv;
+        self.write_seq = 0;
+        self.client_app_secret = next_c;
+        Ok(())
+    }
+
+    fn handle_post_handshake_msg(&mut self, data: &[u8]) -> io::Result<()> {
+        if self.post_hs_buf.len().saturating_add(data.len()) > MAX_POST_HS_BUF {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "post-handshake TLS buffer overflow",
+            ));
+        }
+        self.post_hs_buf.extend_from_slice(data);
+        while self.post_hs_buf.len() >= 4 {
+            let hs_type = self.post_hs_buf[0];
+            let hs_len = ((self.post_hs_buf[1] as usize) << 16)
+                | ((self.post_hs_buf[2] as usize) << 8)
+                | (self.post_hs_buf[3] as usize);
+            if 4 + hs_len > MAX_POST_HS_BUF {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "post-handshake TLS message exceeds limit",
+                ));
+            }
+            if self.post_hs_buf.len() < 4 + hs_len {
+                break;
+            }
+            let msg: Vec<u8> = self.post_hs_buf.drain(..4 + hs_len).collect();
+            let body = &msg[4..];
+            match hs_type {
+                0x04 => {
+                    // NewSessionTicket — safely ignored
+                }
+                0x18 => {
+                    // RFC 8446 §4.6.3: KeyUpdate body must be exactly 1 byte in {0, 1}.
+                    if body.len() != 1 || body[0] > 1 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid TLS 1.3 KeyUpdate payload",
+                        ));
+                    }
+                    // RFC 8446 §5.1: KeyUpdate MUST NOT share a record with trailing handshake bytes.
+                    if !self.post_hs_buf.is_empty() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "trailing handshake bytes after TLS 1.3 KeyUpdate in same record",
+                        ));
+                    }
+                    let next_s = hkdf_expand_label(
+                        self.suite,
+                        &self.server_app_secret,
+                        b"traffic upd",
+                        &[],
+                        self.suite.hash_len(),
+                    )
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                    let (new_cip, new_iv) = derive_traffic_keys(self.suite, &next_s)
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    self.read_cipher = new_cip;
+                    self.read_iv = new_iv;
+                    self.read_seq = 0;
+                    self.server_app_secret = next_s;
+
+                    if body[0] == 1 && !self.write_direct {
+                        if self.pending_key_updates >= MAX_PENDING_KEY_UPDATES
+                            || self.enc_out.len().saturating_sub(self.enc_out_pos)
+                                >= MAX_TLS_PLAINTEXT * 2
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "excessive unacknowledged peer KeyUpdate requests",
+                            ));
+                        }
+                        self.pending_key_updates += 1;
+                        self.enqueue_client_key_update()?;
+                    }
+                }
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unexpected post-handshake TLS message type {other:#04x}"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for Tls13Stream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
+    fn try_flush_pending_key_update(&mut self, cx: &mut TaskContext<'_>) {
+        while !self.writer_parked
+            && !self.write_direct
+            && self.pending_key_updates > 0
+            && self.enc_out_pos < self.enc_out.len()
+        {
+            match Pin::new(&mut self.io).poll_write(cx, &self.enc_out[self.enc_out_pos..]) {
+                Poll::Ready(Ok(n)) if n > 0 => self.enc_out_pos += n,
+                _ => break,
+            }
+        }
+        if self.enc_out_pos >= self.enc_out.len() && !self.enc_out.is_empty() {
+            self.enc_out.clear();
+            self.enc_out_pos = 0;
+            self.pending_key_updates = 0;
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
+        this.try_flush_pending_key_update(cx);
 
         // 1. Drain any already-decrypted plaintext first
         if this.plain_in_pos < this.plain_in.len() {
@@ -1305,17 +1461,18 @@ impl<S: AsyncRead + Unpin> AsyncRead for Tls13Stream<S> {
                                     return Poll::Ready(Ok(()));
                                 }
                                 0x16 => {
-                                    // Check for post-handshake KeyUpdate (0x18); ignore NewSessionTicket (0x04)
-                                    if plain.first() == Some(&0x18) {
-                                        fail_or_defer!(io::Error::new(
-                                            io::ErrorKind::Unsupported,
-                                            "TLS 1.3 post-handshake KeyUpdate not supported on active stream",
-                                        ));
-                                    }
+                                    let hs_copy = plain.to_vec();
                                     if reset_raw {
                                         this.raw_in.clear();
                                         this.raw_in_pos = 0;
                                     }
+                                    if let Err(e) = this.handle_post_handshake_msg(&hs_copy) {
+                                        fail_or_defer!(e);
+                                    }
+                                    // Best-effort flush of any KeyUpdate(0) reply queued by server
+                                    // KeyUpdate(1) so download-only streams don't stall, without
+                                    // stealing a parked writer's epoll waker.
+                                    this.try_flush_pending_key_update(cx);
                                     continue;
                                 }
                                 0x15 => {
@@ -1406,11 +1563,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tls13Stream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
+        this.writer_parked = false;
 
         // Flush any pending encrypted record bytes first
         while this.enc_out_pos < this.enc_out.len() {
             match Pin::new(&mut this.io).poll_write(cx, &this.enc_out[this.enc_out_pos..]) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    this.writer_parked = true;
+                    return Poll::Pending;
+                }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(0)) => {
                     return Poll::Ready(Err(io::Error::new(
@@ -1425,6 +1586,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tls13Stream<S> {
         }
         this.enc_out.clear();
         this.enc_out_pos = 0;
+        this.pending_key_updates = 0;
 
         if this.write_direct {
             return Pin::new(&mut this.io).poll_write(cx, buf);
@@ -1478,9 +1640,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tls13Stream<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
+        this.writer_parked = false;
         while this.enc_out_pos < this.enc_out.len() {
             match Pin::new(&mut this.io).poll_write(cx, &this.enc_out[this.enc_out_pos..]) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    this.writer_parked = true;
+                    return Poll::Pending;
+                }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(0)) => {
                     return Poll::Ready(Err(io::Error::new(
@@ -1495,7 +1661,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tls13Stream<S> {
         }
         this.enc_out.clear();
         this.enc_out_pos = 0;
-        Pin::new(&mut this.io).poll_flush(cx)
+        this.pending_key_updates = 0;
+        match Pin::new(&mut this.io).poll_flush(cx) {
+            Poll::Pending => {
+                this.writer_parked = true;
+                Poll::Pending
+            }
+            Poll::Ready(res) => Poll::Ready(res),
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -1760,16 +1933,21 @@ mod tests {
     fn make_test_tls13_stream<S>(io: S, key: [u8; 16], iv: [u8; 12]) -> Tls13Stream<S> {
         Tls13Stream {
             io,
+            suite: Tls13Suite::Aes128GcmSha256,
             read_cipher: AeadCipher::new_aes128_gcm(&key),
             read_iv: iv,
             read_seq: 0,
+            server_app_secret: vec![0x11u8; 32],
             write_cipher: AeadCipher::new_aes128_gcm(&key),
             write_iv: iv,
             write_seq: 0,
+            client_app_secret: vec![0x22u8; 32],
             raw_in: Vec::with_capacity(32 * 1024),
             raw_in_pos: 0,
             plain_in: Vec::with_capacity(32 * 1024),
             plain_in_pos: 0,
+            post_hs_buf: Vec::new(),
+            pending_key_updates: 0,
             read_eof: false,
             read_direct: false,
             batch_read: true,
@@ -1777,6 +1955,7 @@ mod tests {
             enc_out: Vec::with_capacity(32 * 1024),
             enc_out_pos: 0,
             write_direct: false,
+            writer_parked: false,
         }
     }
 
@@ -1938,5 +2117,100 @@ mod tests {
             parse_server_hello(&sh_1302, hw_aes).unwrap().suite,
             Tls13Suite::Aes256GcmSha384
         );
+    }
+
+    #[tokio::test]
+    async fn tls13_post_handshake_key_update_rotates_read_and_write_keys() {
+        let suite = Tls13Suite::Aes128GcmSha256;
+        let s_secret = vec![0x31u8; 32];
+        let c_secret = vec![0x42u8; 32];
+        let (s_cip0, s_iv0) = derive_traffic_keys(suite, &s_secret).unwrap();
+        let (c_cip0, c_iv0) = derive_traffic_keys(suite, &c_secret).unwrap();
+
+        let (mut srv, cli) = tokio::io::duplex(8192);
+        let mut tls = Tls13Stream {
+            io: cli,
+            suite,
+            read_cipher: derive_traffic_keys(suite, &s_secret).unwrap().0,
+            read_iv: s_iv0,
+            read_seq: 0,
+            server_app_secret: s_secret.clone(),
+            write_cipher: derive_traffic_keys(suite, &c_secret).unwrap().0,
+            write_iv: c_iv0,
+            write_seq: 0,
+            client_app_secret: c_secret.clone(),
+            raw_in: Vec::with_capacity(32 * 1024),
+            raw_in_pos: 0,
+            plain_in: Vec::with_capacity(32 * 1024),
+            plain_in_pos: 0,
+            post_hs_buf: Vec::new(),
+            pending_key_updates: 0,
+            read_eof: false,
+            read_direct: false,
+            batch_read: true,
+            pending_err: None,
+            enc_out: Vec::with_capacity(32 * 1024),
+            enc_out_pos: 0,
+            write_direct: false,
+            writer_parked: false,
+        };
+
+        // Server sends KeyUpdate(1) under s_cip0, then app data under rotated s_cip1.
+        let mut s_seq0 = 0u64;
+        let mut wire = Vec::new();
+        encrypt_tls13_record_into(
+            &s_cip0,
+            &s_iv0,
+            &mut s_seq0,
+            0x16,
+            &[0x18, 0x00, 0x00, 0x01, 0x01],
+            &mut wire,
+        )
+        .unwrap();
+        let next_s = hkdf_expand_label(suite, &s_secret, b"traffic upd", &[], 32).unwrap();
+        let (s_cip1, s_iv1) = derive_traffic_keys(suite, &next_s).unwrap();
+        let mut s_seq1 = 0u64;
+        encrypt_tls13_record_into(&s_cip1, &s_iv1, &mut s_seq1, 0x17, b"after-ku", &mut wire)
+            .unwrap();
+        srv.write_all(&wire).await.unwrap();
+
+        let mut got = [0u8; 32];
+        let n = tls.read(&mut got).await.unwrap();
+        assert_eq!(&got[..n], b"after-ku");
+
+        // Client's next write must be encrypted under rotated c_cip1, after KeyUpdate(0) under c_cip0.
+        tls.write_all(b"client-new-key").await.unwrap();
+        tls.flush().await.unwrap();
+
+        let mut c_seq0 = 0u64;
+        let (outer0, hdr0, mut pay0) = read_tls_record_raw(&mut srv).await.unwrap();
+        assert_eq!(outer0, 0x17);
+        let t0 = decrypt_tls13_record(&c_cip0, &c_iv0, &mut c_seq0, &hdr0, &mut pay0).unwrap();
+        assert_eq!(t0, 0x16);
+        assert_eq!(pay0, vec![0x18, 0x00, 0x00, 0x01, 0x00]);
+
+        let next_c = hkdf_expand_label(suite, &c_secret, b"traffic upd", &[], 32).unwrap();
+        let (c_cip1, c_iv1) = derive_traffic_keys(suite, &next_c).unwrap();
+        let mut c_seq1 = 0u64;
+        let (outer1, hdr1, mut pay1) = read_tls_record_raw(&mut srv).await.unwrap();
+        assert_eq!(outer1, 0x17);
+        let t1 = decrypt_tls13_record(&c_cip1, &c_iv1, &mut c_seq1, &hdr1, &mut pay1).unwrap();
+        assert_eq!(t1, 0x17);
+        assert_eq!(&pay1, b"client-new-key");
+
+        // Invalid KeyUpdate(2) must be rejected.
+        let mut bad_wire = Vec::new();
+        encrypt_tls13_record_into(
+            &s_cip1,
+            &s_iv1,
+            &mut s_seq1,
+            0x16,
+            &[0x18, 0x00, 0x00, 0x01, 0x02],
+            &mut bad_wire,
+        )
+        .unwrap();
+        srv.write_all(&bad_wire).await.unwrap();
+        let err = tls.read(&mut got).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

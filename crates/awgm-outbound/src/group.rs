@@ -601,6 +601,10 @@ impl Outbound for AutoGroupOutbound {
         }
     }
 
+    fn on_network_change(&self) {
+        self.reprobe_notify.notify_one();
+    }
+
     fn supports_udp(&self) -> bool {
         with_cap_depth(false, || {
             let members = self.snapshot_members();

@@ -201,8 +201,14 @@ async fn handle_http_stream(
     let version = parts.next().unwrap_or("HTTP/1.1");
 
     if method.eq_ignore_ascii_case("CONNECT") {
-        let target = TargetAddr::parse_host_port(target_str)
-            .unwrap_or_else(|_| TargetAddr::from_host_port(target_str, 443));
+        let Ok(target) = parse_http_connect_target(target_str) else {
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            bail!("invalid HTTP CONNECT target '{target_str}'");
+        };
         stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
@@ -225,23 +231,21 @@ async fn handle_http_stream(
         .await;
     }
 
-    let (host_port, origin_path) = if let Some(rest) = target_str.strip_prefix("http://") {
-        match rest.find('/') {
-            Some(idx) => (&rest[..idx], &rest[idx..]),
-            None => (rest, "/"),
-        }
-    } else {
-        let mut host_hdr = "";
-        for line in head_str.split("\r\n").skip(1) {
-            if let Some((k, v)) = line.split_once(':')
-                && k.eq_ignore_ascii_case("host")
-            {
-                host_hdr = v.trim();
-                break;
+    let (host_port, origin_path): (&str, std::borrow::Cow<'_, str>) =
+        if let Some(pair) = split_http_absolute_url(target_str) {
+            pair
+        } else {
+            let mut host_hdr = "";
+            for line in head_str.split("\r\n").skip(1) {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("host")
+                {
+                    host_hdr = v.trim();
+                    break;
+                }
             }
-        }
-        (host_hdr, target_str)
-    };
+            (host_hdr, std::borrow::Cow::Borrowed(target_str))
+        };
 
     if host_port.is_empty() {
         let _ = stream
@@ -254,7 +258,7 @@ async fn handle_http_stream(
         .unwrap_or_else(|_| TargetAddr::from_host_port(host_port, 80));
 
     let Ok((rebuilt, body_mode)) =
-        rebuild_plain_http_request(method, origin_path, version, head_str, &leftover)
+        rebuild_plain_http_request(method, &origin_path, version, head_str, &leftover)
     else {
         let _ = stream
             .write_all(
@@ -286,6 +290,46 @@ async fn handle_http_stream(
         cfg.sniff_override_destination,
     )
     .await
+}
+
+/// Validates and parses an HTTP `CONNECT` authority (`host:port` or bare host -> `:443`),
+/// rejecting empty hosts, port 0, and malformed host:port tokens.
+fn parse_http_connect_target(raw: &str) -> Result<TargetAddr> {
+    let s = raw.trim();
+    if s.is_empty() || s.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        bail!("empty or invalid CONNECT target");
+    }
+    let target = if s.starts_with('[') || s.contains(':') {
+        TargetAddr::parse_host_port(s)?
+    } else {
+        TargetAddr::from_host_port(s, 443)
+    };
+    if target.port() == 0 {
+        bail!("CONNECT port cannot be 0");
+    }
+    if target.domain().is_some_and(|d| d.is_empty()) {
+        bail!("CONNECT host cannot be empty");
+    }
+    Ok(target)
+}
+
+/// Splits an absolute `http://` proxy request target (case-insensitive scheme), handling both
+/// `http://host/path` and `http://host?query` without leaking `?query` into the hostname.
+fn split_http_absolute_url(target_str: &str) -> Option<(&str, std::borrow::Cow<'_, str>)> {
+    if target_str.len() < 7 || !target_str[..7].eq_ignore_ascii_case("http://") {
+        return None;
+    }
+    let rest = &target_str[7..];
+    match rest.find(['/', '?']) {
+        Some(idx) if rest.as_bytes()[idx] == b'/' => {
+            Some((&rest[..idx], std::borrow::Cow::Borrowed(&rest[idx..])))
+        }
+        Some(idx) => Some((
+            &rest[..idx],
+            std::borrow::Cow::Owned(format!("/{}", &rest[idx..])),
+        )),
+        None => Some((rest, std::borrow::Cow::Borrowed("/"))),
+    }
 }
 
 /// Validates RFC 9112 §5.1 HTTP header syntax: no bare `\r`/`\n` inside `\r\n`-delimited lines,
@@ -815,5 +859,28 @@ User-Agent: test";
         assert!(tr.feed(b"+5\r\nhello\r\n0\r\n\r\n").is_err());
         let mut tr2 = ChunkedTracker::new();
         assert!(tr2.feed(b" 5\r\nhello\r\n0\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn validates_connect_target_and_splits_absolute_http_urls() {
+        assert!(parse_http_connect_target("").is_err());
+        assert!(parse_http_connect_target(":0").is_err());
+        assert!(parse_http_connect_target("example.com:0").is_err());
+        assert_eq!(
+            parse_http_connect_target("example.com:443").unwrap(),
+            TargetAddr::Domain("example.com".into(), 443)
+        );
+        assert_eq!(
+            parse_http_connect_target("example.com").unwrap(),
+            TargetAddr::Domain("example.com".into(), 443)
+        );
+
+        let (h1, p1) = split_http_absolute_url("HTTP://example.com:8080?a=1").unwrap();
+        assert_eq!(h1, "example.com:8080");
+        assert_eq!(p1, "/?a=1");
+
+        let (h2, p2) = split_http_absolute_url("http://example.com/path?x=2").unwrap();
+        assert_eq!(h2, "example.com");
+        assert_eq!(p2, "/path?x=2");
     }
 }

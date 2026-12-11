@@ -10,12 +10,14 @@ rustflags = [
 
 [target.mipsel-unknown-linux-musl]
 rustflags = [
+    "-C", "target-cpu=mips32r2",
     "-C", "target-feature=+crt-static,+soft-float",
     "-C", "link-self-contained=no",
 ]
 
 [target.mips-unknown-linux-musl]
 rustflags = [
+    "-C", "target-cpu=mips32r2",
     "-C", "target-feature=+crt-static,+soft-float",
     "-C", "link-self-contained=no",
 ]

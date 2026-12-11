@@ -2648,6 +2648,7 @@ pub async fn connect_utls<S: AsyncRead + AsyncWrite + Unpin>(
         write_buf: Vec::new(),
         write_pos: 0,
         pending_key_updates: 0,
+        writer_parked: false,
     })
 }
 
@@ -2681,6 +2682,9 @@ pub struct UtlsStream<S> {
     write_buf: Vec<u8>,
     write_pos: usize,
     pending_key_updates: u8,
+    /// True while `AsyncWrite::poll_write`/`poll_flush` is parked in `Poll::Pending` on `inner`,
+    /// so `poll_read` KeyUpdate(0) best-effort flush never steals the writer's epoll waker.
+    writer_parked: bool,
 }
 
 impl<S> UtlsStream<S> {
@@ -2816,13 +2820,33 @@ impl<S> UtlsStream<S> {
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for UtlsStream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> UtlsStream<S> {
+    fn try_flush_pending_key_update(&mut self, cx: &mut TaskContext<'_>) {
+        while !self.writer_parked
+            && self.pending_key_updates > 0
+            && self.write_pos < self.write_buf.len()
+        {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.write_buf[self.write_pos..]) {
+                Poll::Ready(Ok(n)) if n > 0 => self.write_pos += n,
+                _ => break,
+            }
+        }
+        if self.write_pos >= self.write_buf.len() && !self.write_buf.is_empty() {
+            self.write_buf.clear();
+            self.write_pos = 0;
+            self.pending_key_updates = 0;
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for UtlsStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
+        this.try_flush_pending_key_update(cx);
         if this.plain_read_pos < this.plain_read_buf.len() {
             let avail = &this.plain_read_buf[this.plain_read_pos..];
             let n = avail.len().min(buf.remaining());
@@ -2951,6 +2975,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for UtlsStream<S> {
                                     if let Err(e) = this.handle_post_handshake_msg(&hs_copy) {
                                         fail_or_defer!(e);
                                     }
+                                    // Best-effort flush of any KeyUpdate(0) reply queued by
+                                    // server KeyUpdate(1) so download-only streams don't stall
+                                    // waiting for an unrelated client write, without stealing
+                                    // the write waker when an AsyncWrite call is already parked.
+                                    this.try_flush_pending_key_update(cx);
                                     continue;
                                 }
                                 0x15 => {
@@ -3064,9 +3093,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
+        this.writer_parked = false;
         while this.write_pos < this.write_buf.len() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    this.writer_parked = true;
+                    return Poll::Pending;
+                }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(0)) => {
                     return Poll::Ready(Err(io::Error::new(
@@ -3126,9 +3159,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsStream<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
+        this.writer_parked = false;
         while this.write_pos < this.write_buf.len() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    this.writer_parked = true;
+                    return Poll::Pending;
+                }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(0)) => {
                     return Poll::Ready(Err(io::Error::new(
@@ -3142,7 +3179,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsStream<S> {
         this.write_buf.clear();
         this.write_pos = 0;
         this.pending_key_updates = 0;
-        Pin::new(&mut this.inner).poll_flush(cx)
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Pending => {
+                this.writer_parked = true;
+                Poll::Pending
+            }
+            Poll::Ready(res) => Poll::Ready(res),
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -3488,6 +3531,7 @@ mod tests {
             write_buf: Vec::new(),
             write_pos: 0,
             pending_key_updates: 0,
+            writer_parked: false,
         };
 
         // 1. Fragmented NewSessionTicket (0x04) across two post-handshake records reassembles cleanly,
@@ -3562,6 +3606,7 @@ mod tests {
             write_buf: Vec::new(),
             write_pos: 0,
             pending_key_updates: 0,
+            writer_parked: false,
         };
         srv2.write_all(&[0x17, 0x03, 0x03, 0x00, 0x20, 0xde, 0xad])
             .await
@@ -3638,6 +3683,7 @@ mod tests {
             write_buf: Vec::new(),
             write_pos: 0,
             pending_key_updates: 0,
+            writer_parked: false,
         };
 
         // Coalesce two valid encrypted records followed by an encrypted fatal alert in one write.

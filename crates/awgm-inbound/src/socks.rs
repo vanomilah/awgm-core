@@ -31,7 +31,14 @@ pub async fn run_socks_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> R
 
     let cfg = Arc::new(cfg);
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("socks5 '{}' accept error: {e}", cfg.tag);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
         let peer = normalize_sockaddr(peer);
         let _ = stream.set_nodelay(true);
         let cfg_c = Arc::clone(&cfg);
@@ -251,8 +258,11 @@ async fn handle_socks5_udp_associate(
                         let query = payload.to_vec();
                         let reply_target = target.clone();
                         let sock_tx = Arc::clone(&udp_sock);
+                        let client_ip = peer.ip();
                         tokio::spawn(async move {
-                            if let Some(reply) = dns.handle_query(&query).await {
+                            if let Some(reply) =
+                                dns.handle_query_with_client(&query, Some(client_ip)).await
+                            {
                                 let mut frame = Vec::with_capacity(32 + reply.len());
                                 frame.extend_from_slice(&[0x00, 0x00, 0x00]);
                                 if reply_target.encode_socks5(&mut frame).is_ok() {
@@ -309,8 +319,12 @@ async fn handle_socks5_udp_associate(
                     {
                         evicted.recv_task.abort();
                     }
-                    let Ok(pkt_stream) =
-                        awgm_proto::scope_client_ip(peer.ip(), ob.dial_udp(&dial_target)).await
+                    // Bounded so a hung upstream cannot stall the whole association loop.
+                    let Ok(Ok(pkt_stream)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        awgm_proto::scope_client_ip(peer.ip(), ob.dial_udp(&dial_target)),
+                    )
+                    .await
                     else {
                         continue;
                     };
@@ -340,14 +354,16 @@ async fn handle_socks5_udp_associate(
                             }
                         }
                     });
-                    upstreams.insert(
+                    if let Some(replaced) = upstreams.insert(
                         cache_key.clone(),
                         UdpUpstreamEntry {
                             stream: Arc::clone(&pkt_arc),
                             recv_task,
                             last_used: Instant::now(),
                         },
-                    );
+                    ) {
+                        replaced.recv_task.abort();
+                    }
                     pkt_arc
                 };
 

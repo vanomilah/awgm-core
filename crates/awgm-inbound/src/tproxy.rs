@@ -19,6 +19,98 @@ use crate::relay::{InboundRuntime, normalize_sockaddr, parse_listen_addr, relay_
 const MAX_TPROXY_UDP_SESSIONS: usize = 512;
 const TPROXY_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+fn parse_inbound_udp_timeout(raw: Option<&str>) -> Duration {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return TPROXY_UDP_IDLE_TIMEOUT;
+    };
+    let parsed = if let Some(v) = s.strip_suffix("ms") {
+        v.trim().parse::<u64>().ok().map(Duration::from_millis)
+    } else if let Some(v) = s.strip_suffix('s') {
+        v.trim().parse::<u64>().ok().map(Duration::from_secs)
+    } else if let Some(v) = s.strip_suffix('m') {
+        v.trim()
+            .parse::<u64>()
+            .ok()
+            .map(|m| Duration::from_secs(m.saturating_mul(60)))
+    } else if let Some(v) = s.strip_suffix('h') {
+        v.trim()
+            .parse::<u64>()
+            .ok()
+            .map(|h| Duration::from_secs(h.saturating_mul(3600)))
+    } else {
+        s.parse::<u64>().ok().map(Duration::from_secs)
+    };
+    parsed
+        .unwrap_or(TPROXY_UDP_IDLE_TIMEOUT)
+        .clamp(Duration::from_secs(10), Duration::from_secs(1800))
+}
+#[cfg(target_os = "linux")]
+const TPROXY_UDP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `true` when `orig_dst` is the TPROXY listener itself (a client connecting straight to the
+/// router's tproxy port, or a rule without a local-address bypass). Relaying such traffic dials
+/// the listener again and recurses until FDs/ports are exhausted.
+fn is_tproxy_self_target(orig_dst: SocketAddr, bind_addr: SocketAddr) -> bool {
+    if orig_dst.port() != bind_addr.port() {
+        return false;
+    }
+    let ip = orig_dst.ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    let bind_ip = normalize_sockaddr(bind_addr).ip();
+    if !bind_ip.is_unspecified() {
+        return ip == bind_ip;
+    }
+    is_local_interface_ip(ip)
+}
+
+#[cfg(target_os = "linux")]
+fn is_local_interface_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `head` with a heap list we free below with freeifaddrs.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return false;
+    }
+    let mut found = false;
+    let mut cur = head;
+    while !cur.is_null() {
+        // SAFETY: `cur` walks the list returned by getifaddrs until the null terminator.
+        let ifa = unsafe { &*cur };
+        if !ifa.ifa_addr.is_null() {
+            // SAFETY: family read decides which sockaddr layout is valid for the pointer.
+            let fam = i32::from(unsafe { (*ifa.ifa_addr).sa_family });
+            let addr = if fam == libc::AF_INET {
+                // SAFETY: AF_INET entries point at sockaddr_in.
+                let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(
+                    sin.sin_addr.s_addr,
+                ))))
+            } else if fam == libc::AF_INET6 {
+                // SAFETY: AF_INET6 entries point at sockaddr_in6.
+                let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+                Some(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)))
+            } else {
+                None
+            };
+            if addr == Some(ip) {
+                found = true;
+                break;
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    // SAFETY: `head` came from a successful getifaddrs call.
+    unsafe { libc::freeifaddrs(head) };
+    found
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_local_interface_ip(_ip: std::net::IpAddr) -> bool {
+    false
+}
+
 pub async fn run_tproxy_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> Result<()> {
     let host = cfg.listen.as_deref().unwrap_or("0.0.0.0");
     let port = cfg
@@ -101,6 +193,13 @@ async fn run_tproxy_tcp(
                 continue;
             }
         };
+        if is_tproxy_self_target(orig_dst, bind_addr) {
+            log::debug!(
+                "TPROXY TCP '{}' dropped self-loop {peer} -> {orig_dst}",
+                cfg.tag
+            );
+            continue;
+        }
         let cfg_c = Arc::clone(&cfg);
         let rt_c = Arc::clone(&rt);
         tokio::spawn(async move {
@@ -173,7 +272,8 @@ async fn run_tproxy_udp(
     let start_instant = Instant::now();
     let mut last_sweep = Instant::now();
     let mut buf = vec![0u8; 65_535];
-    let idle_secs = TPROXY_UDP_IDLE_TIMEOUT.as_secs();
+    let udp_idle_timeout = parse_inbound_udp_timeout(cfg.udp_timeout.as_deref());
+    let idle_secs = udp_idle_timeout.as_secs();
 
     loop {
         let (n, peer, orig_dst) = loop {
@@ -193,6 +293,10 @@ async fn run_tproxy_udp(
         let peer = normalize_sockaddr(peer);
         let orig_dst = normalize_sockaddr(orig_dst);
         if peer.is_ipv6() != orig_dst.is_ipv6() {
+            continue;
+        }
+        if is_tproxy_self_target(orig_dst, bind_addr) {
+            log::debug!("tproxy udp dropped self-loop {peer} -> {orig_dst}");
             continue;
         }
         let payload = buf[..n].to_vec();
@@ -290,7 +394,7 @@ async fn run_tproxy_udp(
                         }
                     };
                     last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
-                    if let Some(reply) = dns.handle_query(&pkt).await
+                    if let Some(reply) = dns.handle_query_with_client(&pkt, Some(peer.ip())).await
                         && reply_sock.send(&reply).await.is_err()
                     {
                         break;
@@ -298,14 +402,6 @@ async fn run_tproxy_udp(
                 }
                 return;
             }
-
-            let reply_sock = match bind_tproxy_reply_socket(orig_dst, peer, reply_mark).await {
-                Ok(s) => Arc::new(s),
-                Err(e) => {
-                    log::debug!("tproxy udp bind reply socket {orig_dst} -> {peer} failed: {e:#}");
-                    return;
-                }
-            };
 
             let dial_target = dec
                 .resolved_domain
@@ -315,8 +411,23 @@ async fn run_tproxy_udp(
             let Some(ob) = rt_c.outbounds.get(&dec.outbound) else {
                 return;
             };
-            let Ok(pkt_stream) = ob.dial_udp(&dial_target).await else {
+            // Bound the upstream dial so a blackholed server cannot pin this session slot.
+            let Ok(Ok(pkt_stream)) = tokio::time::timeout(
+                TPROXY_UDP_DIAL_TIMEOUT,
+                awgm_proto::scope_client_ip(peer.ip(), ob.dial_udp(&dial_target)),
+            )
+            .await
+            else {
                 return;
+            };
+
+            // Bind the transparent reply socket only after the upstream exists.
+            let reply_sock = match bind_tproxy_reply_socket(orig_dst, peer, reply_mark).await {
+                Ok(s) => Arc::new(s),
+                Err(e) => {
+                    log::debug!("tproxy udp bind reply socket {orig_dst} -> {peer} failed: {e:#}");
+                    return;
+                }
             };
             let pkt_arc = Arc::new(pkt_stream);
             let pkt_rx = Arc::clone(&pkt_arc);
@@ -341,7 +452,7 @@ async fn run_tproxy_udp(
             // so packets diverted directly to `reply_sock` under Linux `-m socket` / `DIVERT` rules
             // are forwarded seamlessly without blackholing or stealing other clients' flows.
             let mut direct_buf = vec![0u8; 65_535];
-            let deadline = tokio::time::sleep(TPROXY_UDP_IDLE_TIMEOUT);
+            let deadline = tokio::time::sleep(udp_idle_timeout);
             tokio::pin!(deadline);
 
             loop {
@@ -353,14 +464,14 @@ async fn run_tproxy_udp(
                             break;
                         }
                         last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
-                        deadline.as_mut().reset(tokio::time::Instant::now() + TPROXY_UDP_IDLE_TIMEOUT);
+                        deadline.as_mut().reset(tokio::time::Instant::now() + udp_idle_timeout);
                     }
                     res = rx.recv() => {
                         let Some(data) = res else {
                             break;
                         };
                         last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
-                        deadline.as_mut().reset(tokio::time::Instant::now() + TPROXY_UDP_IDLE_TIMEOUT);
+                        deadline.as_mut().reset(tokio::time::Instant::now() + udp_idle_timeout);
                         if pkt_arc.send_to(&data, &dial_target).await.is_err() {
                             break;
                         }
@@ -373,7 +484,7 @@ async fn run_tproxy_udp(
                             continue;
                         }
                         last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
-                        deadline.as_mut().reset(tokio::time::Instant::now() + TPROXY_UDP_IDLE_TIMEOUT);
+                        deadline.as_mut().reset(tokio::time::Instant::now() + udp_idle_timeout);
                         if pkt_arc.send_to(&direct_buf[..rn], &dial_target).await.is_err() {
                             break;
                         }

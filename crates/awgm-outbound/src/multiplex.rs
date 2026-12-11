@@ -1802,7 +1802,7 @@ impl AsyncWrite for SingMuxTcpStream {
 // ---- `sing-mux` UDP PacketStream (single-target or PacketAddr multi-target) ----
 
 struct SingMuxUdpStream {
-    rd: Mutex<tokio::io::ReadHalf<ProxyStream>>,
+    rd: Mutex<crate::replay::ReplayReader<tokio::io::ReadHalf<ProxyStream>>>,
     wr: Mutex<tokio::io::WriteHalf<ProxyStream>>,
     resp_checked: AtomicBool,
     packet_addr: bool,
@@ -1846,11 +1846,14 @@ impl PacketStream for SingMuxUdpStream {
         Box::pin(async move {
             let mut rd = self.rd.lock().await;
             if !self.resp_checked.load(Ordering::Acquire) {
+                rd.begin();
                 read_stream_response(&mut *rd)
                     .await
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                rd.commit();
                 self.resp_checked.store(true, Ordering::Release);
             }
+            rd.begin();
             let src = if self.packet_addr {
                 read_socksaddr(&mut *rd)
                     .await
@@ -1863,6 +1866,7 @@ impl PacketStream for SingMuxUdpStream {
             if len > 0 {
                 rd.read_exact(&mut data).await?;
             }
+            rd.commit();
             let n = len.min(buf.len());
             buf[..n].copy_from_slice(&data[..n]);
             Ok((n, src))
@@ -2090,7 +2094,7 @@ impl MuxPool {
                 Ok(raw) => {
                     let (rd, wr) = tokio::io::split(raw);
                     return Ok(Box::new(SingMuxUdpStream {
-                        rd: Mutex::new(rd),
+                        rd: Mutex::new(crate::replay::ReplayReader::new(rd)),
                         wr: Mutex::new(wr),
                         resp_checked: AtomicBool::new(false),
                         packet_addr,
@@ -2566,5 +2570,41 @@ mod tests {
         s3.read_exact(&mut new_buf).await.unwrap();
         assert_eq!(&new_buf, b"NEW");
         drop((s1, s2, s3, s_mid));
+    }
+
+    #[tokio::test]
+    async fn sing_mux_udp_cancel_after_stream_response_preserves_first_packet() {
+        let (cli, mut srv) = tokio::io::duplex(4096);
+        let (rd, wr) = tokio::io::split(Box::new(cli) as ProxyStream);
+        let fixed = TargetAddr::from_host_port("1.1.1.1", 53);
+        let udp = SingMuxUdpStream {
+            rd: tokio::sync::Mutex::new(crate::replay::ReplayReader::new(rd)),
+            wr: tokio::sync::Mutex::new(wr),
+            resp_checked: AtomicBool::new(false),
+            packet_addr: false,
+            fixed_target: fixed.clone(),
+        };
+
+        // Server writes stream response STATUS_SUCCESS (0x00) + 1 byte of the 2-byte UDP len,
+        // then pauses so `recv_from` is cancelled mid-packet after `resp_checked` flips true.
+        let writer = tokio::spawn(async move {
+            srv.write_all(&[STATUS_SUCCESS, 0x00]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            srv.write_all(&[0x05]).await.unwrap();
+            srv.write_all(b"HELLO").await.unwrap();
+        });
+
+        let mut buf = [0u8; 32];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), udp.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+        assert!(udp.resp_checked.load(Ordering::Acquire));
+
+        let (n, src) = udp.recv_from(&mut buf).await.unwrap();
+        assert_eq!(src, fixed);
+        assert_eq!(&buf[..n], b"HELLO");
+        writer.await.unwrap();
     }
 }

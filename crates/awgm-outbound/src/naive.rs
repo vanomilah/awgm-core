@@ -438,13 +438,21 @@ impl NaiveOutbound {
         .context("naive H3 write SETTINGS timeout")?
         .context("naive H3 write SETTINGS failed")?;
 
-        // Drain server unidirectional HTTP/3 control / QPACK streams in background.
+        // Drain server unidirectional HTTP/3 control / QPACK streams in background with bounded concurrency.
         let conn_bg = conn.clone();
         let uni_drain = tokio::spawn(async move {
+            let sem = Arc::new(tokio::sync::Semaphore::new(16));
             while let Ok(mut uni) = conn_bg.accept_uni().await {
+                let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                    continue;
+                };
                 tokio::spawn(async move {
-                    let mut discard = [0u8; 2048];
-                    while let Ok(Some(_)) = uni.read(&mut discard).await {}
+                    let _permit = permit;
+                    let mut discard = vec![0u8; 2048];
+                    while let Ok(Ok(Some(_))) =
+                        tokio::time::timeout(Duration::from_secs(30), uni.read(&mut discard)).await
+                    {
+                    }
                 });
             }
         });
@@ -669,7 +677,7 @@ impl Outbound for NaiveOutbound {
             .context("naive UoT v2 request header write failed")?;
             let (r, w) = tokio::io::split(stream);
             Ok(Box::new(UotV2PacketStream {
-                reader: Mutex::new(r),
+                reader: Mutex::new(crate::replay::ReplayReader::new(r)),
                 writer: Mutex::new(w),
             }) as Box<dyn PacketStream>)
         })
@@ -1343,7 +1351,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for NaivePaddedStream<S> {
 // ---- Optional sing-box UoT v2 over Naive CONNECT ----
 
 struct UotV2PacketStream<R = ReadHalf<ProxyStream>, W = WriteHalf<ProxyStream>> {
-    reader: Mutex<R>,
+    reader: Mutex<crate::replay::ReplayReader<R>>,
     writer: Mutex<W>,
 }
 
@@ -1461,12 +1469,14 @@ where
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
             let mut r = self.reader.lock().await;
+            r.begin();
             let addr = decode_uot_addr_async(&mut *r).await?;
             let mut len_b = [0u8; 2];
             r.read_exact(&mut len_b).await?;
             let len = u16::from_be_bytes(len_b) as usize;
             let mut pkt = vec![0u8; len];
             r.read_exact(&mut pkt).await?;
+            r.commit();
             let n = len.min(buf.len());
             buf[..n].copy_from_slice(&pkt[..n]);
             Ok((n, addr))
@@ -1849,11 +1859,11 @@ mod tests {
         let (ar, aw) = tokio::io::split(a);
         let (br, bw) = tokio::io::split(b);
         let client = UotV2PacketStream {
-            reader: Mutex::new(ar),
+            reader: Mutex::new(crate::replay::ReplayReader::new(ar)),
             writer: Mutex::new(aw),
         };
         let server = UotV2PacketStream {
-            reader: Mutex::new(br),
+            reader: Mutex::new(crate::replay::ReplayReader::new(br)),
             writer: Mutex::new(bw),
         };
 

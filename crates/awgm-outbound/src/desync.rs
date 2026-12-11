@@ -1,9 +1,10 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow, bail};
 use log::warn;
@@ -13,17 +14,18 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use awgm_desync::{
     AdaptiveCacheConfig, AdaptiveStrategyCache, BackgroundLearner, DesyncDialerConfig,
-    DesyncProfile, DesyncUdpSession, FailureKind, FakePlacement, FlowVia,
-    InterfaceFallbackTcpConnector, LearnerConfig, ProfileCatalog, ProfileProtocol,
-    QuicDesyncConfig, QuicFakeKind, QuicFrameOrder, SegmentOrder, TargetHint, TcpDesyncConfig,
-    TcpDesyncMode, TcpFooling, UdpIngressAction, apply_tcp_strategy_spec, classify_desync_error,
-    is_replayable_client_hello, is_replayable_http_request, parse_http_request,
-    parse_split_markers, parse_tls_client_hello_any, preset_by_name,
+    DesyncProfile, DesyncUdpSession, DetailedCacheSnapshot, FailureKind, FakePlacement, FlowVia,
+    LearnerConfig, ProfileCatalog, ProfileProtocol, QuicDesyncConfig, QuicFakeKind, QuicFrameOrder,
+    SegmentOrder, TargetHint, TcpDesyncConfig, TcpDesyncMode, TcpFooling, UdpIngressAction,
+    apply_tcp_strategy_spec, classify_desync_error, is_replayable_client_hello,
+    is_replayable_http_request, parse_http_request, parse_split_markers,
+    parse_tls_client_hello_any, preset_by_name,
 };
 #[cfg(unix)]
 use awgm_desync::{
-    DesyncTcpDialer, FallbackTcpConnector, TokioDirectTcpConnector, TokioStrategyProber,
-    bind_udp_with_options, execute_quic_plan_tokio,
+    DesyncTcpDialer, FallbackConnectFuture, FallbackStream, FallbackTcpConnector,
+    TokioDirectTcpConnector, TokioStrategyProber, bind_udp_with_options, connect_tcp_with_options,
+    execute_quic_plan_tokio,
 };
 use awgm_proto::config::{DesyncAdaptiveConfig, OutboundConfig};
 use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
@@ -33,11 +35,756 @@ use crate::direct::{DetourTarget, DialOptions, resolve_target_with_opts};
 const DEFAULT_FALLBACK_SEND_TIMEOUT: Duration = Duration::from_secs(3);
 const TLS_REASSEMBLY_WAIT_CAP: Duration = Duration::from_millis(250);
 const QUIC_INITIAL_HOLD_TIMEOUT: Duration = Duration::from_millis(75);
+const MAX_FOREIGN_INTERFACES: usize = 4;
+const MAX_DIAG_ENTRIES: usize = 64;
+const MAX_PERSIST_FILE_BYTES: u64 = 512 * 1024;
+const PERSIST_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
+const DEFAULT_PERSIST_DIR: &str = "/opt/var/lib/awgm-core";
+const PERSIST_ENVELOPE_VERSION: u32 = 1;
+static PERSIST_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Pure-Rust ISO-8601 UTC formatter (`YYYY-MM-DDTHH:MM:SSZ`) using Howard Hinnant's civil-from-days.
+fn format_unix_iso8601(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hh = rem / 3_600;
+    let mm = (rem % 3_600) / 60;
+    let ss = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+fn sanitize_cache_filename(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    for ch in raw.chars().take(64) {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('.');
+    if trimmed.is_empty() {
+        "default".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn validate_safe_cache_path(raw: &str) -> Result<PathBuf> {
+    if raw.is_empty()
+        || raw.len() > 512
+        || raw.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || raw.ends_with('/')
+        || raw.ends_with('\\')
+        || raw.split(['/', '\\']).any(|seg| seg == "." || seg == "..")
+    {
+        bail!(
+            "adaptive.cache_file '{raw}' contains invalid characters, '.'/'..', or trailing separator"
+        );
+    }
+    let p = std::path::Path::new(raw);
+    if !p.is_absolute() {
+        bail!("adaptive.cache_file '{raw}' must be an absolute path");
+    }
+    for comp in p.components() {
+        if matches!(
+            comp,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        ) {
+            bail!("adaptive.cache_file '{raw}' must not contain '.' or '..'");
+        }
+    }
+    if !matches!(
+        p.components().next_back(),
+        Some(std::path::Component::Normal(_))
+    ) {
+        bail!("adaptive.cache_file '{raw}' must specify a regular file name");
+    }
+    Ok(p.to_path_buf())
+}
+
+fn resolve_cache_file_path(tag: &str, network_id: &str, explicit: Option<&str>) -> Option<PathBuf> {
+    if let Some(raw) = explicit {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("off")
+        {
+            return None;
+        }
+        return validate_safe_cache_path(trimmed).ok();
+    }
+    let key = if tag.is_empty() {
+        sanitize_cache_filename(network_id)
+    } else if network_id.is_empty() || network_id == "default" {
+        sanitize_cache_filename(tag)
+    } else {
+        sanitize_cache_filename(&format!("{tag}-{network_id}"))
+    };
+    if let Ok(dir) = std::env::var("AWGM_DESYNC_CACHE_DIR") {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            let candidate = PathBuf::from(dir).join(format!("desync-{key}.json"));
+            return candidate
+                .to_str()
+                .and_then(|s| validate_safe_cache_path(s).ok());
+        }
+    }
+    #[cfg(unix)]
+    {
+        let default_dir = std::path::Path::new(DEFAULT_PERSIST_DIR);
+        if default_dir.is_dir() || std::path::Path::new("/opt/var").is_dir() {
+            return Some(default_dir.join(format!("desync-{key}.json")));
+        }
+    }
+    None
+}
+
+fn format_diag_entry_key(internal_key: &str, is_quic: bool) -> String {
+    let (body, route) = match internal_key.rsplit_once("|r:") {
+        Some((b, r)) => (b, Some(r)),
+        None => (internal_key, None),
+    };
+    let clean = body.strip_prefix("host:").unwrap_or(body);
+    let prefixed = if is_quic {
+        format!("quic|{clean}")
+    } else {
+        clean.to_string()
+    };
+    match route {
+        Some(r) => format!("{prefixed}|route:{r}"),
+        None => prefixed,
+    }
+}
+
+/// 32-bit MIPS-safe live connection & routing counters matching `firc` `FircDesyncHybridStats`.
+#[derive(Default)]
+struct DesyncLiveStats {
+    ru_dpi: AtomicU64,
+    foreign_tcp: AtomicU64,
+    foreign_udp: AtomicU64,
+    foreign_fallback: AtomicU64,
+    dpi_fallback: AtomicU64,
+    quic_rejected: AtomicU64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedDesyncEnvelope {
+    version: u32,
+    saved_at_unix: u64,
+    #[serde(default)]
+    tcp: Option<String>,
+    #[serde(default)]
+    quic: Option<String>,
+}
+
+struct DesyncPersistence {
+    path: PathBuf,
+    loaded_tcp: AtomicU64,
+    loaded_quic: AtomicU64,
+    saved_at_unix: AtomicU64,
+    last_saved_seq: AtomicU64,
+    closed: AtomicBool,
+    save_lock: std::sync::Mutex<()>,
+    last_error: std::sync::Mutex<Option<String>>,
+}
+
+impl DesyncPersistence {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            loaded_tcp: AtomicU64::new(0),
+            loaded_quic: AtomicU64::new(0),
+            saved_at_unix: AtomicU64::new(0),
+            last_saved_seq: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            save_lock: std::sync::Mutex::new(()),
+            last_error: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn mark_closed(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    fn set_error(&self, err: Option<String>) {
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = err;
+    }
+
+    fn load_into(&self, tcp_cache: &AdaptiveStrategyCache, quic_cache: &AdaptiveStrategyCache) {
+        use std::io::Read;
+        let _save_guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Ok(pm) = std::fs::symlink_metadata(parent)
+            && (pm.file_type().is_symlink() || !pm.file_type().is_dir())
+        {
+            self.set_error(Some(format!(
+                "refusing symlinked/non-dir cache parent {}",
+                parent.display()
+            )));
+            return;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = match opts.open(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(e) => {
+                self.set_error(Some(format!("open {}: {e}", self.path.display())));
+                return;
+            }
+        };
+        let meta = match file.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                self.set_error(Some(format!("metadata {}: {e}", self.path.display())));
+                return;
+            }
+        };
+        if !meta.is_file() || meta.len() > MAX_PERSIST_FILE_BYTES {
+            self.set_error(Some(format!(
+                "ignoring invalid/oversized desync cache file {}",
+                self.path.display()
+            )));
+            return;
+        }
+        let mut buf =
+            Vec::with_capacity((meta.len() as usize).min(MAX_PERSIST_FILE_BYTES as usize));
+        if let Err(e) = file
+            .take(MAX_PERSIST_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut buf)
+        {
+            self.set_error(Some(format!("read {}: {e}", self.path.display())));
+            return;
+        }
+        if buf.len() as u64 > MAX_PERSIST_FILE_BYTES {
+            self.set_error(Some(format!(
+                "ignoring oversized desync cache file {}",
+                self.path.display()
+            )));
+            return;
+        }
+        let raw = match String::from_utf8(buf) {
+            Ok(s) => s,
+            Err(e) => {
+                self.set_error(Some(format!(
+                    "invalid UTF-8 in {}: {e}",
+                    self.path.display()
+                )));
+                return;
+            }
+        };
+        let env: PersistedDesyncEnvelope =
+            match serde_json::from_str::<PersistedDesyncEnvelope>(&raw) {
+                Ok(v) if v.version == PERSIST_ENVELOPE_VERSION => v,
+                Ok(v) => {
+                    self.set_error(Some(format!(
+                        "unsupported desync persistence version {}",
+                        v.version
+                    )));
+                    return;
+                }
+                Err(e) => {
+                    self.set_error(Some(format!("parse {}: {e}", self.path.display())));
+                    return;
+                }
+            };
+        if let Some(ref tcp_json) = env.tcp {
+            match tcp_cache.import_json_for_current_route(tcp_json) {
+                Ok(n) => self.loaded_tcp.store(n as u64, Ordering::Release),
+                Err(e) => warn!("desync persistence TCP import error: {e}"),
+            }
+        }
+        if let Some(ref quic_json) = env.quic {
+            match quic_cache.import_json_for_current_route(quic_json) {
+                Ok(n) => self.loaded_quic.store(n as u64, Ordering::Release),
+                Err(e) => warn!("desync persistence QUIC import error: {e}"),
+            }
+        }
+        if env.saved_at_unix > 0 {
+            self.saved_at_unix
+                .store(env.saved_at_unix, Ordering::Release);
+        }
+        let seq = tcp_cache
+            .mutation_seq()
+            .wrapping_add(quic_cache.mutation_seq());
+        self.last_saved_seq.store(seq, Ordering::Release);
+        self.set_error(None);
+    }
+
+    fn save_from(
+        &self,
+        tcp_cache: &AdaptiveStrategyCache,
+        quic_cache: &AdaptiveStrategyCache,
+        force: bool,
+    ) -> Result<bool> {
+        let _save_guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::Acquire) && !force {
+            return Ok(false);
+        }
+        let cur_seq = tcp_cache
+            .mutation_seq()
+            .wrapping_add(quic_cache.mutation_seq());
+        if !force && cur_seq == self.last_saved_seq.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let now = unix_now_secs();
+        let mut cap = usize::MAX;
+        let payload = loop {
+            let tcp_json = tcp_cache
+                .export_json_bounded(cap)
+                .map_err(|e| anyhow!("export TCP cache: {e}"))?;
+            let quic_json = quic_cache
+                .export_json_bounded(cap)
+                .map_err(|e| anyhow!("export QUIC cache: {e}"))?;
+            let bytes = serde_json::to_vec(&PersistedDesyncEnvelope {
+                version: PERSIST_ENVELOPE_VERSION,
+                saved_at_unix: now,
+                tcp: Some(tcp_json),
+                quic: Some(quic_json),
+            })?;
+            if bytes.len() as u64 <= MAX_PERSIST_FILE_BYTES {
+                break bytes;
+            }
+            if cap == 0 {
+                let msg = format!(
+                    "desync cache payload exceeds {} bytes even when empty",
+                    MAX_PERSIST_FILE_BYTES
+                );
+                self.set_error(Some(msg.clone()));
+                bail!("{msg}");
+            }
+            cap = if cap == usize::MAX { 256 } else { cap / 2 };
+        };
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            if let Ok(pm) = std::fs::symlink_metadata(parent) {
+                if pm.file_type().is_symlink() || !pm.file_type().is_dir() {
+                    let msg = format!(
+                        "refusing symlinked/non-dir cache parent {}",
+                        parent.display()
+                    );
+                    self.set_error(Some(msg.clone()));
+                    bail!("{msg}");
+                }
+            } else if let Err(e) = std::fs::create_dir_all(parent) {
+                let msg = format!("create dir {}: {e}", parent.display());
+                self.set_error(Some(msg.clone()));
+                bail!("{msg}");
+            }
+        }
+        if let Ok(dst_meta) = std::fs::symlink_metadata(&self.path)
+            && (dst_meta.file_type().is_symlink() || !dst_meta.file_type().is_file())
+        {
+            let msg = format!(
+                "refusing to overwrite symlink or non-regular cache path {}",
+                self.path.display()
+            );
+            self.set_error(Some(msg.clone()));
+            bail!("{msg}");
+        }
+        let tmp_seq = PERSIST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            "{}.tmp.{}.{}",
+            self.path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("desync-cache"),
+            std::process::id(),
+            tmp_seq
+        );
+        let tmp_path = self.path.with_file_name(tmp_name);
+        let write_res = (|| -> io::Result<bool> {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp_path)?;
+            f.write_all(&payload)?;
+            f.sync_all()?;
+            drop(f);
+            if self.closed.load(Ordering::Acquire) && !force {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Ok(false);
+            }
+            std::fs::rename(&tmp_path, &self.path)?;
+            Ok(true)
+        })();
+        match write_res {
+            Ok(false) => return Ok(false),
+            Ok(true) => {}
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                let msg = format!("save {}: {e}", self.path.display());
+                self.set_error(Some(msg.clone()));
+                bail!("{msg}");
+            }
+        }
+        self.saved_at_unix.store(now, Ordering::Release);
+        self.last_saved_seq.store(cur_seq, Ordering::Release);
+        self.set_error(None);
+        Ok(true)
+    }
+
+    fn snapshot_json(&self) -> (serde_json::Value, Option<String>) {
+        let saved_at = self.saved_at_unix.load(Ordering::Acquire);
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "path".to_string(),
+            serde_json::Value::String(self.path.display().to_string()),
+        );
+        obj.insert(
+            "loaded_tcp".to_string(),
+            serde_json::Value::from(self.loaded_tcp.load(Ordering::Acquire)),
+        );
+        obj.insert(
+            "loaded_quic".to_string(),
+            serde_json::Value::from(self.loaded_quic.load(Ordering::Acquire)),
+        );
+        if saved_at > 0 {
+            obj.insert(
+                "saved_at".to_string(),
+                serde_json::Value::String(format_unix_iso8601(saved_at)),
+            );
+        }
+        let err = self
+            .last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        (serde_json::Value::Object(obj), err)
+    }
+}
+
+struct ForeignIfaceSlot {
+    dev: String,
+    up: AtomicBool,
+    ok: AtomicU64,
+    fail: AtomicU64,
+    consec_fail: AtomicU64,
+    cooldown_until_ms: AtomicU64,
+}
+
+/// Ordered multi-interface fallback pool (`foreign_interface` 1..=4 comma-separated devices)
+/// with per-interface health, exponential cooldown, and live `(ok, fail, up, cooldown_ms)` stats.
+struct ForeignIfacePool {
+    slots: Vec<ForeignIfaceSlot>,
+    active_idx: std::sync::Mutex<Option<usize>>,
+    started_at: Instant,
+    mark: Option<u32>,
+    send_timeout: Duration,
+}
+
+impl ForeignIfacePool {
+    fn new(devs: &[String], mark: Option<u32>, send_timeout: Duration) -> Self {
+        let slots = devs
+            .iter()
+            .map(|dev| ForeignIfaceSlot {
+                dev: dev.clone(),
+                up: AtomicBool::new(true),
+                ok: AtomicU64::new(0),
+                fail: AtomicU64::new(0),
+                consec_fail: AtomicU64::new(0),
+                cooldown_until_ms: AtomicU64::new(0),
+            })
+            .collect();
+        let active_idx = if devs.is_empty() { None } else { Some(0) };
+        Self {
+            slots,
+            active_idx: std::sync::Mutex::new(active_idx),
+            started_at: Instant::now(),
+            mark,
+            send_timeout: send_timeout.max(Duration::from_millis(50)),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1)
+    }
+
+    fn ordered_indices(&self) -> Vec<usize> {
+        let now = self.now_ms();
+        let mut ready = Vec::with_capacity(self.slots.len());
+        let mut cooled: Vec<(u64, usize)> = Vec::new();
+        let mut down: Vec<(u64, usize)> = Vec::new();
+        for (i, s) in self.slots.iter().enumerate() {
+            let until = s.cooldown_until_ms.load(Ordering::Acquire);
+            let is_up = s.up.load(Ordering::Acquire);
+            if is_up && now >= until {
+                ready.push(i);
+            } else if is_up {
+                cooled.push((until, i));
+            } else {
+                down.push((until, i));
+            }
+        }
+        cooled.sort_by_key(|&(until, idx)| (until, idx));
+        down.sort_by_key(|&(until, idx)| (until, idx));
+        ready.extend(cooled.into_iter().map(|(_, i)| i));
+        ready.extend(down.into_iter().map(|(_, i)| i));
+        ready
+    }
+
+    fn dev_at(&self, idx: usize) -> Option<&str> {
+        self.slots.get(idx).map(|s| s.dev.as_str())
+    }
+
+    fn record_ok(&self, idx: usize) {
+        if let Some(s) = self.slots.get(idx) {
+            s.up.store(true, Ordering::Release);
+            s.consec_fail.store(0, Ordering::Release);
+            s.cooldown_until_ms.store(0, Ordering::Release);
+            s.ok.fetch_add(1, Ordering::Relaxed);
+            *self.active_idx.lock().unwrap_or_else(|e| e.into_inner()) = Some(idx);
+        }
+    }
+
+    fn record_fail(&self, idx: usize, hard_down: bool) {
+        if let Some(s) = self.slots.get(idx) {
+            s.fail.fetch_add(1, Ordering::Relaxed);
+            let consec = s
+                .consec_fail
+                .fetch_add(1, Ordering::AcqRel)
+                .saturating_add(1);
+            let shift = consec.saturating_sub(1).min(4) as u32;
+            let cd_ms = (5_000u64 << shift).min(60_000);
+            s.cooldown_until_ms
+                .store(self.now_ms().saturating_add(cd_ms), Ordering::Release);
+            if hard_down {
+                s.up.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    fn is_hard_down_io_error(err: &io::Error) -> bool {
+        #[cfg(unix)]
+        {
+            if let Some(code) = err.raw_os_error() {
+                return matches!(
+                    code,
+                    libc::ENODEV
+                        | libc::ENETDOWN
+                        | libc::ENETUNREACH
+                        | libc::EADDRNOTAVAIL
+                        | libc::ENXIO
+                );
+            }
+        }
+        let _ = err;
+        false
+    }
+
+    fn is_hard_down_desync_error(err: &awgm_desync::DesyncError) -> bool {
+        match err {
+            awgm_desync::DesyncError::Io(e) => Self::is_hard_down_io_error(e),
+            awgm_desync::DesyncError::SocketOption { source, .. } => {
+                Self::is_hard_down_io_error(source)
+            }
+            _ => false,
+        }
+    }
+
+    fn reset_health(&self) {
+        for s in &self.slots {
+            s.up.store(true, Ordering::Release);
+            s.consec_fail.store(0, Ordering::Release);
+            s.cooldown_until_ms.store(0, Ordering::Release);
+        }
+    }
+
+    fn snapshot_devs(&self) -> (String, Vec<serde_json::Value>) {
+        let now = self.now_ms();
+        let active_dev = self
+            .active_idx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .and_then(|i| self.slots.get(i))
+            .filter(|s| s.up.load(Ordering::Acquire))
+            .map(|s| s.dev.clone())
+            .or_else(|| {
+                self.slots
+                    .iter()
+                    .find(|s| s.up.load(Ordering::Acquire))
+                    .map(|s| s.dev.clone())
+            })
+            .unwrap_or_default();
+        let devs = self
+            .slots
+            .iter()
+            .map(|s| {
+                let until = s.cooldown_until_ms.load(Ordering::Acquire);
+                let cooldown_ms = until.saturating_sub(now);
+                serde_json::json!({
+                    "dev": s.dev,
+                    "up": s.up.load(Ordering::Acquire),
+                    "cooldown_ms": cooldown_ms,
+                    "ok": s.ok.load(Ordering::Relaxed),
+                    "fail": s.fail.load(Ordering::Relaxed),
+                })
+            })
+            .collect();
+        (active_dev, devs)
+    }
+}
+
+#[cfg(unix)]
+fn is_replayable_tcp_payload(buf: &[u8]) -> bool {
+    buf.is_empty()
+        || is_replayable_client_hello(buf, buf.len())
+        || is_replayable_http_request(buf, buf.len())
+}
+
+#[cfg(unix)]
+impl ForeignIfacePool {
+    /// Connects through ordered foreign interfaces under a shared overall `timeout`,
+    /// dividing remaining connect budget fairly across remaining candidates so a single
+    /// blackholed device cannot starve healthy secondary interfaces.
+    /// Returns `Err((err, true))` when a non-replayable `initial_payload` write failed
+    /// after TCP connect succeeded (callers MUST NOT replay on another channel).
+    async fn connect_fallback_tracked(
+        &self,
+        dst: SocketAddr,
+        initial_payload: &[u8],
+        timeout: Duration,
+    ) -> std::result::Result<FallbackStream, (awgm_desync::DesyncError, bool)> {
+        let order = self.ordered_indices();
+        let deadline = Instant::now() + timeout;
+        let replayable = is_replayable_tcp_payload(initial_payload);
+        let mut last_err: Option<awgm_desync::DesyncError> = None;
+        for (pos, idx) in order.iter().copied().enumerate() {
+            let Some(dev) = self.dev_at(idx) else {
+                continue;
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let rem_slots = (order.len() - pos) as u32;
+            let attempt_budget = (remaining / rem_slots)
+                .max(Duration::from_millis(50))
+                .min(remaining);
+            let mut stream =
+                match connect_tcp_with_options(dst, self.mark, Some(dev), attempt_budget).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.record_fail(idx, Self::is_hard_down_desync_error(&e));
+                        last_err = Some(e);
+                        continue;
+                    }
+                };
+            if !initial_payload.is_empty() {
+                let write_budget = self
+                    .send_timeout
+                    .min(deadline.saturating_duration_since(Instant::now()))
+                    .max(Duration::from_millis(50));
+                match tokio::time::timeout(write_budget, stream.write_all(initial_payload)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        self.record_fail(idx, Self::is_hard_down_io_error(&e));
+                        let de = awgm_desync::DesyncError::Io(e);
+                        if !replayable {
+                            return Err((de, true));
+                        }
+                        last_err = Some(de);
+                        continue;
+                    }
+                    Err(_) => {
+                        self.record_fail(idx, false);
+                        let de = awgm_desync::DesyncError::Io(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "fallback initial payload write timed out",
+                        ));
+                        if !replayable {
+                            return Err((de, true));
+                        }
+                        last_err = Some(de);
+                        continue;
+                    }
+                }
+            }
+            self.record_ok(idx);
+            return Ok(FallbackStream {
+                stream,
+                initial_server_bytes: Vec::new(),
+            });
+        }
+        Err((
+            last_err.unwrap_or_else(|| {
+                awgm_desync::DesyncError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "all foreign interfaces failed or timed out",
+                ))
+            }),
+            false,
+        ))
+    }
+}
+
+#[cfg(unix)]
+impl FallbackTcpConnector for ForeignIfacePool {
+    fn connect_fallback<'a>(
+        &'a self,
+        dst: SocketAddr,
+        _target: &'a TargetHint,
+        initial_payload: &'a [u8],
+        timeout: Duration,
+    ) -> FallbackConnectFuture<'a> {
+        Box::pin(async move {
+            self.connect_fallback_tracked(dst, initial_payload, timeout)
+                .await
+                .map_err(|(e, _)| e)
+        })
+    }
+}
 
 fn format_route_token(network_id: &str, generation: u64) -> String {
-    // Generation prefix comes FIRST so `normalize_route_token`'s 40-char cap never strips
-    // the generation counter on long `adaptive.network_id` values (e.g. 36-char UUIDs).
-    format!("g{generation}-{network_id}")
+    // Normalize and cap `network_id` to 24 chars BEFORE prepending `g{generation}-` so the
+    // normalized token stays <= 40 chars and `strip_route_generation` remains invariant across
+    // any generation count (g0..g99999999999999).
+    let clean_net: String = network_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(24)
+        .collect();
+    let net = if clean_net.is_empty() {
+        "default"
+    } else {
+        clean_net.as_str()
+    };
+    format!("g{generation}-{net}")
 }
 
 /// Normalized & validated options for a `type: "desync"` outbound (shared across
@@ -55,8 +802,10 @@ pub struct ResolvedDesyncOptions {
     pub dialer_cfg: DesyncDialerConfig,
     pub learner_cfg: LearnerConfig,
     pub network_id: String,
+    pub cache_file: Option<String>,
     pub bind_interface: Option<String>,
     pub foreign_interface: Option<String>,
+    pub foreign_interfaces: Vec<String>,
     pub desync_fallback: Option<String>,
 }
 
@@ -92,6 +841,9 @@ impl ResolvedDesyncOptions {
         }
         if let Some(ttl) = self.tcp_config.fake_ttl {
             obj.insert("ttl".to_string(), serde_json::Value::from(ttl));
+        }
+        if self.tcp_config.autottl {
+            obj.insert("autottl".to_string(), serde_json::Value::Bool(true));
         }
         if self.tcp_config.repeats > 0 {
             obj.insert(
@@ -339,10 +1091,36 @@ fn validate_iface_name(raw: Option<&str>, field: &str) -> Result<Option<String>>
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    if s.len() > 15 || s.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'/') {
+    if s.len() > 15
+        || s.bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'/' || b == b',')
+    {
         bail!("{field}: invalid interface name '{s}'");
     }
     Ok(Some(s.to_string()))
+}
+
+fn parse_foreign_interfaces(raw: Option<&str>, field: &str) -> Result<Vec<String>> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut out: Vec<String> = Vec::new();
+    for part in s.split(',') {
+        let dev = part.trim();
+        if dev.is_empty() {
+            bail!("{field}: empty interface name in list '{s}'");
+        }
+        if dev.len() > 15 || dev.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'/') {
+            bail!("{field}: invalid interface name '{dev}'");
+        }
+        if !out.iter().any(|existing| existing == dev) {
+            if out.len() >= MAX_FOREIGN_INTERFACES {
+                bail!("{field}: at most {MAX_FOREIGN_INTERFACES} interfaces are allowed");
+            }
+            out.push(dev.to_string());
+        }
+    }
+    Ok(out)
 }
 
 /// Validates and resolves `OutboundConfig` flat desync fields into concrete `awgm-desync`
@@ -391,9 +1169,19 @@ pub fn resolve_desync_options(ob: &OutboundConfig) -> Result<ResolvedDesyncOptio
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
 
+    let adaptive_has_tuning = ob.adaptive.as_ref().is_some_and(|a| {
+        a.max_attempts.is_some()
+            || a.max_concurrent.is_some()
+            || a.max_entries.is_some()
+            || a.ttl.is_some()
+            || a.timeout.is_some()
+            || a.network_id.is_some()
+            || a.fallback_while_learning.is_some()
+            || a.fallback_target.is_some()
+    });
     let mut adaptive = lower_preset == "auto"
         || ob.auto_tune == Some(true)
-        || (raw_preset.is_empty() && ob.adaptive.is_some() && !has_explicit_mode && !has_strategy);
+        || (raw_preset.is_empty() && adaptive_has_tuning && !has_explicit_mode && !has_strategy);
 
     let mut tcp_cfg = TcpDesyncConfig::default();
     let mut quic_cfg = QuicDesyncConfig::default();
@@ -472,6 +1260,9 @@ pub fn resolve_desync_options(ob: &OutboundConfig) -> Result<ResolvedDesyncOptio
     }
     if let Some(ttl) = ob.ttl {
         tcp_cfg.fake_ttl = Some(ttl as u8);
+    }
+    if let Some(autottl) = ob.autottl {
+        tcp_cfg.autottl = autottl;
     }
     if let Some(r) = ob.repeats {
         tcp_cfg.repeats = r as u8;
@@ -682,8 +1473,9 @@ pub fn resolve_desync_options(ob: &OutboundConfig) -> Result<ResolvedDesyncOptio
         .map_err(|e| anyhow!("invalid QUIC desync config: {e}"))?;
 
     let bind_interface = validate_iface_name(ob.bind_interface.as_deref(), "bind_interface")?;
-    let foreign_interface =
-        validate_iface_name(ob.foreign_interface.as_deref(), "foreign_interface")?;
+    let foreign_interfaces =
+        parse_foreign_interfaces(ob.foreign_interface.as_deref(), "foreign_interface")?;
+    let foreign_interface = (!foreign_interfaces.is_empty()).then(|| foreign_interfaces.join(","));
     let desync_fallback = ob
         .desync_fallback
         .as_deref()
@@ -701,6 +1493,7 @@ pub fn resolve_desync_options(ob: &OutboundConfig) -> Result<ResolvedDesyncOptio
     };
     let mut learner_cfg = LearnerConfig::default();
     let mut network_id = "default".to_string();
+    let mut cache_file: Option<String> = None;
 
     if let Some(ad) = &ob.adaptive {
         apply_adaptive_config(
@@ -709,6 +1502,7 @@ pub fn resolve_desync_options(ob: &OutboundConfig) -> Result<ResolvedDesyncOptio
             &mut dialer_cfg,
             &mut learner_cfg,
             &mut network_id,
+            &mut cache_file,
         )?;
     }
 
@@ -740,8 +1534,10 @@ pub fn resolve_desync_options(ob: &OutboundConfig) -> Result<ResolvedDesyncOptio
         dialer_cfg,
         learner_cfg,
         network_id,
+        cache_file,
         bind_interface,
         foreign_interface,
+        foreign_interfaces,
         desync_fallback,
     })
 }
@@ -752,6 +1548,7 @@ fn apply_adaptive_config(
     dialer_cfg: &mut DesyncDialerConfig,
     learner_cfg: &mut LearnerConfig,
     network_id: &mut String,
+    cache_file: &mut Option<String>,
 ) -> Result<()> {
     if let Some(mb) = ad.max_buffer {
         if mb == 0 || mb > 65536 {
@@ -820,6 +1617,16 @@ fn apply_adaptive_config(
     {
         learner_cfg.fallback_target = Some(ft.to_string());
     }
+    if let Some(cf) = ad.cache_file.as_deref() {
+        let trimmed = cf.trim();
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("none")
+            && !trimmed.eq_ignore_ascii_case("off")
+        {
+            validate_safe_cache_path(trimmed)?;
+        }
+        *cache_file = Some(trimmed.to_string());
+    }
     Ok(())
 }
 
@@ -844,6 +1651,7 @@ pub fn project_socket_safe_tcp(cfg: &TcpDesyncConfig) -> TcpDesyncConfig {
         tlsrec_markers: cfg.tlsrec_markers.clone(),
         segment_order: SegmentOrder::Forward,
         fake_ttl: None,
+        autottl: false,
         repeats: 1,
         fake_placement: FakePlacement::Before,
         fake_sni: cfg.fake_sni.clone(),
@@ -873,10 +1681,13 @@ pub struct DesyncOutbound {
     quic_cache: Arc<AdaptiveStrategyCache>,
     learner: Option<Arc<BackgroundLearner>>,
     learner_started: AtomicBool,
+    persist_task_started: AtomicBool,
+    persist_abort: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+    stats: Arc<DesyncLiveStats>,
+    foreign_pool: Option<Arc<ForeignIfacePool>>,
+    persistence: Option<Arc<DesyncPersistence>>,
     #[cfg(unix)]
     dialer: Arc<DesyncTcpDialer>,
-    #[cfg(unix)]
-    iface_fallback: Option<Arc<dyn FallbackTcpConnector>>,
     fallback_outbound: Option<DetourTarget>,
     route_gen: AtomicU64,
 }
@@ -888,8 +1699,22 @@ impl DesyncOutbound {
 
     pub fn from_config_with_fallback(
         ob: &OutboundConfig,
+        dial_opts: DialOptions,
+        fallback_outbound: Option<DetourTarget>,
+    ) -> Result<Self> {
+        Self::from_config_with_fallback_and_raw_cap(
+            ob,
+            dial_opts,
+            fallback_outbound,
+            awgm_desync::probe_raw_tcp_capability(),
+        )
+    }
+
+    pub(crate) fn from_config_with_fallback_and_raw_cap(
+        ob: &OutboundConfig,
         mut dial_opts: DialOptions,
         fallback_outbound: Option<DetourTarget>,
+        raw_capable: bool,
     ) -> Result<Self> {
         let mut resolved = resolve_desync_options(ob)?;
         dial_opts.bind_interface = dial_opts
@@ -907,12 +1732,17 @@ impl DesyncOutbound {
                 .clamp(Duration::from_millis(50), Duration::from_secs(60));
         }
 
+        resolved.cache_cfg.require_non_raw = !raw_capable;
         let tcp_catalog = if resolved.adaptive {
-            ProfileCatalog::socket_safe_tcp()
+            if raw_capable {
+                ProfileCatalog::default_tcp()
+            } else {
+                ProfileCatalog::socket_safe_tcp()
+            }
         } else {
-            let safe_cfg = if resolved.tcp_requires_raw {
+            let eff_cfg = if resolved.tcp_requires_raw && !raw_capable {
                 warn!(
-                    "desync outbound '{}': preset/mode '{}' requires raw packet injection; projecting to socket-safe TCP split for live kernel streams",
+                    "desync outbound '{}': preset/mode '{}' requires raw packet injection (CAP_NET_RAW + CAP_NET_ADMIN / TCP_REPAIR unavailable); projecting to socket-safe TCP split",
                     ob.tag, resolved.preset_name
                 );
                 project_socket_safe_tcp(&resolved.tcp_config)
@@ -922,7 +1752,7 @@ impl DesyncOutbound {
             ProfileCatalog::from_profiles(vec![DesyncProfile::tcp(
                 &resolved.preset_name,
                 format!("pinned {}", resolved.preset_name),
-                safe_cfg,
+                eff_cfg,
             )])
             .map_err(|e| anyhow!("build TCP desync catalog: {e}"))?
         };
@@ -957,6 +1787,21 @@ impl DesyncOutbound {
         tcp_cache.set_route_token(&init_token);
         quic_cache.set_route_token(&init_token);
 
+        let persistence = if resolved.adaptive || resolved.quic_adaptive {
+            resolve_cache_file_path(
+                &ob.tag,
+                &resolved.network_id,
+                resolved.cache_file.as_deref(),
+            )
+            .map(|p| {
+                let ps = Arc::new(DesyncPersistence::new(p));
+                ps.load_into(&tcp_cache, &quic_cache);
+                ps
+            })
+        } else {
+            None
+        };
+
         let has_real_fallback = fallback_outbound.is_some() || resolved.foreign_interface.is_some();
         if !has_real_fallback {
             resolved.learner_cfg.fallback_target = None;
@@ -988,28 +1833,32 @@ impl DesyncOutbound {
             None
         };
 
+        let stats = Arc::new(DesyncLiveStats::default());
+        let foreign_pool = (!resolved.foreign_interfaces.is_empty()).then(|| {
+            Arc::new(ForeignIfacePool::new(
+                &resolved.foreign_interfaces,
+                dial_opts.routing_mark,
+                resolved.dialer_cfg.send_timeout,
+            ))
+        });
+
         #[cfg(unix)]
-        let (dialer, iface_fallback) = {
+        let dialer = {
             let direct = Arc::new(TokioDirectTcpConnector {
                 mark: dial_opts.routing_mark,
                 bind_dev: dial_opts.bind_interface.clone(),
             });
-            let iface_fb: Option<Arc<dyn FallbackTcpConnector>> =
-                resolved.foreign_interface.as_ref().map(|dev| {
-                    Arc::new(InterfaceFallbackTcpConnector {
-                        mark: dial_opts.routing_mark,
-                        bind_dev: Some(dev.clone()),
-                        send_timeout: resolved.dialer_cfg.send_timeout,
-                    }) as Arc<dyn FallbackTcpConnector>
-                });
+            let iface_fb: Option<Arc<dyn FallbackTcpConnector>> = foreign_pool
+                .as_ref()
+                .map(|pool| Arc::clone(pool) as Arc<dyn FallbackTcpConnector>);
             // When `desync_fallback` is also configured, `dial_desync_tcp` owns fallback ordering
             // (`desync_fallback` first, `foreign_interface` second) matching UDP & `fallback_target`.
             let dialer_iface_fb = if fallback_outbound.is_none() {
-                iface_fb.clone()
+                iface_fb
             } else {
                 None
             };
-            let dialer = Arc::new(
+            Arc::new(
                 DesyncTcpDialer::with_direct_connector(
                     Arc::clone(&tcp_cache),
                     tcp_learner,
@@ -1018,8 +1867,7 @@ impl DesyncOutbound {
                     resolved.dialer_cfg.clone(),
                 )
                 .map_err(|e| anyhow!("init DesyncTcpDialer: {e}"))?,
-            );
-            (dialer, iface_fb)
+            )
         };
 
         Ok(Self {
@@ -1030,16 +1878,20 @@ impl DesyncOutbound {
             quic_cache,
             learner,
             learner_started: AtomicBool::new(false),
+            persist_task_started: AtomicBool::new(false),
+            persist_abort: std::sync::Mutex::new(None),
+            stats,
+            foreign_pool,
+            persistence,
             #[cfg(unix)]
             dialer,
-            #[cfg(unix)]
-            iface_fallback,
             fallback_outbound,
             route_gen: AtomicU64::new(0),
         })
     }
 
-    /// Starts the `BackgroundLearner` worker pool once (idempotent; skipped during `awgm-core check`).
+    /// Starts the `BackgroundLearner` worker pool and debounced persistence flusher once
+    /// (idempotent; skipped during `awgm-core check`).
     pub fn ensure_learner_started(&self) {
         #[cfg(unix)]
         if let Some(ref learner) = self.learner
@@ -1052,6 +1904,32 @@ impl DesyncOutbound {
                 verify_tls_reply: self.resolved.dialer_cfg.verify_tls_reply,
             });
             learner.start(prober);
+        }
+        if let Some(ref persistence) = self.persistence
+            && tokio::runtime::Handle::try_current().is_ok()
+            && !self.persist_task_started.swap(true, Ordering::AcqRel)
+        {
+            let weak_ps: Weak<DesyncPersistence> = Arc::downgrade(persistence);
+            let weak_tcp: Weak<AdaptiveStrategyCache> = Arc::downgrade(&self.tcp_cache);
+            let weak_quic: Weak<AdaptiveStrategyCache> = Arc::downgrade(&self.quic_cache);
+            let jh = tokio::spawn(async move {
+                let mut tick = tokio::time::interval(PERSIST_FLUSH_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    let (Some(ps), Some(tcp), Some(quic)) =
+                        (weak_ps.upgrade(), weak_tcp.upgrade(), weak_quic.upgrade())
+                    else {
+                        break;
+                    };
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = ps.save_from(&tcp, &quic, false);
+                    })
+                    .await;
+                }
+            });
+            *self.persist_abort.lock().unwrap_or_else(|e| e.into_inner()) = Some(jh.abort_handle());
         }
     }
 
@@ -1068,7 +1946,8 @@ impl DesyncOutbound {
                 None
             },
             fallback_outbound: self.fallback_outbound.clone(),
-            iface_fallback: self.iface_fallback.clone(),
+            foreign_pool: self.foreign_pool.clone(),
+            stats: Arc::clone(&self.stats),
             connect_timeout: self.resolved.dialer_cfg.connect_timeout,
             max_replay_buf: self.resolved.dialer_cfg.max_replay_buf,
             client_hello_timeout: self.resolved.dialer_cfg.client_hello_timeout,
@@ -1130,7 +2009,8 @@ impl Outbound for DesyncOutbound {
             None
         };
         let fallback_outbound = self.fallback_outbound.clone();
-        let foreign_interface = self.resolved.foreign_interface.clone();
+        let foreign_pool = self.foreign_pool.clone();
+        let stats = Arc::clone(&self.stats);
         let quic_reply_timeout = self.resolved.dialer_cfg.first_response_timeout;
         Box::pin(async move {
             #[cfg(unix)]
@@ -1145,6 +2025,8 @@ impl Outbound for DesyncOutbound {
                             let start_epoch = learner.as_ref().map(|l| l.epoch());
                             match ob.dial_udp(&target).await {
                                 Ok(ps) => {
+                                    stats.foreign_udp.fetch_add(1, Ordering::Relaxed);
+                                    stats.foreign_fallback.fetch_add(1, Ordering::Relaxed);
                                     if let Some(ref l) = learner
                                         && start_epoch.is_none_or(|ep| l.epoch() == ep)
                                     {
@@ -1197,17 +2079,22 @@ impl Outbound for DesyncOutbound {
                     session: AsyncMutex::new(session),
                     learner,
                     fallback_outbound,
-                    foreign_interface,
+                    foreign_pool,
+                    stats,
                     routing_mark: dial_opts.routing_mark,
                     quic_reply_timeout,
                     quic_hold_timeout: QUIC_INITIAL_HOLD_TIMEOUT,
                     desync_sent: AtomicBool::new(false),
                     replied: AtomicBool::new(false),
                     timeout_recorded: AtomicBool::new(false),
+                    counted_dpi: AtomicBool::new(false),
+                    counted_foreign: AtomicBool::new(false),
+                    counted_quic_rejected: AtomicBool::new(false),
                     hold_deadline: std::sync::Mutex::new(None),
                     fallback_init_lock: AsyncMutex::new(()),
                     fallback_stream: std::sync::Mutex::new(FallbackSlot::Uninit),
                     fallback_udp_sock: std::sync::Mutex::new(FallbackSlot::Uninit),
+                    fallback_udp_dev_idx: std::sync::Mutex::new(None),
                     fallback_ready: tokio::sync::Notify::new(),
                 });
                 Ok(Box::new(DesyncUdpStream {
@@ -1223,7 +2110,8 @@ impl Outbound for DesyncOutbound {
                     quic_cache,
                     learner,
                     fallback_outbound,
-                    foreign_interface,
+                    foreign_pool,
+                    stats,
                     quic_reply_timeout,
                 );
                 bail!("desync UDP outbound requires Unix/Linux")
@@ -1240,34 +2128,337 @@ impl Outbound for DesyncOutbound {
         if let Some(ref learner) = self.learner {
             learner.set_route_token(&token);
         }
+        if let Some(ref pool) = self.foreign_pool {
+            pool.reset_health();
+        }
         // Always update both caches in case learner only owns tcp_cache (when quic_adaptive == false).
         self.tcp_cache.set_route_token(&token);
         self.quic_cache.set_route_token(&token);
     }
 
     fn desync_status(&self) -> Option<serde_json::Value> {
-        let learner_card = self.learner.as_ref().map(|l| l.card_snapshot(64));
+        let learner_card = self
+            .learner
+            .as_ref()
+            .map(|l| l.card_snapshot(MAX_DIAG_ENTRIES));
         let fallback_status = self.learner.as_ref().map(|l| l.fallback_status());
-        Some(serde_json::json!({
-            "tag": self.tag,
-            "preset": self.resolved.preset_name,
-            "adaptive": self.resolved.adaptive,
-            "quic_enabled": self.resolved.quic_enabled,
-            "requires_raw": self.resolved.tcp_requires_raw,
-            "fallback": fallback_status,
-            "learner": learner_card,
-            "tcp_cache": self.tcp_cache.snapshot(),
-            "quic_cache": self.quic_cache.snapshot(),
-        }))
+        let tcp_detail: DetailedCacheSnapshot = self.tcp_cache.detailed_snapshot(MAX_DIAG_ENTRIES);
+        let quic_detail: DetailedCacheSnapshot =
+            self.quic_cache.detailed_snapshot(MAX_DIAG_ENTRIES);
+
+        let tcp_catalog_map: serde_json::Map<String, serde_json::Value> = self
+            .tcp_cache
+            .catalog()
+            .profiles()
+            .iter()
+            .map(|p| {
+                (
+                    p.id.clone(),
+                    serde_json::Value::String(p.description.clone()),
+                )
+            })
+            .collect();
+        let quic_catalog_map: serde_json::Map<String, serde_json::Value> = self
+            .quic_cache
+            .catalog()
+            .profiles()
+            .iter()
+            .map(|p| {
+                (
+                    p.id.clone(),
+                    serde_json::Value::String(p.description.clone()),
+                )
+            })
+            .collect();
+
+        let mut entries_map = serde_json::Map::with_capacity(tcp_detail.entries.len());
+        for e in &tcp_detail.entries {
+            let key = format_diag_entry_key(&e.key, false);
+            let mut strategies_obj = serde_json::Map::with_capacity(e.strategies.len());
+            for (sid, sc) in &e.strategies {
+                strategies_obj.insert(
+                    sid.clone(),
+                    serde_json::json!({
+                        "success": sc.success,
+                        "failure": sc.failure,
+                        "latency_ms": sc.latency_ms,
+                        "last_reason": sc.last_reason,
+                    }),
+                );
+            }
+            entries_map.insert(
+                key,
+                serde_json::json!({
+                    "updated": format_unix_iso8601(e.updated_unix_secs),
+                    "strategies": strategies_obj,
+                }),
+            );
+        }
+
+        let mut quic_entries_map = serde_json::Map::with_capacity(quic_detail.entries.len());
+        for e in &quic_detail.entries {
+            let key = format_diag_entry_key(&e.key, true);
+            let mut strategies_obj = serde_json::Map::with_capacity(e.strategies.len());
+            for (sid, sc) in &e.strategies {
+                strategies_obj.insert(
+                    sid.clone(),
+                    serde_json::json!({
+                        "success": sc.success,
+                        "failure": sc.failure,
+                        "latency_ms": sc.latency_ms,
+                        "last_reason": sc.last_reason,
+                    }),
+                );
+            }
+            quic_entries_map.insert(
+                key,
+                serde_json::json!({
+                    "updated": format_unix_iso8601(e.updated_unix_secs),
+                    "closed": e.in_backoff,
+                    "strategies": strategies_obj,
+                }),
+            );
+        }
+
+        let learner_in_flight = learner_card
+            .as_ref()
+            .map(|c| c.running_jobs.saturating_add(c.queued_jobs))
+            .unwrap_or(0);
+        let active_probes = tcp_detail
+            .active_probes
+            .saturating_add(quic_detail.active_probes)
+            .saturating_add(learner_in_flight);
+
+        let current_tcp = tcp_detail
+            .current_winner
+            .clone()
+            .or_else(|| (!self.resolved.adaptive).then(|| self.resolved.preset_name.clone()));
+        let last_switch = match (
+            tcp_detail.last_switch_unix_secs,
+            quic_detail.last_switch_unix_secs,
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+        .map(format_unix_iso8601);
+
+        let ru_dpi = self.stats.ru_dpi.load(Ordering::Relaxed);
+        let foreign_tcp = self.stats.foreign_tcp.load(Ordering::Relaxed);
+        let foreign_udp = self.stats.foreign_udp.load(Ordering::Relaxed);
+        let foreign_fallback = self.stats.foreign_fallback.load(Ordering::Relaxed);
+        let dpi_fallback = self.stats.dpi_fallback.load(Ordering::Relaxed);
+        let quic_rejected = self.stats.quic_rejected.load(Ordering::Relaxed);
+
+        let (active_foreign, foreign_devs) = if let Some(ref pool) = self.foreign_pool {
+            pool.snapshot_devs()
+        } else if let Some(ref fb) = self.fallback_outbound {
+            let is_up = fallback_status.as_ref().is_none_or(|s| s.up);
+            let active = if is_up { fb.tag.clone() } else { String::new() };
+            let dev = serde_json::json!({
+                "dev": fb.tag,
+                "up": is_up,
+                "cooldown_ms": 0u64,
+                "ok": foreign_tcp.saturating_add(foreign_udp),
+                "fail": dpi_fallback,
+            });
+            (active, vec![dev])
+        } else {
+            (String::new(), Vec::new())
+        };
+
+        let has_hybrid = self.foreign_pool.is_some() || self.fallback_outbound.is_some();
+        let hybrid_val = has_hybrid.then(|| {
+            let foreign_label = self
+                .resolved
+                .foreign_interface
+                .clone()
+                .or_else(|| self.fallback_outbound.as_ref().map(|f| f.tag.clone()))
+                .unwrap_or_default();
+            serde_json::json!({
+                "foreign_interface": foreign_label,
+                "geoip_file": "",
+                "geoip_tag": "",
+                "dpi_sni": "",
+                "active_foreign": active_foreign,
+                "geoip_v4": 0,
+                "geoip_v6": 0,
+                "ru_dpi": ru_dpi,
+                "dpi_sni_hits": 0,
+                "foreign_tcp": foreign_tcp,
+                "foreign_udp": foreign_udp,
+                "foreign_fallback": foreign_fallback,
+                "dpi_fallback": dpi_fallback,
+                "geoip_miss": 0,
+                "egress_resets": 0,
+                "foreign_devs": foreign_devs,
+            })
+        });
+
+        let reason = if !self.resolved.adaptive {
+            Some(format!("pinned: {}", self.resolved.preset_name))
+        } else if has_hybrid && self.resolved.learner_cfg.fallback_while_learning {
+            Some("adaptive + fallback_while_learning".to_string())
+        } else {
+            Some("adaptive".to_string())
+        };
+
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "tag".to_string(),
+            serde_json::Value::String(self.tag.clone()),
+        );
+        obj.insert(
+            "partition".to_string(),
+            serde_json::Value::String(if self.tag.is_empty() {
+                self.resolved.network_id.clone()
+            } else {
+                self.tag.clone()
+            }),
+        );
+        obj.insert(
+            "route_token".to_string(),
+            serde_json::Value::String(tcp_detail.route_token.clone()),
+        );
+        obj.insert(
+            "preset".to_string(),
+            serde_json::Value::String(self.resolved.preset_name.clone()),
+        );
+        obj.insert(
+            "adaptive".to_string(),
+            serde_json::Value::Bool(self.resolved.adaptive),
+        );
+        obj.insert(
+            "quic_enabled".to_string(),
+            serde_json::Value::Bool(self.resolved.quic_enabled),
+        );
+        obj.insert(
+            "quic_adaptive".to_string(),
+            serde_json::Value::Bool(self.resolved.quic_adaptive),
+        );
+        obj.insert(
+            "requires_raw".to_string(),
+            serde_json::Value::Bool(self.resolved.tcp_requires_raw),
+        );
+        obj.insert(
+            "catalog".to_string(),
+            serde_json::Value::Object(tcp_catalog_map),
+        );
+        obj.insert(
+            "entries".to_string(),
+            serde_json::Value::Object(entries_map),
+        );
+        obj.insert(
+            "entry_count".to_string(),
+            serde_json::Value::from(tcp_detail.entry_count),
+        );
+        obj.insert(
+            "entries_truncated".to_string(),
+            serde_json::Value::Bool(tcp_detail.entries_truncated || quic_detail.entries_truncated),
+        );
+        obj.insert("active".to_string(), serde_json::Value::from(active_probes));
+        if let Some(cur) = current_tcp {
+            obj.insert("current".to_string(), serde_json::Value::String(cur));
+        }
+        if let Some(r) = reason {
+            obj.insert("reason".to_string(), serde_json::Value::String(r));
+        }
+        if let Some(sw) = last_switch {
+            obj.insert("last_switch".to_string(), serde_json::Value::String(sw));
+        }
+        if let Some(ref ps) = self.persistence {
+            let (ps_json, ps_err) = ps.snapshot_json();
+            obj.insert("persistence".to_string(), ps_json);
+            if let Some(err) = ps_err {
+                obj.insert(
+                    "persistence_error".to_string(),
+                    serde_json::Value::String(err),
+                );
+            }
+        }
+        obj.insert(
+            "quic_entry_count".to_string(),
+            serde_json::Value::from(quic_detail.entry_count),
+        );
+        if let Some(qcur) = quic_detail.current_winner {
+            obj.insert("quic_current".to_string(), serde_json::Value::String(qcur));
+        }
+        obj.insert(
+            "quic_rejected".to_string(),
+            serde_json::Value::from(quic_rejected),
+        );
+        obj.insert(
+            "quic_catalog".to_string(),
+            serde_json::Value::Object(quic_catalog_map),
+        );
+        obj.insert(
+            "quic_entries".to_string(),
+            serde_json::Value::Object(quic_entries_map),
+        );
+        if let Some(h) = hybrid_val {
+            obj.insert("hybrid".to_string(), h);
+        }
+        obj.insert("via_desync".to_string(), serde_json::Value::from(ru_dpi));
+        obj.insert(
+            "via_fallback".to_string(),
+            serde_json::Value::from(foreign_tcp.saturating_add(foreign_udp)),
+        );
+        obj.insert(
+            "fallback".to_string(),
+            serde_json::to_value(&fallback_status).unwrap_or(serde_json::Value::Null),
+        );
+        obj.insert(
+            "learner".to_string(),
+            serde_json::to_value(&learner_card).unwrap_or(serde_json::Value::Null),
+        );
+        obj.insert(
+            "tcp_cache".to_string(),
+            serde_json::to_value(self.tcp_cache.snapshot_bounded(MAX_DIAG_ENTRIES))
+                .unwrap_or(serde_json::Value::Null),
+        );
+        obj.insert(
+            "quic_cache".to_string(),
+            serde_json::to_value(self.quic_cache.snapshot_bounded(MAX_DIAG_ENTRIES))
+                .unwrap_or(serde_json::Value::Null),
+        );
+
+        Some(serde_json::Value::Object(obj))
     }
 
     fn clear_desync_cache(&self) -> Result<()> {
         if let Some(ref learner) = self.learner {
             learner.clear();
         }
+        if let Some(ref pool) = self.foreign_pool {
+            pool.reset_health();
+        }
         self.tcp_cache.clear();
         self.quic_cache.clear();
+        if let Some(ref ps) = self.persistence {
+            let _ = ps.save_from(&self.tcp_cache, &self.quic_cache, true);
+        }
         Ok(())
+    }
+
+    fn flush_desync_cache(&self) {
+        if let Some(ref ps) = self.persistence {
+            let _ = ps.save_from(&self.tcp_cache, &self.quic_cache, false);
+        }
+    }
+}
+
+impl Drop for DesyncOutbound {
+    fn drop(&mut self) {
+        if let Some(handle) = self
+            .persist_abort
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+        if let Some(ref ps) = self.persistence {
+            ps.mark_closed();
+        }
     }
 }
 
@@ -1301,7 +2492,8 @@ struct DesyncDialContext {
     dialer: Arc<DesyncTcpDialer>,
     learner: Option<Arc<BackgroundLearner>>,
     fallback_outbound: Option<DetourTarget>,
-    iface_fallback: Option<Arc<dyn FallbackTcpConnector>>,
+    foreign_pool: Option<Arc<ForeignIfacePool>>,
+    stats: Arc<DesyncLiveStats>,
     connect_timeout: Duration,
     max_replay_buf: usize,
     client_hello_timeout: Duration,
@@ -1579,7 +2771,6 @@ async fn try_tcp_fallbacks_ordered(
     ctx: &DesyncDialContext,
     target: &TargetAddr,
     dst: SocketAddr,
-    hint: &TargetHint,
     first_payload: &[u8],
     replayable: bool,
     start_epoch: Option<u64>,
@@ -1617,9 +2808,9 @@ async fn try_tcp_fallbacks_ordered(
             }
         }
     }
-    if let Some(ref iface_fb) = ctx.iface_fallback {
-        match iface_fb
-            .connect_fallback(dst, hint, first_payload, ctx.connect_timeout)
+    if let Some(ref pool) = ctx.foreign_pool {
+        match pool
+            .connect_fallback_tracked(dst, first_payload, ctx.connect_timeout)
             .await
         {
             Ok(fs) => {
@@ -1634,7 +2825,20 @@ async fn try_tcp_fallbacks_ordered(
                     initial_pos: 0,
                 }));
             }
-            Err(iface_err) => {
+            Err((iface_err, payload_sent)) => {
+                if payload_sent && !replayable {
+                    if let Some(ref learner) = ctx.learner
+                        && same_epoch(learner)
+                    {
+                        learner.mark_fallback_down();
+                    }
+                    return Err((
+                        anyhow!(
+                            "desync foreign_interface fallback failed after write ({iface_err})"
+                        ),
+                        true,
+                    ));
+                }
                 warn!("desync foreign_interface fallback failed for {target}: {iface_err}");
                 last_err = Some(anyhow!("{iface_err}"));
             }
@@ -1672,6 +2876,8 @@ async fn dial_desync_tcp(
             if let Some(ref fb) = ctx.fallback_outbound {
                 match dial_fallback_outbound(fb, &target, &first_payload, ctx.send_timeout).await {
                     Ok(conn) => {
+                        ctx.stats.foreign_tcp.fetch_add(1, Ordering::Relaxed);
+                        ctx.stats.foreign_fallback.fetch_add(1, Ordering::Relaxed);
                         if let Some(ref learner) = ctx.learner
                             && same_epoch(learner)
                         {
@@ -1727,17 +2933,20 @@ async fn dial_desync_tcp(
                 &ctx,
                 &target,
                 dst,
-                &hint,
                 &first_payload,
                 replayable,
                 start_epoch,
             )
             .await
             {
-                Ok(Some(conn)) => return Ok(conn),
+                Ok(Some(conn)) => {
+                    ctx.stats.foreign_tcp.fetch_add(1, Ordering::Relaxed);
+                    return Ok(conn);
+                }
                 Ok(None) => {}
                 Err((fatal_err, true)) => return Err(fatal_err),
                 Err((fb_err, false)) => {
+                    ctx.stats.dpi_fallback.fetch_add(1, Ordering::Relaxed);
                     warn!(
                         "desync fast fallback failed for {target}: {fb_err}; trying direct desync"
                     );
@@ -1751,18 +2960,33 @@ async fn dial_desync_tcp(
         .dial_with_payload(dst, hint.clone(), &first_payload)
         .await
     {
-        Ok(dialed) => Ok(ConnectedDesyncStream::Direct {
-            stream: dialed.stream,
-            initial_server_bytes: dialed.initial_server_bytes,
-            initial_pos: 0,
-        }),
+        Ok(dialed) => {
+            if dialed.via == FlowVia::Fallback {
+                ctx.stats.foreign_tcp.fetch_add(1, Ordering::Relaxed);
+                if dialed.attempts > 0 {
+                    ctx.stats.foreign_fallback.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                ctx.stats.ru_dpi.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(ConnectedDesyncStream::Direct {
+                stream: dialed.stream,
+                initial_server_bytes: dialed.initial_server_bytes,
+                initial_pos: 0,
+            })
+        }
         Err(desync_err) => {
             // Only rescue via fallback chain when fallback was not already tried, fallback health
-            // is not in cooldown (matching `DesyncTcpDialer::dial_with_payload`), AND the payload
-            // is safe to replay (replayable ClientHello/GET/HEAD or empty). Never replay a
-            // non-replayable payload (e.g., HTTP POST) that may have already been transmitted.
+            // is not in cooldown (matching `DesyncTcpDialer::dial_with_payload`), AND either the
+            // payload is safe to replay (ClientHello/GET/HEAD or empty) or desync rejected purely
+            // pre-flight (`InvalidProfile` / `Unsupported`) before transmitting any wire bytes.
+            let preflight_err = matches!(
+                desync_err,
+                awgm_desync::DesyncError::InvalidProfile(_)
+                    | awgm_desync::DesyncError::Unsupported(_)
+            );
             if !fallback_tried
-                && (replayable || first_payload.is_empty())
+                && (replayable || first_payload.is_empty() || preflight_err)
                 && ctx.fallback_outbound.is_some()
                 && ctx.learner.as_ref().is_none_or(|l| l.fallback_status().up)
             {
@@ -1770,7 +2994,6 @@ async fn dial_desync_tcp(
                     &ctx,
                     &target,
                     dst,
-                    &hint,
                     &first_payload,
                     replayable,
                     start_epoch,
@@ -1778,6 +3001,8 @@ async fn dial_desync_tcp(
                 .await
                 {
                     Ok(Some(conn)) => {
+                        ctx.stats.foreign_tcp.fetch_add(1, Ordering::Relaxed);
+                        ctx.stats.foreign_fallback.fetch_add(1, Ordering::Relaxed);
                         if let Some(ref learner) = ctx.learner
                             && replayable
                             && same_epoch(learner)
@@ -1985,19 +3210,24 @@ struct DesyncUdpInner {
     session: AsyncMutex<DesyncUdpSession>,
     learner: Option<Arc<BackgroundLearner>>,
     fallback_outbound: Option<DetourTarget>,
-    foreign_interface: Option<String>,
+    foreign_pool: Option<Arc<ForeignIfacePool>>,
+    stats: Arc<DesyncLiveStats>,
     routing_mark: Option<u32>,
     quic_reply_timeout: Duration,
     quic_hold_timeout: Duration,
     desync_sent: AtomicBool,
     replied: AtomicBool,
     timeout_recorded: AtomicBool,
+    counted_dpi: AtomicBool,
+    counted_foreign: AtomicBool,
+    counted_quic_rejected: AtomicBool,
     hold_deadline: std::sync::Mutex<Option<tokio::time::Instant>>,
     /// Serializes one-time fallback dial/bind strictly inside `send_via_fallback` so `recv_from`
     /// never blocks behind `ob.dial_udp().await`.
     fallback_init_lock: AsyncMutex<()>,
     fallback_stream: std::sync::Mutex<FallbackSlot<dyn PacketStream>>,
     fallback_udp_sock: std::sync::Mutex<FallbackSlot<tokio::net::UdpSocket>>,
+    fallback_udp_dev_idx: std::sync::Mutex<Option<usize>>,
     fallback_ready: tokio::sync::Notify,
 }
 
@@ -2008,6 +3238,7 @@ impl Drop for DesyncUdpInner {
             && !self.replied.load(Ordering::Acquire)
             && !self.timeout_recorded.swap(true, Ordering::AcqRel)
         {
+            self.stats.quic_rejected.fetch_add(1, Ordering::Relaxed);
             self.session.get_mut().record_failure(FailureKind::Timeout);
         }
     }
@@ -2105,6 +3336,15 @@ impl DesyncUdpInner {
         }
         for dg in datagrams {
             if let Err(e) = sock.send_to(dg, self.dst).await {
+                if let (Some(pool), Some(idx)) = (
+                    &self.foreign_pool,
+                    *self
+                        .fallback_udp_dev_idx
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner()),
+                ) {
+                    pool.record_fail(idx, ForeignIfacePool::is_hard_down_io_error(&e));
+                }
                 if !self.has_healthy_tcp_only_fallback()
                     && let Some(ref l) = self.learner
                     && created_epoch.is_none_or(|ep| l.epoch() == ep)
@@ -2153,7 +3393,7 @@ impl DesyncUdpInner {
                     .send_datagrams_over_sock(&sock, datagrams, created_epoch)
                     .await;
             }
-            FallbackSlot::Uninit => self.foreign_interface.is_some(),
+            FallbackSlot::Uninit => self.foreign_pool.is_some(),
             FallbackSlot::TcpOnly | FallbackSlot::Unavailable => false,
         };
 
@@ -2202,6 +3442,14 @@ impl DesyncUdpInner {
                                     match ps.send_to(dg, &self.target).await {
                                         Ok(_) => {
                                             if idx == 0 {
+                                                if !self
+                                                    .counted_foreign
+                                                    .swap(true, Ordering::AcqRel)
+                                                {
+                                                    self.stats
+                                                        .foreign_udp
+                                                        .fetch_add(1, Ordering::Relaxed);
+                                                }
                                                 *self
                                                     .fallback_stream
                                                     .lock()
@@ -2262,8 +3510,8 @@ impl DesyncUdpInner {
                 }
             }
 
-            // 2. Interface fallback (`foreign_interface`), bound at most once per UDP flow.
-            if let Some(ref fi) = self.foreign_interface {
+            // 2. Interface fallback (`foreign_interface` 1..=4), trying healthy devices in order.
+            if let Some(ref pool) = self.foreign_pool {
                 let state = self
                     .fallback_udp_sock
                     .lock()
@@ -2278,63 +3526,93 @@ impl DesyncUdpInner {
                     }
                     FallbackSlot::Uninit => {
                         let is_v6 = self.dst.is_ipv6();
-                        match bind_udp_with_options(is_v6, self.routing_mark, Some(fi.as_str())) {
-                            Ok(sock) => {
-                                let sock = Arc::new(sock);
-                                let mut first_send_failed = false;
-                                for (idx, dg) in datagrams.iter().enumerate() {
-                                    match sock.send_to(dg, self.dst).await {
-                                        Ok(_) => {
-                                            if idx == 0 {
-                                                *self
-                                                    .fallback_udp_sock
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner()) =
-                                                    FallbackSlot::Ready(
-                                                        Arc::clone(&sock),
-                                                        start_epoch,
-                                                    );
-                                                self.fallback_ready.notify_waiters();
+                        let mut bound_ok = false;
+                        for dev_idx in pool.ordered_indices() {
+                            let Some(dev_name) = pool.dev_at(dev_idx) else {
+                                continue;
+                            };
+                            match bind_udp_with_options(is_v6, self.routing_mark, Some(dev_name)) {
+                                Ok(sock) => {
+                                    let sock = Arc::new(sock);
+                                    let mut first_send_failed = false;
+                                    for (idx, dg) in datagrams.iter().enumerate() {
+                                        match sock.send_to(dg, self.dst).await {
+                                            Ok(_) => {
+                                                if idx == 0 {
+                                                    pool.record_ok(dev_idx);
+                                                    if !self
+                                                        .counted_foreign
+                                                        .swap(true, Ordering::AcqRel)
+                                                    {
+                                                        self.stats
+                                                            .foreign_udp
+                                                            .fetch_add(1, Ordering::Relaxed);
+                                                    }
+                                                    *self
+                                                        .fallback_udp_dev_idx
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner()) =
+                                                        Some(dev_idx);
+                                                    *self
+                                                        .fallback_udp_sock
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner()) =
+                                                        FallbackSlot::Ready(
+                                                            Arc::clone(&sock),
+                                                            start_epoch,
+                                                        );
+                                                    self.fallback_ready.notify_waiters();
+                                                }
+                                            }
+                                            Err(e) if idx == 0 => {
+                                                pool.record_fail(
+                                                    dev_idx,
+                                                    ForeignIfacePool::is_hard_down_io_error(&e),
+                                                );
+                                                first_send_failed = true;
+                                                break;
+                                            }
+                                            Err(e) => {
+                                                pool.record_fail(
+                                                    dev_idx,
+                                                    ForeignIfacePool::is_hard_down_io_error(&e),
+                                                );
+                                                if !self.has_healthy_tcp_only_fallback()
+                                                    && let Some(ref l) = self.learner
+                                                    && start_epoch.is_none_or(|ep| l.epoch() == ep)
+                                                {
+                                                    l.mark_fallback_down();
+                                                }
+                                                return Err(e);
                                             }
                                         }
-                                        Err(_) if idx == 0 => {
-                                            *self
-                                                .fallback_udp_sock
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner()) =
-                                                FallbackSlot::Unavailable;
-                                            fallback_failed = true;
-                                            first_send_failed = true;
-                                            break;
+                                    }
+                                    if !first_send_failed {
+                                        if let Some(ref l) = self.learner
+                                            && start_epoch.is_none_or(|ep| l.epoch() == ep)
+                                        {
+                                            l.set_fallback_up(true);
                                         }
-                                        Err(e) => {
-                                            if !self.has_healthy_tcp_only_fallback()
-                                                && let Some(ref l) = self.learner
-                                                && start_epoch.is_none_or(|ep| l.epoch() == ep)
-                                            {
-                                                l.mark_fallback_down();
-                                            }
-                                            return Err(e);
-                                        }
+                                        bound_ok = true;
+                                        break;
                                     }
                                 }
-                                if !first_send_failed {
-                                    if let Some(ref l) = self.learner
-                                        && start_epoch.is_none_or(|ep| l.epoch() == ep)
-                                    {
-                                        l.set_fallback_up(true);
-                                    }
-                                    return Ok(());
+                                Err(e) => {
+                                    pool.record_fail(
+                                        dev_idx,
+                                        ForeignIfacePool::is_hard_down_desync_error(&e),
+                                    );
                                 }
-                            }
-                            Err(_) => {
-                                *self
-                                    .fallback_udp_sock
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner()) = FallbackSlot::Unavailable;
-                                fallback_failed = true;
                             }
                         }
+                        if bound_ok {
+                            return Ok(());
+                        }
+                        *self
+                            .fallback_udp_sock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = FallbackSlot::Unavailable;
+                        fallback_failed = true;
                     }
                     FallbackSlot::TcpOnly | FallbackSlot::Unavailable => {}
                 }
@@ -2345,11 +3623,19 @@ impl DesyncUdpInner {
         // healthy TCP-only `desync_fallback`, and WAN epoch has not changed while dialing.
         if !self.has_healthy_tcp_only_fallback()
             && (fallback_failed
-                || (self.fallback_outbound.is_none() && self.foreign_interface.is_none()))
+                || (self.fallback_outbound.is_none() && self.foreign_pool.is_none()))
             && let Some(ref l) = self.learner
             && start_epoch.is_none_or(|ep| l.epoch() == ep)
         {
             l.mark_fallback_down();
+        }
+        if fallback_failed {
+            self.stats.dpi_fallback.fetch_add(1, Ordering::Relaxed);
+        }
+        if self.has_healthy_tcp_only_fallback()
+            && !self.counted_quic_rejected.swap(true, Ordering::AcqRel)
+        {
+            self.stats.quic_rejected.fetch_add(1, Ordering::Relaxed);
         }
         let sock = self.primary_send.lock().await;
         for dg in datagrams {
@@ -2376,6 +3662,9 @@ impl DesyncUdpInner {
                     let mut sess = self.session.lock().await;
                     sess.record_failure(kind);
                     return Err(io::Error::other(e.to_string()));
+                }
+                if !self.counted_dpi.swap(true, Ordering::AcqRel) {
+                    self.stats.ru_dpi.fetch_add(1, Ordering::Relaxed);
                 }
                 self.desync_sent.store(true, Ordering::Release);
                 // Wake any concurrently parked `recv_from` so it arms `quic_reply_timeout`.
@@ -2544,6 +3833,7 @@ impl PacketStream for DesyncUdpStream {
                             } else if !self.inner.replied.load(Ordering::Acquire)
                                 && !self.inner.timeout_recorded.swap(true, Ordering::AcqRel)
                             {
+                                self.inner.stats.quic_rejected.fetch_add(1, Ordering::Relaxed);
                                 let mut sess = self.inner.session.lock().await;
                                 sess.record_failure(FailureKind::Timeout);
                             }
@@ -3212,17 +4502,22 @@ mod tests {
                 )),
                 learner: ob.learner.clone(),
                 fallback_outbound: ob.fallback_outbound.clone(),
-                foreign_interface: None,
+                foreign_pool: None,
+                stats: Arc::clone(&ob.stats),
                 routing_mark: None,
                 quic_reply_timeout: Duration::from_secs(3),
                 quic_hold_timeout: QUIC_INITIAL_HOLD_TIMEOUT,
                 desync_sent: AtomicBool::new(false),
                 replied: AtomicBool::new(false),
                 timeout_recorded: AtomicBool::new(false),
+                counted_dpi: AtomicBool::new(false),
+                counted_foreign: AtomicBool::new(false),
+                counted_quic_rejected: AtomicBool::new(false),
                 hold_deadline: std::sync::Mutex::new(None),
                 fallback_init_lock: AsyncMutex::new(()),
                 fallback_stream: std::sync::Mutex::new(FallbackSlot::Uninit),
                 fallback_udp_sock: std::sync::Mutex::new(FallbackSlot::Uninit),
+                fallback_udp_dev_idx: std::sync::Mutex::new(None),
                 fallback_ready: tokio::sync::Notify::new(),
             }),
             flush_task: std::sync::Mutex::new(None),
@@ -3920,17 +5215,22 @@ mod tests {
                     tag: "partial-fb".to_string(),
                     registry,
                 }),
-                foreign_interface: None,
+                foreign_pool: None,
+                stats: Arc::clone(&ob.stats),
                 routing_mark: None,
                 quic_reply_timeout: Duration::from_secs(2),
                 quic_hold_timeout: Duration::from_millis(50),
                 desync_sent: AtomicBool::new(false),
                 replied: AtomicBool::new(false),
                 timeout_recorded: AtomicBool::new(false),
+                counted_dpi: AtomicBool::new(false),
+                counted_foreign: AtomicBool::new(false),
+                counted_quic_rejected: AtomicBool::new(false),
                 hold_deadline: std::sync::Mutex::new(None),
                 fallback_init_lock: AsyncMutex::new(()),
                 fallback_stream: std::sync::Mutex::new(FallbackSlot::Uninit),
                 fallback_udp_sock: std::sync::Mutex::new(FallbackSlot::Uninit),
+                fallback_udp_dev_idx: std::sync::Mutex::new(None),
                 fallback_ready: tokio::sync::Notify::new(),
             }),
             flush_task: std::sync::Mutex::new(None),
@@ -3982,5 +5282,497 @@ mod tests {
                 .is_err(),
             "primary_send must not duplicate dg0 after partial fallback send"
         );
+    }
+
+    #[test]
+    fn raw_capable_outbound_initializes_pinned_raw_presets_and_adaptive_catalog() {
+        // Pinned raw presets (`zapret-2`, `hostfakesplit`, `zapret-63` autottl) must initialize
+        // cleanly when `raw_capable = true`, keep `require_non_raw == false`, and retain raw profiles.
+        for preset in [
+            "zapret-2",
+            "zapret-22",
+            "zapret-63",
+            "hostfakesplit",
+            "disorder",
+        ] {
+            let ob = OutboundConfig {
+                outbound_type: "desync".to_string(),
+                tag: format!("ds-{preset}"),
+                preset: Some(preset.to_string()),
+                ..Default::default()
+            };
+            let raw_ob = DesyncOutbound::from_config_with_fallback_and_raw_cap(
+                &ob,
+                DialOptions::default(),
+                None,
+                true,
+            )
+            .unwrap_or_else(|e| panic!("raw_capable=true failed for pinned {preset}: {e:#}"));
+            assert!(
+                !raw_ob.tcp_cache.config().require_non_raw,
+                "raw_capable=true must clear cache require_non_raw for {preset}"
+            );
+            let prof = raw_ob
+                .tcp_cache
+                .catalog()
+                .get(preset)
+                .expect("pinned preset in catalog");
+            assert!(
+                prof.requires_raw(),
+                "pinned {preset} must remain raw when raw_capable=true"
+            );
+
+            // When raw_capable = false, the same pinned preset safely projects to socket-safe split.
+            let safe_ob = DesyncOutbound::from_config_with_fallback_and_raw_cap(
+                &ob,
+                DialOptions::default(),
+                None,
+                false,
+            )
+            .unwrap_or_else(|e| panic!("raw_capable=false failed for pinned {preset}: {e:#}"));
+            assert!(safe_ob.tcp_cache.config().require_non_raw);
+            let safe_prof = safe_ob
+                .tcp_cache
+                .catalog()
+                .get(preset)
+                .expect("projected preset");
+            assert!(!safe_prof.requires_raw());
+        }
+
+        // Adaptive (`preset: "auto"`) with `raw_capable = true` must expose raw Zapret2 profiles
+        // in candidate selection; with `raw_capable = false` it must expose only socket-safe profiles.
+        let auto_ob = OutboundConfig {
+            outbound_type: "desync".to_string(),
+            tag: "ds-auto".to_string(),
+            preset: Some("auto".to_string()),
+            ..Default::default()
+        };
+        let raw_auto = DesyncOutbound::from_config_with_fallback_and_raw_cap(
+            &auto_ob,
+            DialOptions::default(),
+            None,
+            true,
+        )
+        .expect("raw_capable=true auto");
+        assert!(!raw_auto.tcp_cache.config().require_non_raw);
+        let raw_plan = raw_auto
+            .tcp_cache
+            .select_candidates(&TargetHint::host("discord.com", 443));
+        assert!(
+            raw_plan.candidates.iter().any(|c| c == "zapret-2"),
+            "raw_capable=true adaptive candidates must include zapret-2, got: {:?}",
+            raw_plan.candidates
+        );
+
+        let safe_auto = DesyncOutbound::from_config_with_fallback_and_raw_cap(
+            &auto_ob,
+            DialOptions::default(),
+            None,
+            false,
+        )
+        .expect("raw_capable=false auto");
+        assert!(safe_auto.tcp_cache.config().require_non_raw);
+        let safe_plan = safe_auto
+            .tcp_cache
+            .select_candidates(&TargetHint::host("discord.com", 443));
+        assert!(
+            safe_plan.candidates.iter().all(|c| !safe_auto
+                .tcp_cache
+                .catalog()
+                .get(c)
+                .unwrap()
+                .requires_raw()),
+            "raw_capable=false adaptive candidates must all be socket-safe"
+        );
+    }
+
+    #[test]
+    fn multi_foreign_interface_validation_and_pool_failover_order() {
+        let ob = OutboundConfig {
+            outbound_type: "desync".to_string(),
+            tag: "dpi-multi".to_string(),
+            preset: Some("auto".to_string()),
+            foreign_interface: Some("nwg3, nwg2, nwg3, nwg1".to_string()),
+            ..Default::default()
+        };
+        let resolved = resolve_desync_options(&ob).unwrap();
+        assert_eq!(resolved.foreign_interfaces, vec!["nwg3", "nwg2", "nwg1"]);
+        assert_eq!(
+            resolved.foreign_interface.as_deref(),
+            Some("nwg3,nwg2,nwg1")
+        );
+
+        let too_many = OutboundConfig {
+            outbound_type: "desync".to_string(),
+            tag: "dpi-too-many".to_string(),
+            preset: Some("auto".to_string()),
+            foreign_interface: Some("nwg1,nwg2,nwg3,nwg4,nwg5".to_string()),
+            ..Default::default()
+        };
+        assert!(resolve_desync_options(&too_many).is_err());
+
+        let empty_tok = OutboundConfig {
+            outbound_type: "desync".to_string(),
+            tag: "dpi-empty-tok".to_string(),
+            preset: Some("auto".to_string()),
+            foreign_interface: Some("nwg1,".to_string()),
+            ..Default::default()
+        };
+        assert!(resolve_desync_options(&empty_tok).is_err());
+
+        let pool = ForeignIfacePool::new(
+            &["nwg3".to_string(), "nwg2".to_string(), "nwg1".to_string()],
+            None,
+            Duration::from_secs(2),
+        );
+        assert_eq!(pool.ordered_indices(), vec![0, 1, 2]);
+        // Soft fail on nwg3 puts it into cooldown behind healthy nwg2 & nwg1
+        pool.record_fail(0, false);
+        assert_eq!(pool.ordered_indices(), vec![1, 2, 0]);
+        // Hard down on nwg2 places it behind cooled-down nwg3
+        pool.record_fail(1, true);
+        assert_eq!(pool.ordered_indices(), vec![2, 0, 1]);
+        // Success on nwg1 sets active_foreign = nwg1 and increments ok counter
+        pool.record_ok(2);
+        let (active, devs) = pool.snapshot_devs();
+        assert_eq!(active, "nwg1");
+        assert_eq!(devs.len(), 3);
+        assert_eq!(devs[0]["dev"], "nwg3");
+        assert_eq!(devs[0]["fail"], 1);
+        assert!(devs[0]["cooldown_ms"].as_u64().unwrap() > 0);
+        assert_eq!(devs[1]["up"], false);
+        assert_eq!(devs[2]["ok"], 1);
+    }
+
+    #[test]
+    fn persistence_roundtrip_and_rich_diagnostics_schema() {
+        let dir = std::env::temp_dir().join(format!(
+            "awgm-desync-persist-test-{}-{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cache_path = dir.join("dpi-persist.json");
+        let _ = std::fs::remove_file(&cache_path);
+
+        let ob_cfg = OutboundConfig {
+            outbound_type: "desync".to_string(),
+            tag: "dpi-persist".to_string(),
+            preset: Some("auto".to_string()),
+            foreign_interface: Some("nwg3,nwg2".to_string()),
+            adaptive: Some(DesyncAdaptiveConfig {
+                cache_file: Some(cache_path.display().to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let ob1 = DesyncOutbound::from_config_with_fallback_and_raw_cap(
+            &ob_cfg,
+            DialOptions::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        let winner_id = ob1.tcp_cache.catalog().profiles()[0].id.clone();
+        ob1.tcp_cache.record_success(
+            &TargetHint::host("discord.com", 443),
+            &winner_id,
+            Duration::from_millis(42),
+        );
+        ob1.stats.ru_dpi.fetch_add(3, Ordering::Relaxed);
+        ob1.stats.foreign_tcp.fetch_add(2, Ordering::Relaxed);
+        ob1.stats.foreign_udp.fetch_add(1, Ordering::Relaxed);
+        ob1.stats.quic_rejected.fetch_add(4, Ordering::Relaxed);
+        ob1.flush_desync_cache();
+        assert!(
+            cache_path.is_file(),
+            "persistence file must be written on flush"
+        );
+
+        let diag1 = ob1.desync_status().unwrap();
+        assert_eq!(diag1["partition"], "dpi-persist");
+        assert!(diag1["entry_count"].as_u64().unwrap() >= 1);
+        assert_eq!(diag1["current"], winner_id);
+        assert_eq!(diag1["via_desync"], 3);
+        assert_eq!(diag1["via_fallback"], 3);
+        assert_eq!(diag1["quic_rejected"], 4);
+        assert_eq!(diag1["hybrid"]["ru_dpi"], 3);
+        assert_eq!(diag1["hybrid"]["foreign_tcp"], 2);
+        assert_eq!(diag1["hybrid"]["foreign_udp"], 1);
+        assert_eq!(diag1["hybrid"]["foreign_devs"].as_array().unwrap().len(), 2);
+        assert!(diag1["persistence"]["saved_at"].is_string());
+        let entries = diag1["entries"].as_object().unwrap();
+        assert!(
+            entries
+                .keys()
+                .any(|k| k.starts_with("discord.com:443|route:")),
+            "expected discord.com:443 entry, got: {:?}",
+            entries.keys().collect::<Vec<_>>()
+        );
+
+        // Reload into a fresh DesyncOutbound: learned TCP entry must survive restart
+        let ob2 = DesyncOutbound::from_config_with_fallback_and_raw_cap(
+            &ob_cfg,
+            DialOptions::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        let diag2 = ob2.desync_status().unwrap();
+        assert!(
+            diag2["persistence"]["loaded_tcp"].as_u64().unwrap() >= 1,
+            "fresh DesyncOutbound must restore persisted TCP entries: {diag2}"
+        );
+        assert!(diag2["entry_count"].as_u64().unwrap() >= 1);
+
+        // Clear must wipe memory AND persisted snapshot so subsequent reload starts empty
+        ob2.clear_desync_cache().unwrap();
+        let ob3 = DesyncOutbound::from_config_with_fallback_and_raw_cap(
+            &ob_cfg,
+            DialOptions::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        let diag3 = ob3.desync_status().unwrap();
+        assert_eq!(diag3["persistence"]["loaded_tcp"], 0);
+        assert_eq!(diag3["entry_count"], 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistence_survives_wan_flap_route_gen_and_rejects_expired_and_traversal() {
+        // M2: setting adaptive.cache_file = "off" alone must NOT silently flip non-adaptive into adaptive.
+        let non_adaptive_cfg = OutboundConfig {
+            outbound_type: "desync".to_string(),
+            tag: "dpi-pinned".to_string(),
+            split_pos: Some("midsld".to_string()),
+            adaptive: Some(DesyncAdaptiveConfig {
+                cache_file: Some("off".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let resolved_pinned = resolve_desync_options(&non_adaptive_cfg).unwrap();
+        assert!(
+            !resolved_pinned.adaptive,
+            "cache_file=off must not activate adaptive mode"
+        );
+
+        // H2 + L2: relative, traversal, and '.'/'/.' cache_file paths must be rejected.
+        for bad_path in [
+            "/tmp/../etc/desync.json",
+            "/tmp/.",
+            "/tmp/./desync.json",
+            "relative/desync.json",
+        ] {
+            let bad_cfg = OutboundConfig {
+                outbound_type: "desync".to_string(),
+                tag: "dpi-bad".to_string(),
+                preset: Some("auto".to_string()),
+                adaptive: Some(DesyncAdaptiveConfig {
+                    cache_file: Some(bad_path.to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                resolve_desync_options(&bad_cfg).is_err(),
+                "expected bad path '{bad_path}' to be rejected"
+            );
+        }
+
+        // H4 + M3: entries learned AFTER >=10 WAN flaps on a long 36-char UUID network_id must
+        // export ONLY active-generation entries, remap cleanly on restart, reject expired TTL,
+        // and refuse to import entries belonging to a different network_id.
+        let dir = std::env::temp_dir().join(format!(
+            "awgm-desync-flap-test-{}-{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cache_path = dir.join("dpi-flap.json");
+        let _ = std::fs::remove_file(&cache_path);
+        let long_net = "12345678-1234-5678-9abc-def012345678";
+
+        let ob_cfg = OutboundConfig {
+            outbound_type: "desync".to_string(),
+            tag: "dpi-flap".to_string(),
+            preset: Some("auto".to_string()),
+            adaptive: Some(DesyncAdaptiveConfig {
+                network_id: Some(long_net.to_string()),
+                cache_file: Some(cache_path.display().to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let ob1 = DesyncOutbound::from_config_with_fallback_and_raw_cap(
+            &ob_cfg,
+            DialOptions::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        let winner0 = ob1.tcp_cache.catalog().profiles()[0].id.clone();
+        let winner1 = ob1.tcp_cache.catalog().profiles()[1].id.clone();
+        // Record entry on gen 0, then trigger 12 WAN flaps (gen 12) and record new winner on gen 12.
+        ob1.tcp_cache.record_success(
+            &TargetHint::host("stale.example", 443),
+            &winner0,
+            Duration::from_millis(20),
+        );
+        for _ in 0..12 {
+            ob1.on_network_change();
+        }
+        ob1.tcp_cache.record_success(
+            &TargetHint::host("fresh.example", 443),
+            &winner1,
+            Duration::from_millis(25),
+        );
+        // M3: export_json_bounded must filter out pre-flap gen 0 entries before writing to disk.
+        let exported = ob1.tcp_cache.export_json_bounded(64).unwrap();
+        assert!(
+            exported.contains("fresh.example:443") && !exported.contains("stale.example:443"),
+            "export_json_bounded must drop stale pre-flap entries: {exported}"
+        );
+        // L3: detailed_snapshot(0) must return 0 entries with entries_truncated == true.
+        let zero_snap = ob1.tcp_cache.detailed_snapshot(0);
+        assert_eq!(zero_snap.entries.len(), 0);
+        assert!(zero_snap.entries_truncated);
+        assert!(zero_snap.entry_count >= 1);
+
+        ob1.flush_desync_cache();
+
+        // Reload into fresh outbound (starts at g0-<net>): fresh.example must match & stale skipped!
+        let ob2 = DesyncOutbound::from_config_with_fallback_and_raw_cap(
+            &ob_cfg,
+            DialOptions::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        let plan = ob2
+            .tcp_cache
+            .select_candidates(&TargetHint::host("fresh.example", 443));
+        assert_eq!(
+            plan.candidates.first().map(String::as_str),
+            Some(winner1.as_str())
+        );
+        let detail = ob2.tcp_cache.detailed_snapshot(64);
+        assert!(
+            detail
+                .entries
+                .iter()
+                .any(|e| e.key.contains("fresh.example:443")),
+            "expected remapped fresh.example entry: {:?}",
+            detail.entries
+        );
+        assert!(
+            !detail
+                .entries
+                .iter()
+                .any(|e| e.key.contains("stale.example:443")),
+            "stale pre-flap entry must be skipped on restore"
+        );
+
+        // M3: different network_id sharing the same cache_file must import 0 entries (not pollute LRU).
+        let other_net_cfg = OutboundConfig {
+            outbound_type: "desync".to_string(),
+            tag: "dpi-other".to_string(),
+            preset: Some("auto".to_string()),
+            adaptive: Some(DesyncAdaptiveConfig {
+                network_id: Some("other-isp-network".to_string()),
+                cache_file: Some(cache_path.display().to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let ob_other = DesyncOutbound::from_config_with_fallback_and_raw_cap(
+            &other_net_cfg,
+            DialOptions::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            ob_other.tcp_cache.detailed_snapshot(64).entry_count,
+            0,
+            "mismatched network_id must not import foreign route entries"
+        );
+
+        // L3: expired `updated_unix_secs` must be rejected on reload.
+        let mut env: PersistedDesyncEnvelope =
+            serde_json::from_str(&std::fs::read_to_string(&cache_path).unwrap()).unwrap();
+        let mut tcp_val: serde_json::Value =
+            serde_json::from_str(env.tcp.as_deref().unwrap()).unwrap();
+        let mut mutated = 0usize;
+        for entry in tcp_val["entries"].as_array_mut().unwrap() {
+            entry["updated_unix_secs"] = serde_json::json!(1_000_000_000u64);
+            mutated += 1;
+        }
+        assert!(mutated >= 1, "expected at least one TCP entry to expire");
+        env.tcp = Some(serde_json::to_string(&tcp_val).unwrap());
+        std::fs::write(&cache_path, serde_json::to_string(&env).unwrap()).unwrap();
+        let ob_expired = DesyncOutbound::from_config_with_fallback_and_raw_cap(
+            &ob_cfg,
+            DialOptions::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            ob_expired.tcp_cache.detailed_snapshot(64).entry_count,
+            0,
+            "expired updated_unix_secs entries must be rejected on reload"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn foreign_iface_pool_fair_budget_and_route_token_invariance() {
+        // M3: format_route_token stays <= 40 chars and invariant across g0..g999 for 36-char UUIDs.
+        let uuid = "12345678-1234-5678-9abc-def012345678";
+        let t0 = format_route_token(uuid, 0);
+        let t12 = format_route_token(uuid, 12);
+        let t999 = format_route_token(uuid, 999);
+        assert!(t0.len() <= 40 && t12.len() <= 40 && t999.len() <= 40);
+        assert_eq!(
+            t0.split_once('-').unwrap().1,
+            t12.split_once('-').unwrap().1
+        );
+        assert_eq!(
+            t0.split_once('-').unwrap().1,
+            t999.split_once('-').unwrap().1
+        );
+
+        // M1 + M2: connect_fallback_tracked tries every slot and returns payload_sent=false on connect error.
+        let pool = ForeignIfacePool::new(
+            &["awgm_no_dev_0".to_string(), "awgm_no_dev_1".to_string()],
+            None,
+            Duration::from_secs(1),
+        );
+        let dst: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let res = pool
+            .connect_fallback_tracked(
+                dst,
+                b"POST /api HTTP/1.1\r\n\r\n",
+                Duration::from_millis(400),
+            )
+            .await;
+        let Err((_, payload_sent)) = res else {
+            panic!("non-existent devices must fail");
+        };
+        assert!(
+            !payload_sent,
+            "connect failure before write must report payload_sent=false"
+        );
+        let (_, devs) = pool.snapshot_devs();
+        assert_eq!(devs.len(), 2);
+        assert_eq!(devs[0]["fail"].as_u64(), Some(1));
+        assert_eq!(devs[1]["fail"].as_u64(), Some(1));
     }
 }

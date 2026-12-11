@@ -45,10 +45,19 @@ const TUN_CHAN_CHUNK_BYTES: usize = 32 * 1024;
 const TUN_CHAN_SLOTS: usize = 16;
 #[cfg(all(target_os = "linux", not(target_pointer_width = "64")))]
 const TUN_CHAN_SLOTS: usize = 8;
+// Per-flow smoltcp buffers are allocated eagerly, so the worst case is
+// `MAX_TUN_TCP_FLOWS * (RX + TX)`: ~192 MiB on 64-bit, ~96 MiB on 32-bit MIPS.
+// RX (client upload) is smaller than TX (download to client) since LAN RTT is tiny.
 #[cfg(target_pointer_width = "64")]
-const TUN_TCP_BUF_BYTES: usize = 256 * 1024;
+const TUN_TCP_RX_BUF_BYTES: usize = 64 * 1024;
+#[cfg(target_pointer_width = "64")]
+const TUN_TCP_TX_BUF_BYTES: usize = 128 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
-const TUN_TCP_BUF_BYTES: usize = 128 * 1024;
+const TUN_TCP_RX_BUF_BYTES: usize = 32 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const TUN_TCP_TX_BUF_BYTES: usize = 64 * 1024;
+/// Upper bound on establishing an upstream UDP session (blackholed servers must not pin flows).
+const TUN_UDP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Cross-architecture `TUNSETIFF` ioctl constant (`_IOW('T', 202, int)`):
 /// MIPS uses `_IOC_WRITE = 0x8000_0000`, while x86_64/aarch64 use `0x4000_0000`.
@@ -68,6 +77,33 @@ const IFF_NO_PI: libc::c_short = 0x1000;
 /// Default interface name for `sing-box` `"type": "tun"` inbounds when `interface_name` is omitted.
 pub const DEFAULT_TUN_INTERFACE_NAME: &str = "awgm0";
 
+fn parse_tun_udp_timeout(raw: Option<&str>) -> Duration {
+    const DEFAULT_TUN_UDP_IDLE: Duration = Duration::from_secs(60);
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_TUN_UDP_IDLE;
+    };
+    let parsed = if let Some(v) = s.strip_suffix("ms") {
+        v.trim().parse::<u64>().ok().map(Duration::from_millis)
+    } else if let Some(v) = s.strip_suffix('s') {
+        v.trim().parse::<u64>().ok().map(Duration::from_secs)
+    } else if let Some(v) = s.strip_suffix('m') {
+        v.trim()
+            .parse::<u64>()
+            .ok()
+            .map(|m| Duration::from_secs(m.saturating_mul(60)))
+    } else if let Some(v) = s.strip_suffix('h') {
+        v.trim()
+            .parse::<u64>()
+            .ok()
+            .map(|h| Duration::from_secs(h.saturating_mul(3600)))
+    } else {
+        s.parse::<u64>().ok().map(Duration::from_secs)
+    };
+    parsed
+        .unwrap_or(DEFAULT_TUN_UDP_IDLE)
+        .clamp(Duration::from_secs(10), Duration::from_secs(1800))
+}
+
 /// Launches a single `sing-box` `"type": "tun"` inbound.
 pub async fn run_tun_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> Result<()> {
     let iface_name = cfg
@@ -76,6 +112,7 @@ pub async fn run_tun_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> Res
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_TUN_INTERFACE_NAME.to_string());
     let mtu = cfg.mtu.unwrap_or(1400).clamp(576, 9000) as usize;
+    let udp_idle_timeout = parse_tun_udp_timeout(cfg.udp_timeout.as_deref());
     let mut addrs = cfg.address.0.clone();
     if addrs.is_empty() {
         addrs.extend(cfg.inet4_address.0.clone());
@@ -89,6 +126,7 @@ pub async fn run_tun_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> Res
         cfg.external_configuration,
         cfg.sniff,
         cfg.sniff_override_destination,
+        udp_idle_timeout,
         None,
         rt,
         None,
@@ -145,6 +183,7 @@ pub async fn run_tun_channel_with_ready(
         false,
         true,
         false,
+        Duration::from_secs(60),
         forced_outbound,
         rt,
         emit_firc,
@@ -171,6 +210,7 @@ async fn run_tun_loop(
     _external_configuration: bool,
     _sniff: bool,
     _sniff_override: bool,
+    _udp_idle_timeout: Duration,
     _forced_outbound: Option<String>,
     _rt: Arc<InboundRuntime>,
     _emit_firc: Option<FircEventSink>,
@@ -193,6 +233,7 @@ async fn run_tun_loop(
     external_configuration: bool,
     sniff: bool,
     sniff_override: bool,
+    udp_idle_timeout: Duration,
     forced_outbound: Option<String>,
     rt: Arc<InboundRuntime>,
     emit_firc: Option<FircEventSink>,
@@ -294,6 +335,7 @@ async fn run_tun_loop(
 
         let mut any_tcp_activity = false;
         let mut dead_flows = Vec::new();
+        let loop_now = Instant::now();
         for (key, flow) in tcp_flows.iter_mut() {
             let sock = sockets.get_mut::<tcp::Socket>(flow.handle);
 
@@ -391,12 +433,38 @@ async fn run_tun_loop(
             // `pending_down` have been drained into smoltcp (`is_closed()` alone is true
             // while buffered chunks remain in the channel!). Check both CloseWait and
             // Established so relay-initiated shutdowns also close cleanly once drained.
-            if matches!(sock.state(), TcpState::CloseWait | TcpState::Established)
-                && flow.pending_down_pos >= flow.pending_down.len()
+            if matches!(
+                sock.state(),
+                TcpState::CloseWait | TcpState::Established | TcpState::SynReceived
+            ) && flow.pending_down_pos >= flow.pending_down.len()
                 && (flow.down_eof || (flow.from_relay.is_closed() && flow.from_relay.is_empty()))
             {
-                sock.close();
+                if sock.state() == TcpState::SynReceived
+                    && flow.to_relay.as_ref().is_none_or(|tx| tx.is_closed())
+                {
+                    sock.abort();
+                } else {
+                    sock.close();
+                }
                 any_tcp_activity = true;
+            }
+            // Abort orphaned SynReceived (uncompleted handshake) or FIN_WAIT_2/Closing/LastAck
+            // sockets that smoltcp does not time out on its own, preventing slow fd/RAM leaks.
+            match sock.state() {
+                TcpState::SynReceived
+                    if loop_now.duration_since(flow.created_at) >= Duration::from_secs(15) =>
+                {
+                    sock.abort();
+                    any_tcp_activity = true;
+                }
+                TcpState::FinWait1 | TcpState::FinWait2 | TcpState::Closing | TcpState::LastAck => {
+                    let since = *flow.closing_since.get_or_insert(loop_now);
+                    if loop_now.duration_since(since) >= Duration::from_secs(30) {
+                        sock.abort();
+                        any_tcp_activity = true;
+                    }
+                }
+                _ => {}
             }
             if tcp_flow_is_dead(
                 sock,
@@ -442,9 +510,7 @@ async fn run_tun_loop(
             }
             // H1: Use `.elapsed()` instead of `Instant::now() - Duration` to prevent boot-time
             // underflow panics on Linux routers when `CLOCK_MONOTONIC` uptime < 60s.
-            udp_flows.retain(|_, v| {
-                !v.tx.is_closed() && v.last_active.elapsed() < Duration::from_secs(60)
-            });
+            udp_flows.retain(|_, v| !v.tx.is_closed());
             l3_mgr.prune_expired(Instant::now());
             last_firc_report = Instant::now();
         }
@@ -486,9 +552,12 @@ async fn run_tun_loop(
                 l3_mgr.handle_open_result(leaf_tag, open_res, async_fd.as_raw_fd(), &tx_bytes);
                 l3_mgr.drain_ready(async_fd.as_raw_fd(), &tx_bytes);
             }
-            Some((leaf_tag, pkt)) = l3_mgr.in_rx.recv() => {
-                l3_mgr.handle_inbound_packet(&leaf_tag, pkt, async_fd.as_raw_fd(), &rx_bytes);
-                l3_mgr.drain_inbound(async_fd.as_raw_fd(), &rx_bytes, 127);
+            Some((leaf_tag, pkts)) = l3_mgr.in_rx.recv() => {
+                let first_n = pkts.len();
+                l3_mgr.handle_inbound_batch(&leaf_tag, pkts, async_fd.as_raw_fd(), &rx_bytes);
+                if first_n < 128 {
+                    l3_mgr.drain_inbound(async_fd.as_raw_fd(), &rx_bytes, 128 - first_n);
+                }
             }
             Some(udp_reply) = udp_rx_pkt.recv() => {
                 rx_bytes.fetch_add(udp_reply.len() as u64, Ordering::Relaxed);
@@ -501,17 +570,20 @@ async fn run_tun_loop(
             }
             readable = async_fd.readable() => {
                 let mut guard = readable?;
+                let batch_now = Instant::now();
                 for _ in 0..128 {
                     match read_fd_nonblock(async_fd.as_raw_fd(), &mut pkt_buf) {
                         Ok(n) if n >= 20 => {
                             let pkt = &pkt_buf[..n];
                             handle_incoming_ip_packet(
                                 pkt,
+                                batch_now,
                                 async_fd.as_raw_fd(),
                                 mtu,
                                 &tag,
                                 sniff,
                                 sniff_override,
+                                udp_idle_timeout,
                                 forced_outbound.as_deref(),
                                 &rt,
                                 start_instant,
@@ -552,6 +624,8 @@ struct TcpFlowEntry {
     pending_down: Vec<u8>,
     pending_down_pos: usize,
     down_eof: bool,
+    created_at: Instant,
+    closing_since: Option<Instant>,
 }
 
 struct UdpFlowEntry {
@@ -591,6 +665,10 @@ const L3_ATTACH_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 const L3_ATTACHMENT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 #[cfg(target_os = "linux")]
 const L3_PRUNE_MIN_INTERVAL: Duration = Duration::from_secs(1);
+#[cfg(target_os = "linux")]
+const L3_INBOUND_BATCH_SIZE: usize = 32;
+#[cfg(target_os = "linux")]
+const L3_INBOUND_CHANNEL_SLOTS: usize = 32;
 
 /// Manages direct L3-bypass attachments (`TUN -> WG / AWG 3.1 / MASQUE`) inside `run_tun_loop`
 /// with zero lock contention on the packet hot path, automatic L4 fallback on attach failure or
@@ -601,8 +679,8 @@ struct L3BypassManager {
     pending: HashMap<Arc<str>, VecDeque<Vec<u8>>>,
     failed_until: HashMap<Arc<str>, Instant>,
     pinned_flows: HashMap<(u8, FlowKey), L3PinnedFlow>,
-    in_tx: mpsc::Sender<(Arc<str>, Vec<u8>)>,
-    in_rx: mpsc::Receiver<(Arc<str>, Vec<u8>)>,
+    in_tx: mpsc::Sender<(Arc<str>, Vec<Vec<u8>>)>,
+    in_rx: mpsc::Receiver<(Arc<str>, Vec<Vec<u8>>)>,
     ready_tx: mpsc::Sender<(Arc<str>, Result<L3Channel>)>,
     ready_rx: mpsc::Receiver<(Arc<str>, Result<L3Channel>)>,
     open_tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -621,7 +699,7 @@ impl Drop for L3BypassManager {
 #[cfg(target_os = "linux")]
 impl L3BypassManager {
     fn new() -> Self {
-        let (in_tx, in_rx) = mpsc::channel(1024);
+        let (in_tx, in_rx) = mpsc::channel(L3_INBOUND_CHANNEL_SLOTS);
         let (ready_tx, ready_rx) = mpsc::channel(16);
         Self {
             attached: HashMap::new(),
@@ -758,8 +836,17 @@ impl L3BypassManager {
                 let in_tx = self.in_tx.clone();
                 let pump_tag = Arc::clone(&leaf_tag);
                 let pump = tokio::spawn(async move {
-                    while let Some(pkt) = rx.recv().await {
-                        if in_tx.send((Arc::clone(&pump_tag), pkt)).await.is_err() {
+                    let mut batch = Vec::with_capacity(L3_INBOUND_BATCH_SIZE);
+                    while rx.recv_many(&mut batch, L3_INBOUND_BATCH_SIZE).await > 0 {
+                        let send_batch = std::mem::replace(
+                            &mut batch,
+                            Vec::with_capacity(L3_INBOUND_BATCH_SIZE),
+                        );
+                        if in_tx
+                            .send((Arc::clone(&pump_tag), send_batch))
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -800,44 +887,55 @@ impl L3BypassManager {
     }
 
     fn drain_inbound(&mut self, tun_fd: libc::c_int, rx_bytes: &Arc<AtomicU64>, limit: usize) {
-        for _ in 0..limit {
-            let Ok((leaf_tag, pkt)) = self.in_rx.try_recv() else {
+        let mut processed = 0usize;
+        while processed < limit {
+            let Ok((leaf_tag, pkts)) = self.in_rx.try_recv() else {
                 break;
             };
-            self.handle_inbound_packet(&leaf_tag, pkt, tun_fd, rx_bytes);
+            processed += pkts.len();
+            self.handle_inbound_batch(&leaf_tag, pkts, tun_fd, rx_bytes);
         }
     }
 
-    fn handle_inbound_packet(
+    fn handle_inbound_batch(
         &mut self,
         leaf_tag: &str,
-        mut pkt: Vec<u8>,
+        pkts: Vec<Vec<u8>>,
         tun_fd: libc::c_int,
         rx_bytes: &Arc<AtomicU64>,
     ) {
+        let Some(att) = self.attached.get_mut(leaf_tag) else {
+            return;
+        };
         let now = Instant::now();
-        let translated = {
-            let Some(att) = self.attached.get_mut(leaf_tag) else {
-                return;
-            };
+        let mut batch_bytes = 0u64;
+        for mut pkt in pkts {
             if att.nat.translate_inbound(&mut pkt, now) {
                 att.last_active = now;
-                true
-            } else {
-                false
+                Self::sync_inbound_pin_map(&mut self.pinned_flows, leaf_tag, &pkt, now);
+                batch_bytes += pkt.len() as u64;
+                let _ = write_fd_nonblock(tun_fd, &pkt);
             }
-        };
-        if translated {
-            self.sync_inbound_pin(leaf_tag, &pkt, now);
-            rx_bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
-            let _ = write_fd_nonblock(tun_fd, &pkt);
         }
+        if batch_bytes > 0 {
+            rx_bytes.fetch_add(batch_bytes, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    fn sync_inbound_pin(&mut self, leaf_tag: &str, pkt: &[u8], now: Instant) {
+        Self::sync_inbound_pin_map(&mut self.pinned_flows, leaf_tag, pkt, now);
     }
 
     /// Keeps `pinned_flows` synchronized with inbound translated TCP/UDP packets:
     /// refreshes `last_active` (preventing UDP split-brain on >60s inbound-active streams)
     /// and marks TCP `closing = true` on remote FIN/RST so stale pins expire in 15s.
-    fn sync_inbound_pin(&mut self, leaf_tag: &str, pkt: &[u8], now: Instant) {
+    fn sync_inbound_pin_map(
+        pinned_flows: &mut HashMap<(u8, FlowKey), L3PinnedFlow>,
+        leaf_tag: &str,
+        pkt: &[u8],
+        now: Instant,
+    ) {
         let Some(parsed) = parse_ip_packet(pkt) else {
             return;
         };
@@ -859,7 +957,7 @@ impl L3BypassManager {
             src: SocketAddr::new(parsed.dst_ip, client_port),
             dst: SocketAddr::new(parsed.src_ip, remote_port),
         };
-        if let Some(pinned) = self.pinned_flows.get_mut(&(parsed.proto, key))
+        if let Some(pinned) = pinned_flows.get_mut(&(parsed.proto, key))
             && pinned.leaf_tag.as_ref() == leaf_tag
         {
             pinned.last_active = now;
@@ -1112,7 +1210,10 @@ fn select_l3_bypass_leaf(
         if dec.action != RouteAction::Route {
             return None;
         }
-        if network == Network::Tcp && sniff && (sniff_override || dec.needs_sniff) {
+        let rule_sniff = rt.router.sniff_config(tag, Network::Tcp);
+        let effective_sniff = sniff || rule_sniff.is_some();
+        let effective_override = rule_sniff.and_then(|(_, ov)| ov).unwrap_or(sniff_override);
+        if network == Network::Tcp && effective_sniff && (effective_override || dec.needs_sniff) {
             return None;
         }
         dec.outbound
@@ -1125,11 +1226,13 @@ fn select_l3_bypass_leaf(
 #[allow(clippy::too_many_arguments)]
 fn handle_incoming_ip_packet(
     pkt: &[u8],
+    now: Instant,
     tun_fd: libc::c_int,
     mtu: usize,
     tag: &str,
     sniff: bool,
     sniff_override: bool,
+    udp_idle_timeout: Duration,
     forced_outbound: Option<&str>,
     rt: &Arc<InboundRuntime>,
     start_instant: Instant,
@@ -1151,7 +1254,6 @@ fn handle_incoming_ip_packet(
     let proto = parsed.proto;
     let src_ip = parsed.src_ip;
     let dst_ip = parsed.dst_ip;
-    let now = Instant::now();
 
     match proto {
         6 => {
@@ -1282,8 +1384,8 @@ fn handle_incoming_ip_packet(
                 if tcp_flows.len() >= MAX_TUN_TCP_FLOWS {
                     return;
                 }
-                let rx_buf = tcp::SocketBuffer::new(vec![0u8; TUN_TCP_BUF_BYTES]);
-                let tx_buf = tcp::SocketBuffer::new(vec![0u8; TUN_TCP_BUF_BYTES]);
+                let rx_buf = tcp::SocketBuffer::new(vec![0u8; TUN_TCP_RX_BUF_BYTES]);
+                let tx_buf = tcp::SocketBuffer::new(vec![0u8; TUN_TCP_TX_BUF_BYTES]);
                 let mut sock = tcp::Socket::new(rx_buf, tx_buf);
                 sock.set_timeout(Some(SmolDuration::from_secs(60)));
                 sock.set_keep_alive(Some(SmolDuration::from_secs(30)));
@@ -1320,6 +1422,8 @@ fn handle_incoming_ip_packet(
                         pending_down: Vec::new(),
                         pending_down_pos: 0,
                         down_eof: false,
+                        created_at: now,
+                        closing_since: None,
                     },
                 );
 
@@ -1461,11 +1565,19 @@ fn handle_incoming_ip_packet(
             // 4. L4 UDP relay (HijackDns, FakeIP, VLESS/Trojan/Hy2/TUIC/SS/Direct)
             tx_bytes.fetch_add(payload.len() as u64, Ordering::Relaxed);
             if udp_flows.len() >= MAX_TUN_UDP_FLOWS {
-                udp_flows.retain(|_, v| {
-                    !v.tx.is_closed() && v.last_active.elapsed() < Duration::from_secs(30)
-                });
+                // Live flows own their idle timeout (uplink OR downlink activity), so only
+                // reap finished ones here; downlink-only streams (IPTV/RTP/QUIC) stay alive.
+                udp_flows.retain(|_, v| !v.tx.is_closed());
                 if udp_flows.len() >= MAX_TUN_UDP_FLOWS {
-                    return;
+                    // Evict the least recently active flow (mirrors tproxy) so a busy table
+                    // never blackholes new flows such as hijacked DNS.
+                    if let Some(oldest) = udp_flows
+                        .iter()
+                        .min_by_key(|(_, v)| v.last_active)
+                        .map(|(k, _)| *k)
+                    {
+                        udp_flows.remove(&oldest);
+                    }
                 }
             }
 
@@ -1512,7 +1624,8 @@ fn handle_incoming_ip_packet(
                             while let Ok(Some(data)) =
                                 tokio::time::timeout(Duration::from_secs(10), rx.recv()).await
                             {
-                                if let Some(reply) = dns.handle_query(&data).await
+                                if let Some(reply) =
+                                    dns.handle_query_with_client(&data, Some(src_ip)).await
                                     && reply.len() <= max_udp_payload
                                     && let Some(ip_pkt) = build_ip_udp_packet(
                                         dst_ip, dst_port, src_ip, src_port, &reply,
@@ -1534,16 +1647,22 @@ fn handle_incoming_ip_packet(
                 let Some(ob) = rt_c.outbounds.get(&ob_tag) else {
                     return;
                 };
-                let Ok(pkt_stream) =
-                    awgm_proto::scope_client_ip(key.src.ip(), ob.dial_udp(&dial_target)).await
+                let Ok(Ok(pkt_stream)) = tokio::time::timeout(
+                    TUN_UDP_DIAL_TIMEOUT,
+                    awgm_proto::scope_client_ip(key.src.ip(), ob.dial_udp(&dial_target)),
+                )
+                .await
                 else {
                     return;
                 };
                 let pkt_arc = Arc::new(pkt_stream);
                 let pkt_rx = Arc::clone(&pkt_arc);
                 let expected_target = dial_target.clone();
+                let (down_act_tx, mut down_act_rx) = mpsc::channel::<()>(8);
                 let mut rx_task = tokio::spawn(async move {
-                    let mut rbuf = vec![0u8; 65_535];
+                    // One byte above the deliverable limit: oversized datagrams are detected
+                    // (rn > max_udp_payload) and dropped instead of costing 64 KiB per flow.
+                    let mut rbuf = vec![0u8; max_udp_payload + 1];
                     while let Ok((rn, from_addr)) = pkt_rx.recv_from(&mut rbuf).await {
                         // M8: Reject off-path spoofed UDP packets whose sender does not match the
                         // flow destination before forging `(dst_ip, dst_port)` into the TUN.
@@ -1564,6 +1683,7 @@ fn handle_incoming_ip_packet(
                         if !sender_ok || rn > max_udp_payload {
                             continue;
                         }
+                        let _ = down_act_tx.try_send(());
                         if let Some(ip_pkt) =
                             build_ip_udp_packet(dst_ip, dst_port, src_ip, src_port, &rbuf[..rn])
                             && reply_tx.send(ip_pkt).await.is_err()
@@ -1574,13 +1694,25 @@ fn handle_incoming_ip_packet(
                 });
                 // M3: Tear down immediately when either upstream RX terminates or TX fails so
                 // the TUN loop drops the dead flow and recreates it cleanly on next packet.
+                // The idle deadline is refreshed by traffic in EITHER direction.
+                let idle = udp_idle_timeout;
+                let deadline = tokio::time::sleep(idle);
+                tokio::pin!(deadline);
                 loop {
                     tokio::select! {
                         _ = &mut rx_task => break,
-                        res = tokio::time::timeout(Duration::from_secs(60), rx.recv()) => {
-                            let Ok(Some(data)) = res else {
+                        _ = &mut deadline => break,
+                        act = down_act_rx.recv() => {
+                            if act.is_none() {
+                                break;
+                            }
+                            deadline.as_mut().reset(tokio::time::Instant::now() + idle);
+                        }
+                        res = rx.recv() => {
+                            let Some(data) = res else {
                                 break;
                             };
+                            deadline.as_mut().reset(tokio::time::Instant::now() + idle);
                             if pkt_arc.send_to(&data, &dial_target).await.is_err() {
                                 break;
                             }
@@ -1767,6 +1899,14 @@ impl AsyncWrite for ChannelStream {
         this.reserve_fut = None;
         this.wake.notify_one();
         Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for ChannelStream {
+    fn drop(&mut self) {
+        self.tx = None;
+        self.reserve_fut = None;
+        self.wake.notify_one();
     }
 }
 
@@ -2936,6 +3076,8 @@ mod tests {
                 pending_down: Vec::new(),
                 pending_down_pos: 0,
                 down_eof: false,
+                created_at: Instant::now(),
+                closing_since: None,
             },
         );
         reap_dead_tcp_flows(&mut tcp_flows, &mut srv_sockets);
@@ -3067,6 +3209,8 @@ mod tests {
                 pending_down: Vec::new(),
                 pending_down_pos: 0,
                 down_eof: false,
+                created_at: Instant::now(),
+                closing_since: None,
             },
         );
         reap_dead_tcp_flows(&mut tcp_flows, &mut srv_sockets);
@@ -3141,6 +3285,8 @@ mod tests {
                 pending_down: Vec::new(),
                 pending_down_pos: 0,
                 down_eof: false,
+                created_at: Instant::now(),
+                closing_since: None,
             },
         );
         reap_dead_tcp_flows(&mut tcp_flows, &mut srv_sockets);

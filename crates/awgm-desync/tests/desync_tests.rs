@@ -3510,9 +3510,26 @@ async fn learner_dialer_r1_regressions_relay_workers_raw_filter_multirec_and_ide
             .unwrap(),
         );
 
-        let dialer = DesyncTcpDialer::new(
+        // Wrap direct connector with `supports_raw() == false` so raw-skipping assertion stays
+        // deterministic regardless of whether tests run as root or unprivileged user.
+        struct NonRawDirect(awgm_desync::TokioDirectTcpConnector);
+        impl awgm_desync::DirectTcpConnector for NonRawDirect {
+            fn connect<'a>(
+                &'a self,
+                dst: SocketAddr,
+                timeout: Duration,
+            ) -> awgm_desync::DirectConnectFuture<'a> {
+                self.0.connect(dst, timeout)
+            }
+            fn supports_raw(&self) -> bool {
+                false
+            }
+        }
+
+        let dialer = DesyncTcpDialer::with_direct_connector(
             cache.clone(),
             None,
+            Arc::new(NonRawDirect(awgm_desync::TokioDirectTcpConnector::default())),
             None,
             DesyncDialerConfig {
                 max_redials: 3,
@@ -3642,7 +3659,25 @@ async fn learner_dialer_r2_regressions_multirec_sni_raw_prober_backoff_changes_w
             },
         )
         .unwrap();
-        learner.start(Arc::new(TokioStrategyProber::default()));
+        struct NonRawProber(TokioStrategyProber);
+        impl awgm_desync::StrategyProber for NonRawProber {
+            fn supports_raw(&self) -> bool {
+                false
+            }
+            fn probe<'a>(
+                &'a self,
+                protocol: ProfileProtocol,
+                dst: SocketAddr,
+                target: &'a TargetHint,
+                profile: &'a awgm_desync::DesyncProfile,
+                probe_payload: Option<&'a [u8]>,
+                timeout: Duration,
+            ) -> awgm_desync::ProbeFuture<'a> {
+                self.0
+                    .probe(protocol, dst, target, profile, probe_payload, timeout)
+            }
+        }
+        learner.start(Arc::new(NonRawProber(TokioStrategyProber::default())));
 
         let target = TargetHint::host("rawfilter.example", addr.port());
         assert_eq!(
@@ -4445,5 +4480,402 @@ fn r4_h1_fallback_down_recovers_after_cooldown_route_change_and_clear() {
     assert!(
         learner.fallback_status().up,
         "clear() must immediately restore fallback health"
+    );
+}
+
+/* -------------------------------------------------------------------------- */
+/* 11. Raw TCP_REPAIR Parity: SYN-ACK Observer, Golden Zapret2 (1..45), TTL   */
+/* -------------------------------------------------------------------------- */
+
+fn build_test_ipv4_synack(
+    src_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    ttl: u8,
+    flags: u8,
+    ip_opt_words: u8,
+    peer_ts_val: Option<u32>,
+) -> Vec<u8> {
+    let ihl = 5u8 + ip_opt_words;
+    let ip_len = usize::from(ihl) * 4;
+    let mut tcp_opts = Vec::new();
+    if let Some(ts) = peer_ts_val {
+        tcp_opts.extend_from_slice(&[1, 1, 8, 10]); // NOP, NOP, TS kind=8 len=10
+        tcp_opts.extend_from_slice(&ts.to_be_bytes());
+        tcp_opts.extend_from_slice(&0u32.to_be_bytes());
+    }
+    let tcp_len = 20 + tcp_opts.len();
+    let total_len = (ip_len + tcp_len) as u16;
+
+    let mut pkt = vec![0u8; usize::from(total_len)];
+    pkt[0] = (4 << 4) | (ihl & 0x0f);
+    pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+    pkt[8] = ttl;
+    pkt[9] = 6; // IPPROTO_TCP
+    pkt[12..16].copy_from_slice(&src_ip);
+    pkt[16..20].copy_from_slice(&[192, 168, 90, 3]);
+
+    pkt[ip_len..ip_len + 2].copy_from_slice(&src_port.to_be_bytes());
+    pkt[ip_len + 2..ip_len + 4].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[ip_len + 12] = ((tcp_len / 4) as u8) << 4;
+    pkt[ip_len + 13] = flags;
+    pkt[ip_len + 20..ip_len + tcp_len].copy_from_slice(&tcp_opts);
+    pkt
+}
+
+#[test]
+fn synack_parser_extracts_ttl_and_timestamp_and_rejects_malformed() {
+    let ip = [162, 159, 135, 232];
+    let pkt = build_test_ipv4_synack(ip, 443, 51234, 57, 0x12, 0, Some(0x1122_3344));
+    assert_eq!(
+        awgm_desync::parse_ipv4_synack_packet(&pkt, ip, 443, 51234),
+        Some((57, Some(0x1122_3344)))
+    );
+
+    // Without TCP timestamp option
+    let pkt_nots = build_test_ipv4_synack(ip, 443, 51234, 118, 0x12, 0, None);
+    assert_eq!(
+        awgm_desync::parse_ipv4_synack_packet(&pkt_nots, ip, 443, 51234),
+        Some((118, None))
+    );
+
+    // With IPv4 options (IHL=6 -> 24-byte IP header)
+    let pkt_opts = build_test_ipv4_synack(ip, 443, 51234, 54, 0x12, 1, Some(0xAABB_CCDD));
+    assert_eq!(
+        awgm_desync::parse_ipv4_synack_packet(&pkt_opts, ip, 443, 51234),
+        Some((54, Some(0xAABB_CCDD)))
+    );
+
+    // Wrong source IP / source port / local port / flags / protocol / truncated
+    assert_eq!(
+        awgm_desync::parse_ipv4_synack_packet(&pkt, [1, 1, 1, 1], 443, 51234),
+        None
+    );
+    assert_eq!(
+        awgm_desync::parse_ipv4_synack_packet(&pkt, ip, 80, 51234),
+        None
+    );
+    assert_eq!(
+        awgm_desync::parse_ipv4_synack_packet(&pkt, ip, 443, 51235),
+        None
+    );
+    let ack_only = build_test_ipv4_synack(ip, 443, 51234, 57, 0x10, 0, None);
+    assert_eq!(
+        awgm_desync::parse_ipv4_synack_packet(&ack_only, ip, 443, 51234),
+        None
+    );
+    assert_eq!(
+        awgm_desync::parse_ipv4_synack_packet(&pkt[..20], ip, 443, 51234),
+        None
+    );
+    let mut bad_proto = pkt.clone();
+    bad_proto[9] = 17; // UDP
+    assert_eq!(
+        awgm_desync::parse_ipv4_synack_packet(&bad_proto, ip, 443, 51234),
+        None
+    );
+    // R3 Low #3: seen_ttl == 0 must be rejected so autottl never caches fake_ttl=63
+    let zero_ttl = build_test_ipv4_synack(ip, 443, 51234, 0, 0x12, 0, Some(0x1122_3344));
+    assert_eq!(
+        awgm_desync::parse_ipv4_synack_packet(&zero_ttl, ip, 443, 51234),
+        None
+    );
+}
+
+#[test]
+fn golden_zapret_1_to_45_and_silver_champions_plan_and_materialize_wire_packets() {
+    let ch = build_fake_tls_client_hello("discord.com", 0).unwrap();
+    let ctx = TcpRawContext {
+        src: "192.168.90.3:54321".parse().unwrap(),
+        dst: "162.159.135.232:443".parse().unwrap(),
+        snd_nxt: 0x1000_0000,
+        rcv_nxt: 0x2000_0000,
+        rcv_win: 65535,
+        pmtu: 1500,
+        hop_limit: 64,
+        timestamp: Some((123_456, 654_321)),
+    };
+
+    let mut all_ids: Vec<String> = (1..=45).map(|n| format!("zapret-{n}")).collect();
+    for extra in [48, 57, 63, 73, 190, 202, 345, 481] {
+        all_ids.push(format!("zapret-{extra}"));
+    }
+
+    for id in &all_ids {
+        let prof = preset_by_name(id).unwrap_or_else(|e| panic!("missing preset {id}: {e}"));
+        prof.validate()
+            .unwrap_or_else(|e| panic!("invalid preset {id}: {e}"));
+        let tcp_cfg = prof.tcp.as_ref().expect("zapret preset must be TCP");
+        let plan =
+            plan_tcp_desync(&ch, tcp_cfg).unwrap_or_else(|e| panic!("plan failed for {id}: {e}"));
+        assert!(plan.requires_raw, "preset {id} must require raw execution");
+        let ops = materialize_tcp_raw_ops(&plan, &ctx)
+            .unwrap_or_else(|e| panic!("materialize_tcp_raw_ops failed for {id}: {e}"));
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, awgm_desync::RawWireOp::Packet { .. })),
+            "preset {id} must emit at least one raw wire packet"
+        );
+    }
+
+    // zapret-63 uses autottl, and apply_observed_ttl replaces FakeSegment TTLs when autottl=true
+    let z63 = preset_by_name("zapret-63").unwrap().tcp.unwrap();
+    assert!(z63.autottl);
+    let plan63 = plan_tcp_desync(&ch, &z63).unwrap();
+    let obs = awgm_desync::SynAckObs {
+        fake_ttl: 7,
+        incoming_ttl: 56,
+        peer_ts_val: Some(999),
+    };
+    let adjusted = awgm_desync::apply_observed_ttl(&plan63, Some(&obs));
+    let mut saw_fake = false;
+    for a in &adjusted.actions {
+        if let TcpPlanAction::FakeSegment { ttl, .. } = a {
+            assert_eq!(
+                *ttl,
+                Some(7),
+                "autottl=true must substitute observed fake_ttl"
+            );
+            saw_fake = true;
+        }
+    }
+    assert!(saw_fake);
+
+    // autottl=false preserves original configured TTL
+    let z2 = preset_by_name("zapret-2").unwrap().tcp.unwrap();
+    assert!(!z2.autottl);
+    let plan2 = plan_tcp_desync(&ch, &z2).unwrap();
+    let untouched = awgm_desync::apply_observed_ttl(&plan2, Some(&obs));
+    assert_eq!(untouched.actions, plan2.actions);
+
+    // Strategy spec supports autottl=true/false
+    let spec_cfg = parse_tcp_strategy_spec("mode=fake_split autottl=true fooling=md5").unwrap();
+    assert!(spec_cfg.autottl);
+    assert!(spec_cfg.fooling.md5);
+}
+
+#[test]
+fn plan_needs_raw_real_segments_classifies_fake_prefix_vs_raw_real_modes() {
+    let ch = build_fake_tls_client_hello("discord.com", 0).unwrap();
+
+    // Forward fake-prefix modes (fakes BEFORE real segments, forward order, no seqovl/ipfrag) -> false
+    for name in [
+        "fake",
+        "fake_split",
+        "hostfakesplit",
+        "zapret-1",
+        "zapret-2",
+        "zapret-22",
+        "zapret-23",
+    ] {
+        let p = plan_tcp_desync(&ch, &preset_by_name(name).unwrap().tcp.unwrap()).unwrap();
+        assert!(
+            !awgm_desync::plan_needs_raw_real_segments(&p),
+            "expected {name} to use fake-only raw prefix + kernel stream real segments"
+        );
+    }
+
+    // Disorder, interleaved fakes (BeforeBetween), seqovl, fake_disorder -> true
+    for name in [
+        "disorder",
+        "zapret-15",
+        "zapret-21",
+        "zapret-190",
+        "zapret-202",
+        "zapret-345",
+        "zapret-481",
+        "fake_disorder",
+    ] {
+        let p = plan_tcp_desync(&ch, &preset_by_name(name).unwrap().tcp.unwrap()).unwrap();
+        assert!(
+            awgm_desync::plan_needs_raw_real_segments(&p),
+            "expected {name} to require raw real segments (TCP_REPAIR queue_sent)"
+        );
+    }
+
+    // R1 #6 regressions: forward TTL-only DisOob and OobByte-before-FakeSegment MUST require raw real segments
+    let disoob_fwd = TcpDesyncConfig {
+        mode: TcpDesyncMode::DisOob,
+        split_markers: parse_split_markers("midsld").unwrap(),
+        segment_order: SegmentOrder::Forward,
+        fake_ttl: Some(3),
+        ..TcpDesyncConfig::default()
+    };
+    let disoob_plan = plan_tcp_desync(&ch, &disoob_fwd).unwrap();
+    assert!(awgm_desync::plan_needs_raw_real_segments(&disoob_plan));
+
+    // R1 #4 & #5 regressions: autottl=true without static ttl does NOT force badseq in plan_tcp_desync,
+    // substitutes observed TTL into BOTH FakeSegment and OobByte, and still falls back to badseq if obs is None!
+    let auto_fake = TcpDesyncConfig {
+        mode: TcpDesyncMode::FakeSplit,
+        split_markers: parse_split_markers("1,midsld").unwrap(),
+        autottl: true,
+        fake_ttl: None,
+        ..TcpDesyncConfig::default()
+    };
+    let auto_plan = plan_tcp_desync(&ch, &auto_fake).unwrap();
+    let has_forced_badseq = auto_plan
+        .actions
+        .iter()
+        .any(|a| matches!(a, TcpPlanAction::FakeSegment { fooling, .. } if fooling.badseq));
+    assert!(
+        !has_forced_badseq,
+        "autottl=true must not eagerly force badseq in plan_tcp_desync"
+    );
+    let obs = awgm_desync::SynAckObs {
+        fake_ttl: 7,
+        incoming_ttl: 56,
+        peer_ts_val: Some(555),
+    };
+    let ctx = TcpRawContext {
+        src: "192.168.90.3:54321".parse().unwrap(),
+        dst: "162.159.135.232:443".parse().unwrap(),
+        snd_nxt: 0x1000_0000,
+        rcv_nxt: 0x2000_0000,
+        rcv_win: 65535,
+        pmtu: 1500,
+        hop_limit: 64,
+        timestamp: Some((123_456, 555)),
+    };
+    // With observed TTL=7: fake packet has TTL=7 and seq == snd_nxt (no forced badseq!)
+    let with_obs = awgm_desync::apply_observed_ttl(&auto_plan, Some(&obs));
+    let ops_obs = materialize_tcp_raw_ops(&with_obs, &ctx).unwrap();
+    let first_pkt = match &ops_obs[0] {
+        awgm_desync::RawWireOp::Packet { bytes, .. } => bytes,
+        _ => panic!("expected packet"),
+    };
+    assert_eq!(first_pkt[8], 7, "IPv4 TTL must be observed autottl=7");
+    let seq_obs = u32::from_be_bytes([first_pkt[24], first_pkt[25], first_pkt[26], first_pkt[27]]);
+    assert_eq!(
+        seq_obs, ctx.snd_nxt,
+        "with observed autottl, fake packet must keep clean snd_nxt (no forced badseq)"
+    );
+    // Without SYN-ACK observation (obs=None): runtime drop-guard in materialize_tcp_raw_ops still engages badseq!
+    let ops_no_obs = materialize_tcp_raw_ops(&auto_plan, &ctx).unwrap();
+    let fallback_pkt = match &ops_no_obs[0] {
+        awgm_desync::RawWireOp::Packet { bytes, .. } => bytes,
+        _ => panic!("expected packet"),
+    };
+    let seq_no_obs = u32::from_be_bytes([
+        fallback_pkt[24],
+        fallback_pkt[25],
+        fallback_pkt[26],
+        fallback_pkt[27],
+    ]);
+    assert_ne!(
+        seq_no_obs, ctx.snd_nxt,
+        "without observed autottl, runtime drop-guard must engage badseq"
+    );
+
+    // Oob with autottl=true updates OobByte ttl_override
+    let auto_oob = TcpDesyncConfig {
+        mode: TcpDesyncMode::Oob,
+        split_markers: parse_split_markers("midsld").unwrap(),
+        autottl: true,
+        fake_ttl: None,
+        ..TcpDesyncConfig::default()
+    };
+    let oob_plan = plan_tcp_desync(&ch, &auto_oob).unwrap();
+    let oob_obs = awgm_desync::apply_observed_ttl(&oob_plan, Some(&obs));
+    assert!(oob_obs.actions.iter().any(|a| matches!(
+        a,
+        TcpPlanAction::OobByte {
+            ttl_override: Some(7),
+            ..
+        }
+    )));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn r4_dialer_bounds_wire_attempts_for_non_replayable_and_backoff_flows() {
+    use awgm_desync::{DesyncDialerConfig, DesyncTcpDialer, FlowVia};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    // 1. Non-replayable HTTP POST sends strictly once on the wire (attempts == 1, no duplicate).
+    let post_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let post_addr = post_listener.local_addr().unwrap();
+    let post_payload =
+        b"POST /submit HTTP/1.1\r\nHost: post.example\r\nContent-Length: 4\r\n\r\ndata";
+    let post_len = post_payload.len();
+    let post_srv = tokio::spawn(async move {
+        let (mut s, _) = post_listener.accept().await.unwrap();
+        let mut buf = vec![0u8; post_len];
+        s.read_exact(&mut buf).await.unwrap();
+        buf
+    });
+
+    let cache = Arc::new(
+        AdaptiveStrategyCache::new(
+            ProfileCatalog::socket_safe_tcp(),
+            AdaptiveCacheConfig {
+                require_non_raw: true,
+                ..AdaptiveCacheConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let dialer = DesyncTcpDialer::new(
+        cache.clone(),
+        None,
+        None,
+        DesyncDialerConfig {
+            max_redials: 4,
+            first_response_timeout: Duration::from_millis(200),
+            ..DesyncDialerConfig::default()
+        },
+    )
+    .unwrap();
+    let dialed = dialer
+        .dial_with_payload(
+            post_addr,
+            TargetHint::host("post.example", post_addr.port()),
+            post_payload,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dialed.via, FlowVia::Desync);
+    assert_eq!(dialed.attempts, 1);
+    drop(dialed);
+    assert_eq!(post_srv.await.unwrap(), post_payload);
+
+    // 2. When cache is in backoff and no fallback is configured, `max_wire_tries = 1` still limits
+    //    a failing replayable handshake to strictly 1 wire attempt (even with `max_redials = 4`).
+    let drop_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let drop_addr = drop_listener.local_addr().unwrap();
+    let accepted = Arc::new(portable_atomic::AtomicUsize::new(0));
+    let accepted_c = Arc::clone(&accepted);
+    let drop_srv = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((s, _)) = drop_listener.accept().await else {
+                break;
+            };
+            accepted_c.fetch_add(1, portable_atomic::Ordering::SeqCst);
+            drop(s);
+        }
+    });
+
+    let target = TargetHint::host("backoff-wire.example", drop_addr.port());
+    // Exhaust all socket-safe profiles so `select_candidates` enters backoff (`in_backoff == true`).
+    for p in ProfileCatalog::socket_safe_tcp().profiles() {
+        for _ in 0..3 {
+            cache.record_failure(&target, &p.id, FailureKind::Reset);
+        }
+    }
+    let ch = build_fake_tls_client_hello("backoff-wire.example", 0).unwrap();
+    assert!(
+        dialer
+            .dial_with_payload(drop_addr, target, &ch)
+            .await
+            .is_err(),
+        "all-drop server during backoff must fail"
+    );
+    drop_srv.abort();
+    let _ = drop_srv.await;
+    assert_eq!(
+        accepted.load(portable_atomic::Ordering::SeqCst),
+        1,
+        "backoff flow must make at most 1 wire attempt despite keeping max_redials candidates"
     );
 }

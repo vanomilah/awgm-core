@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lru::LruCache;
 use portable_atomic::{AtomicU64, Ordering};
@@ -26,6 +26,24 @@ pub enum FailureKind {
     Stall,
     /// Other transport or socket error.
     IoError,
+}
+
+impl FailureKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reset => "reset",
+            Self::Timeout => "timeout",
+            Self::Stall => "stall",
+            Self::IoError => "io_error",
+        }
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 /// Target descriptor used to build multi-level cache keys (`host` → `subnet` → `parent` → `global`).
@@ -269,25 +287,31 @@ struct CacheEntry {
     scores: HashMap<String, StrategyScore>,
     active_winner: Option<String>,
     updated_ms: u64,
+    expires_at_ms: u64,
+    updated_unix_secs: u64,
     last_switch_ms: Option<u64>,
+    last_switch_unix_secs: Option<u64>,
     backoff_until_ms: Option<u64>,
     exhaust_rounds: u32,
 }
 
 impl CacheEntry {
-    fn new(now_ms: u64) -> Self {
+    fn new(now_ms: u64, ttl_ms: u64) -> Self {
         Self {
             scores: HashMap::new(),
             active_winner: None,
             updated_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(ttl_ms),
+            updated_unix_secs: unix_now_secs(),
             last_switch_ms: None,
+            last_switch_unix_secs: None,
             backoff_until_ms: None,
             exhaust_rounds: 0,
         }
     }
 
-    fn is_expired(&self, now_ms: u64, ttl_ms: u64) -> bool {
-        now_ms.saturating_sub(self.updated_ms) > ttl_ms
+    fn is_expired(&self, now_ms: u64) -> bool {
+        now_ms > self.expires_at_ms
     }
 
     fn in_backoff(&self, now_ms: u64) -> Option<u64> {
@@ -322,10 +346,44 @@ pub struct CacheSnapshot {
     pub entries: Vec<EntrySnapshot>,
 }
 
+/// Per-strategy score row for UI diagnostics (`FircDesyncDiagnostics` / `SingboxDesyncDiagnostics`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DetailedStrategyScore {
+    pub success: u64,
+    pub failure: u64,
+    pub latency_ms: u64,
+    pub last_reason: String,
+}
+
+/// Per-entry detailed snapshot preserving per-strategy scores and wall-clock update timestamp.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DetailedEntrySnapshot {
+    pub key: String,
+    pub updated_unix_secs: u64,
+    pub active_winner: Option<String>,
+    pub in_backoff: bool,
+    pub retry_after_ms: u64,
+    pub strategies: HashMap<String, DetailedStrategyScore>,
+}
+
+/// Complete bounded detailed snapshot used by Clash `/desync` and `fircd` `desync_stats`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DetailedCacheSnapshot {
+    pub route_token: String,
+    pub entry_count: usize,
+    pub entries_truncated: bool,
+    pub active_probes: usize,
+    pub current_winner: Option<String>,
+    pub last_switch_unix_secs: Option<u64>,
+    pub entries: Vec<DetailedEntrySnapshot>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedEntry {
     key: String,
     active_winner: Option<String>,
+    #[serde(default)]
+    updated_unix_secs: u64,
     scores: HashMap<String, StrategyScore>,
 }
 
@@ -371,6 +429,7 @@ pub struct AdaptiveStrategyCache {
     clock: Arc<dyn MonotonicClock>,
     inner: Arc<Mutex<CacheInner>>,
     metrics: CacheMetrics,
+    mutation_seq: AtomicU64,
 }
 
 impl AdaptiveStrategyCache {
@@ -407,7 +466,12 @@ impl AdaptiveStrategyCache {
                 active_probes: HashSet::new(),
             })),
             metrics: CacheMetrics::default(),
+            mutation_seq: AtomicU64::new(0),
         })
+    }
+
+    pub fn mutation_seq(&self) -> u64 {
+        self.mutation_seq.load(Ordering::Acquire)
     }
 
     pub fn catalog(&self) -> &ProfileCatalog {
@@ -443,6 +507,7 @@ impl AdaptiveStrategyCache {
     pub fn clear(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.lru.clear();
+        self.mutation_seq.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Acquires an RAII probe permit for `target` if neither this host nor the global concurrency
@@ -481,7 +546,6 @@ impl AdaptiveStrategyCache {
 
     fn select_candidates_inner(&self, target: &TargetHint, record_metrics: bool) -> SelectionPlan {
         let now_ms = self.clock.now_ms();
-        let ttl_ms = duration_to_ms(self.cfg.entry_ttl);
         if record_metrics {
             self.metrics.lookups.fetch_add(1, Ordering::Relaxed);
         }
@@ -494,7 +558,7 @@ impl AdaptiveStrategyCache {
             let expired = guard
                 .lru
                 .peek(primary)
-                .is_some_and(|e| e.is_expired(now_ms, ttl_ms));
+                .is_some_and(|e| e.is_expired(now_ms));
             if expired {
                 if record_metrics {
                     guard.lru.pop(primary);
@@ -523,10 +587,7 @@ impl AdaptiveStrategyCache {
         // most-specific so `host:` remains MRU, then reverse back to most-specific-first order.
         let mut level_entries: Vec<(usize, CacheEntry)> = Vec::with_capacity(keys.len());
         for (level_idx, key) in keys.iter().enumerate().rev() {
-            let expired = guard
-                .lru
-                .peek(key)
-                .is_some_and(|e| e.is_expired(now_ms, ttl_ms));
+            let expired = guard.lru.peek(key).is_some_and(|e| e.is_expired(now_ms));
             if expired {
                 if record_metrics {
                     guard.lru.pop(key);
@@ -582,11 +643,13 @@ impl AdaptiveStrategyCache {
         // Iterate least-specific -> most-specific so `host:` (primary) is inserted last (MRU)
         // and cannot be evicted mid-call when `max_entries < keys.len()`.
         for key in keys[..limit].iter().rev() {
-            let entry = get_or_insert_entry(&mut guard.lru, key, now_ms, &self.metrics);
-            if entry.is_expired(now_ms, ttl_ms) {
-                *entry = CacheEntry::new(now_ms);
+            let entry = get_or_insert_entry(&mut guard.lru, key, now_ms, ttl_ms, &self.metrics);
+            if entry.is_expired(now_ms) {
+                *entry = CacheEntry::new(now_ms, ttl_ms);
             }
             entry.updated_ms = now_ms;
+            entry.expires_at_ms = now_ms.saturating_add(ttl_ms);
+            entry.updated_unix_secs = unix_now_secs();
             entry.backoff_until_ms = None;
             entry.exhaust_rounds = 0;
 
@@ -603,10 +666,12 @@ impl AdaptiveStrategyCache {
             if entry.active_winner.as_deref() != Some(profile_id) {
                 if entry.active_winner.is_some() {
                     entry.last_switch_ms = Some(now_ms);
+                    entry.last_switch_unix_secs = Some(entry.updated_unix_secs);
                 }
                 entry.active_winner = Some(profile_id.to_string());
             }
         }
+        self.mutation_seq.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Records a failure (`RST` / `Timeout` / `Stall` / `IoError`) for `profile_id` and returns
@@ -628,7 +693,7 @@ impl AdaptiveStrategyCache {
             let keys = build_lookup_keys(target, &guard.route_token);
             if let Some(primary) = keys.first()
                 && let Some(entry) = guard.lru.peek(primary)
-                && !entry.is_expired(now_ms, ttl_ms)
+                && !entry.is_expired(now_ms)
             {
                 if let Some(rem) = entry.in_backoff(now_ms) {
                     return RotationOutcome::Exhausted {
@@ -658,7 +723,7 @@ impl AdaptiveStrategyCache {
             let expired = guard
                 .lru
                 .peek(primary)
-                .is_some_and(|e| e.is_expired(now_ms, ttl_ms));
+                .is_some_and(|e| e.is_expired(now_ms));
             if expired {
                 guard.lru.pop(primary);
             } else if let Some(entry) = guard.lru.peek(primary)
@@ -680,16 +745,19 @@ impl AdaptiveStrategyCache {
         };
         let limit = non_global_len.min(self.cfg.max_entries);
         for key in keys[..limit].iter().rev() {
-            let entry = get_or_insert_entry(&mut guard.lru, key, now_ms, &self.metrics);
-            if entry.is_expired(now_ms, ttl_ms) {
-                *entry = CacheEntry::new(now_ms);
+            let entry = get_or_insert_entry(&mut guard.lru, key, now_ms, ttl_ms, &self.metrics);
+            if entry.is_expired(now_ms) {
+                *entry = CacheEntry::new(now_ms, ttl_ms);
             }
             entry.updated_ms = now_ms;
+            entry.expires_at_ms = now_ms.saturating_add(ttl_ms);
+            entry.updated_unix_secs = unix_now_secs();
             let sc = entry.scores.entry(profile_id.to_string()).or_default();
             sc.failures = sc.failures.saturating_add(1);
             sc.consec_failures = sc.consec_failures.saturating_add(1);
             sc.last_failure = Some(kind);
         }
+        self.mutation_seq.fetch_add(1, Ordering::AcqRel);
 
         // Evaluate rotation/anti-flapping decision on the primary key.
         let primary_key = match keys.first() {
@@ -702,7 +770,8 @@ impl AdaptiveStrategyCache {
         };
 
         let outcome = {
-            let entry = get_or_insert_entry(&mut guard.lru, &primary_key, now_ms, &self.metrics);
+            let entry =
+                get_or_insert_entry(&mut guard.lru, &primary_key, now_ms, ttl_ms, &self.metrics);
             let is_proven_winner = entry.active_winner.as_deref() == Some(profile_id)
                 && entry
                     .scores
@@ -748,6 +817,7 @@ impl AdaptiveStrategyCache {
                         entry.active_winner = None;
                     }
                     entry.last_switch_ms = Some(now_ms);
+                    entry.last_switch_unix_secs = Some(unix_now_secs());
                     self.metrics.rotations.fetch_add(1, Ordering::Relaxed);
                     RotationOutcome::RotateTo {
                         next_profile_id: next_id,
@@ -948,13 +1018,23 @@ impl AdaptiveStrategyCache {
 
     /// Captures a serializable snapshot of cache state and metrics for diagnostics/UI.
     pub fn snapshot(&self) -> CacheSnapshot {
+        self.snapshot_bounded(usize::MAX)
+    }
+
+    /// Captures a serializable snapshot whose `entries` vector is bounded to `max_entries`
+    /// while preserving accurate total `entry_count` and aggregate `metrics`.
+    pub fn snapshot_bounded(&self, max_entries: usize) -> CacheSnapshot {
         let now_ms = self.clock.now_ms();
-        let ttl_ms = duration_to_ms(self.cfg.entry_ttl);
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
+        let mut total_count = 0usize;
         let mut entries = Vec::new();
         for (k, e) in guard.lru.iter() {
-            if e.is_expired(now_ms, ttl_ms) {
+            if e.is_expired(now_ms) {
+                continue;
+            }
+            total_count += 1;
+            if entries.len() >= max_entries {
                 continue;
             }
             let (succ, fail, rtt) = match e.active_winner.as_deref().and_then(|w| e.scores.get(w)) {
@@ -985,34 +1065,152 @@ impl AdaptiveStrategyCache {
 
         CacheSnapshot {
             route_token: guard.route_token.clone(),
-            entry_count: entries.len(),
+            entry_count: total_count,
             active_probes: guard.active_probes.len(),
             metrics: self.metrics.snapshot(),
             entries,
         }
     }
 
-    /// Exports all non-expired entries with recorded strategy scores as versioned JSON.
-    pub fn export_json(&self) -> Result<String> {
+    /// Captures a bounded, newest-first detailed snapshot with per-strategy score breakdowns
+    /// for UI diagnostics (`FircDesyncDiagnostics` / `SingboxDesyncDiagnostics`).
+    pub fn detailed_snapshot(&self, max_entries: usize) -> DetailedCacheSnapshot {
         let now_ms = self.clock.now_ms();
-        let ttl_ms = duration_to_ms(self.cfg.entry_ttl);
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut entries = Vec::new();
-        // Iterate LRU -> MRU so `import_json`'s sequential `put` preserves MRU recency order.
-        for (k, e) in guard.lru.iter().rev() {
-            if e.is_expired(now_ms, ttl_ms) || e.scores.is_empty() {
+        let route_suffix =
+            (!guard.route_token.is_empty()).then(|| format!("|r:{}", guard.route_token));
+
+        let mut all_entries: Vec<((u64, u64), DetailedEntrySnapshot)> = Vec::new();
+        let mut last_switch_unix_secs: Option<u64> = None;
+        let mut global_winner: Option<((u64, u64), String)> = None;
+        let mut newest_winner: Option<((u64, u64), String)> = None;
+
+        for (k, e) in guard.lru.iter() {
+            if route_suffix
+                .as_deref()
+                .is_some_and(|suffix| !k.ends_with(suffix))
+            {
                 continue;
             }
-            entries.push(PersistedEntry {
+            if e.is_expired(now_ms) || e.scores.is_empty() {
+                continue;
+            }
+            if let Some(sw) = e.last_switch_unix_secs {
+                last_switch_unix_secs = Some(last_switch_unix_secs.map_or(sw, |cur| cur.max(sw)));
+            }
+            let recency = (e.updated_ms, e.updated_unix_secs);
+            if let Some(ref w) = e.active_winner {
+                if k.starts_with("global:") {
+                    if global_winner.as_ref().is_none_or(|(ts, _)| recency > *ts) {
+                        global_winner = Some((recency, w.clone()));
+                    }
+                } else if newest_winner.as_ref().is_none_or(|(ts, _)| recency > *ts) {
+                    newest_winner = Some((recency, w.clone()));
+                }
+            }
+            // Skip synthetic `global:` / `domain:` / `subnet:` aggregate rows when a caller wants
+            // clean per-target diagnostics; wait — keep `host:` and `subnet:` rows (skip `global:`
+            // from the display table if specific rows exist, or include all non-global rows).
+            if k.starts_with("global:") {
+                continue;
+            }
+            let retry_after_ms = e.in_backoff(now_ms).unwrap_or(0);
+            let strategies: HashMap<String, DetailedStrategyScore> = e
+                .scores
+                .iter()
+                .map(|(id, sc)| {
+                    (
+                        id.clone(),
+                        DetailedStrategyScore {
+                            success: sc.successes,
+                            failure: sc.failures,
+                            latency_ms: if sc.ewma_rtt_ms.is_finite() && sc.ewma_rtt_ms > 0.0 {
+                                sc.ewma_rtt_ms.round() as u64
+                            } else {
+                                0
+                            },
+                            last_reason: sc
+                                .last_failure
+                                .map(|f| f.as_str().to_string())
+                                .unwrap_or_default(),
+                        },
+                    )
+                })
+                .collect();
+            all_entries.push((
+                recency,
+                DetailedEntrySnapshot {
+                    key: k.clone(),
+                    updated_unix_secs: e.updated_unix_secs,
+                    active_winner: e.active_winner.clone(),
+                    in_backoff: retry_after_ms > 0,
+                    retry_after_ms,
+                    strategies,
+                },
+            ));
+        }
+
+        all_entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.key.cmp(&b.1.key)));
+        let total = all_entries.len();
+        let truncated = total > max_entries;
+        if truncated {
+            all_entries.truncate(max_entries);
+        }
+        let entries = all_entries.into_iter().map(|(_, e)| e).collect();
+        let current_winner = newest_winner
+            .map(|(_, w)| w)
+            .or_else(|| global_winner.map(|(_, w)| w));
+
+        DetailedCacheSnapshot {
+            route_token: guard.route_token.clone(),
+            entry_count: total,
+            entries_truncated: truncated,
+            active_probes: guard.active_probes.len(),
+            current_winner,
+            last_switch_unix_secs,
+            entries,
+        }
+    }
+
+    /// Exports all non-expired entries with recorded strategy scores as versioned JSON.
+    pub fn export_json(&self) -> Result<String> {
+        self.export_json_bounded(usize::MAX)
+    }
+
+    /// Exports at most `max_entries` hottest non-expired entries (preserving LRU -> MRU order)
+    /// matching the active route generation when `route_token` is non-empty.
+    pub fn export_json_bounded(&self, max_entries: usize) -> Result<String> {
+        let now_ms = self.clock.now_ms();
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let route_suffix =
+            (!guard.route_token.is_empty()).then(|| format!("|r:{}", guard.route_token));
+        let mut hottest = Vec::new();
+        // Scan MRU -> LRU to retain the hottest `max_entries`, then reverse back to LRU -> MRU
+        // so `import_json`'s sequential `put` preserves MRU recency order.
+        for (k, e) in guard.lru.iter() {
+            if hottest.len() >= max_entries {
+                break;
+            }
+            if let Some(ref suffix) = route_suffix
+                && !k.ends_with(suffix)
+            {
+                continue;
+            }
+            if e.is_expired(now_ms) || e.scores.is_empty() {
+                continue;
+            }
+            hottest.push(PersistedEntry {
                 key: k.clone(),
                 active_winner: e.active_winner.clone(),
+                updated_unix_secs: e.updated_unix_secs,
                 scores: e.scores.clone(),
             });
         }
+        hottest.reverse();
         let payload = PersistedCache {
             version: CACHE_PERSIST_VERSION,
             route_token: guard.route_token.clone(),
-            entries,
+            entries: hottest,
         };
         serde_json::to_string(&payload).map_err(|e| DesyncError::Parse(e.to_string()))
     }
@@ -1020,6 +1218,19 @@ impl AdaptiveStrategyCache {
     /// Imports persisted entries matching eligible catalog IDs into the cache.
     /// Returns the number of entries restored.
     pub fn import_json(&self, raw: &str) -> Result<usize> {
+        self.import_json_inner(raw, false)
+    }
+
+    /// Imports persisted entries for disk-backed startup restore:
+    /// - Skips entries whose `updated_unix_secs` is older than `entry_ttl`.
+    /// - Filters out stale pre-WAN-flap entries whose `|r:<tok>` differs from `parsed.route_token`.
+    /// - Rewrites same-`network_id` route generations (e.g. `g3-wan0` -> `g0-wan0`) onto the
+    ///   current cache `route_token` so entries learned after a WAN flap remain usable after restart.
+    pub fn import_json_for_current_route(&self, raw: &str) -> Result<usize> {
+        self.import_json_inner(raw, true)
+    }
+
+    fn import_json_inner(&self, raw: &str, remap_route_gen: bool) -> Result<usize> {
         let parsed: PersistedCache =
             serde_json::from_str(raw).map_err(|e| DesyncError::Parse(e.to_string()))?;
         if parsed.version != CACHE_PERSIST_VERSION {
@@ -1029,6 +1240,21 @@ impl AdaptiveStrategyCache {
             )));
         }
         let now_ms = self.clock.now_ms();
+        let now_unix = unix_now_secs();
+        let ttl_ms = duration_to_ms(self.cfg.entry_ttl);
+        let current_route_token = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.route_token.clone()
+        };
+        let saved_route_token = parsed.route_token.as_str();
+        let can_remap_route = remap_route_gen
+            && !saved_route_token.is_empty()
+            && !current_route_token.is_empty()
+            && strip_route_generation(saved_route_token)
+                == strip_route_generation(&current_route_token);
+        if remap_route_gen && !can_remap_route {
+            return Ok(0);
+        }
         let eligible_set: HashSet<&str> = self.eligible_ids.iter().map(String::as_str).collect();
         // `export_json` emits LRU -> MRU (oldest first, hottest last). Scan in reverse so when the
         // snapshot exceeds `max_entries` (or has invalid entries), we retain the hottest valid
@@ -1040,7 +1266,34 @@ impl AdaptiveStrategyCache {
             if accepted.len() >= self.cfg.max_entries {
                 break;
             }
-            if !is_valid_persisted_key(&pe.key) || !seen_keys.insert(pe.key.clone()) {
+            if !is_valid_persisted_key(&pe.key) {
+                continue;
+            }
+            if pe.updated_unix_secs > 0
+                && ttl_ms > 0
+                && now_unix
+                    .saturating_sub(pe.updated_unix_secs)
+                    .saturating_mul(1000)
+                    >= ttl_ms
+            {
+                continue;
+            }
+            let effective_key = if remap_route_gen {
+                let Some((base, key_tok)) = pe.key.rsplit_once("|r:") else {
+                    continue;
+                };
+                if key_tok != saved_route_token {
+                    continue;
+                }
+                let remapped = format!("{base}|r:{current_route_token}");
+                if !is_valid_persisted_key(&remapped) {
+                    continue;
+                }
+                remapped
+            } else {
+                pe.key
+            };
+            if !seen_keys.insert(effective_key.clone()) {
                 continue;
             }
             let filtered_scores: HashMap<String, StrategyScore> = pe
@@ -1063,13 +1316,27 @@ impl AdaptiveStrategyCache {
             let winner = pe
                 .active_winner
                 .filter(|w| filtered_scores.get(w).is_some_and(|s| s.successes > 0));
+            let age_ms = if pe.updated_unix_secs > 0 {
+                now_unix
+                    .saturating_sub(pe.updated_unix_secs)
+                    .saturating_mul(1000)
+            } else {
+                0
+            };
             accepted.push((
-                pe.key,
+                effective_key,
                 CacheEntry {
                     scores: filtered_scores,
                     active_winner: winner,
-                    updated_ms: now_ms,
+                    updated_ms: now_ms.saturating_sub(age_ms),
+                    expires_at_ms: now_ms.saturating_add(ttl_ms.saturating_sub(age_ms)),
+                    updated_unix_secs: if pe.updated_unix_secs > 0 {
+                        pe.updated_unix_secs
+                    } else {
+                        now_unix
+                    },
                     last_switch_ms: None,
+                    last_switch_unix_secs: None,
                     backoff_until_ms: None,
                     exhaust_rounds: 0,
                 },
@@ -1088,6 +1355,17 @@ impl AdaptiveStrategyCache {
     }
 }
 
+fn strip_route_generation(tok: &str) -> &str {
+    if let Some(rest) = tok.strip_prefix('g')
+        && let Some((digits, tail)) = rest.split_once('-')
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return tail;
+    }
+    tok
+}
+
 fn is_valid_persisted_key(key: &str) -> bool {
     if key.is_empty() || key.len() > 320 || !key.bytes().all(|b| b.is_ascii_graphic()) {
         return false;
@@ -1103,13 +1381,14 @@ fn get_or_insert_entry<'a>(
     lru: &'a mut LruCache<String, CacheEntry>,
     key: &str,
     now_ms: u64,
+    ttl_ms: u64,
     metrics: &CacheMetrics,
 ) -> &'a mut CacheEntry {
     if !lru.contains(key) {
         if lru.len() >= lru.cap().get() {
             metrics.evictions.fetch_add(1, Ordering::Relaxed);
         }
-        lru.put(key.to_string(), CacheEntry::new(now_ms));
+        lru.put(key.to_string(), CacheEntry::new(now_ms, ttl_ms));
     }
     lru.get_mut(key).expect("entry was just inserted")
 }
@@ -1202,5 +1481,92 @@ fn extract_parent_domain(host: &str) -> Option<String> {
         Some(tail_two)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StepClock(portable_atomic::AtomicU64);
+
+    impl StepClock {
+        fn new(initial_ms: u64) -> Self {
+            Self(portable_atomic::AtomicU64::new(initial_ms))
+        }
+        fn set(&self, ms: u64) {
+            self.0.store(ms, Ordering::Release);
+        }
+    }
+
+    impl MonotonicClock for StepClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+
+    #[test]
+    fn startup_restored_entries_honor_remaining_ttl_and_newest_first_ordering() {
+        let clock = Arc::new(StepClock::new(0));
+        let catalog = ProfileCatalog::default_tcp();
+        let p0 = catalog.profiles()[0].id.clone();
+        let p1 = catalog.profiles()[1].id.clone();
+        let cfg = AdaptiveCacheConfig {
+            entry_ttl: Duration::from_secs(60),
+            ..AdaptiveCacheConfig::default()
+        };
+        let cache = AdaptiveStrategyCache::with_clock(
+            catalog,
+            cfg,
+            Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+        )
+        .unwrap();
+        cache.set_route_token("g0-wan");
+
+        let now_unix = unix_now_secs();
+        // `older.example` was saved 58s ago (2s TTL left); `newer.example` was saved 10s ago (50s TTL left).
+        let payload = serde_json::json!({
+            "version": CACHE_PERSIST_VERSION,
+            "route_token": "g3-wan",
+            "entries": [
+                {
+                    "key": "host:older.example:443|r:g3-wan",
+                    "active_winner": p0,
+                    "updated_unix_secs": now_unix.saturating_sub(58),
+                    "scores": { p0.clone(): { "successes": 3, "failures": 0, "ewma_rtt_ms": 20.0, "consec_failures": 0 } }
+                },
+                {
+                    "key": "host:newer.example:443|r:g3-wan",
+                    "active_winner": p1,
+                    "updated_unix_secs": now_unix.saturating_sub(10),
+                    "scores": { p1.clone(): { "successes": 2, "failures": 0, "ewma_rtt_ms": 15.0, "consec_failures": 0 } }
+                }
+            ]
+        });
+
+        let restored = cache
+            .import_json_for_current_route(&payload.to_string())
+            .unwrap();
+        assert_eq!(restored, 2);
+
+        // At now_ms == 0, detailed_snapshot must sort newest-first by wall-clock timestamp and pick newer winner.
+        let snap0 = cache.detailed_snapshot(10);
+        assert_eq!(snap0.entries.len(), 2);
+        assert!(snap0.entries[0].key.contains("newer.example:443"));
+        assert!(snap0.entries[1].key.contains("older.example:443"));
+        assert_eq!(snap0.current_winner.as_deref(), Some(p1.as_str()));
+
+        // Advance monotonic clock by 5s (past older.example's ~2s remaining TTL, well under 60s full TTL).
+        clock.set(5_000);
+        let snap1 = cache.detailed_snapshot(10);
+        assert_eq!(snap1.entries.len(), 1);
+        assert!(snap1.entries[0].key.contains("newer.example:443"));
+
+        // After WAN flap advances route_token, detailed_snapshot must exclude pre-flap entries and stale winner.
+        cache.set_route_token("g1-wan");
+        let snap2 = cache.detailed_snapshot(10);
+        assert_eq!(snap2.entries.len(), 0);
+        assert_eq!(snap2.entry_count, 0);
+        assert_eq!(snap2.current_winner, None);
     }
 }

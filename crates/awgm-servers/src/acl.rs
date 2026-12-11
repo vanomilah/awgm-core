@@ -6,6 +6,40 @@ pub fn is_firc_fake_ip(ip: Ipv4Addr) -> bool {
     (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19)) || (oct[0] == 10 && oct[1] == 255)
 }
 
+/// Returns `true` if `ip` is a local/private LAN address that should bypass policy marks,
+/// tunnel bindings, and SOCKS5 egress when `allow_private` / `bypass_lan` is enabled.
+/// FIRC FakeIP ranges (`198.18.0.0/15`, `10.255.0.0/16`) are explicitly excluded so FakeIP
+/// connections always traverse the configured routing mark / egress.
+pub fn is_private_lan_ip(ip: IpAddr) -> bool {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    match ip {
+        IpAddr::V4(v4) => {
+            if is_firc_fake_ip(v4) {
+                return false;
+            }
+            let oct = v4.octets();
+            oct[0] == 127
+                || oct[0] == 10
+                || (oct[0] == 172 && (16..=31).contains(&oct[1]))
+                || (oct[0] == 192 && oct[1] == 168)
+                || (oct[0] == 100 && (64..=127).contains(&oct[1]))
+                || (oct[0] == 169 && oct[1] == 254)
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.octets();
+            v6.is_loopback()
+                || (seg[0] == 0xfe && (seg[1] & 0xc0) == 0x80)
+                || (seg[0] & 0xfe) == 0xfc
+        }
+    }
+}
+
 /// Returns `true` if `ip` is a special-use / non-public IPv4 address.
 pub fn is_special_use_ipv4(ip: Ipv4Addr, allow_fakeip: bool) -> bool {
     let oct = ip.octets();
@@ -366,6 +400,42 @@ mod tests {
             assert!(
                 !allow_all.check_host(bad),
                 "expected blocked even with allow_private=true: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn private_lan_ip_classification_excludes_firc_fakeip() {
+        for lan in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.90.1",
+            "100.64.0.1",
+            "169.254.1.1",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:192.168.90.1",
+        ] {
+            assert!(
+                is_private_lan_ip(lan.parse().unwrap()),
+                "expected private LAN: {lan}"
+            );
+        }
+        for non_lan in [
+            "198.18.0.25",
+            "198.19.1.1",
+            "10.255.0.1",
+            "::ffff:198.18.0.25",
+            "::ffff:10.255.0.1",
+            "1.1.1.1",
+            "8.8.8.8",
+            "2606:4700:4700::1111",
+        ] {
+            assert!(
+                !is_private_lan_ip(non_lan.parse().unwrap()),
+                "expected non-LAN: {non_lan}"
             );
         }
     }

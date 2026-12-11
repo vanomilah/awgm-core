@@ -782,10 +782,26 @@ async fn run_anytls_writer<W: AsyncWrite + Unpin>(
             }
         }
 
-        let res = if !wire.is_empty() {
-            write_shaped_batch(&mut tx, &mut wire, &mut pkt_counter, &padding_scheme).await
-        } else {
-            tx.flush().await
+        const ANYTLS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+        let write_op = async {
+            if !wire.is_empty() {
+                write_shaped_batch(&mut tx, &mut wire, &mut pkt_counter, &padding_scheme).await
+            } else {
+                tx.flush().await
+            }
+        };
+        let res = tokio::select! {
+            biased;
+            _ = stop.notified() => break,
+            timed = tokio::time::timeout(ANYTLS_WRITE_TIMEOUT, write_op) => {
+                match timed {
+                    Ok(r) => r,
+                    Err(_) => Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "AnyTLS session write timed out",
+                    )),
+                }
+            }
         };
 
         match res {
@@ -808,7 +824,7 @@ async fn run_anytls_writer<W: AsyncWrite + Unpin>(
     }
 
     alive.store(false, Ordering::Release);
-    let _ = tx.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), tx.shutdown()).await;
 }
 
 async fn run_anytls_reader<R: AsyncRead + Unpin>(

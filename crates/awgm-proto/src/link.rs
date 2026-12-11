@@ -6,6 +6,7 @@ use base64::Engine;
 use crate::config::{
     DesyncAdaptiveConfig, ObfsConfig, OutboundConfig, RealityConfig, StringOrVec, TlsConfig,
     TransportConfig, TransportField, UtlsConfig, parse_port_spec_item,
+    validate_finiteproto_v2_fields,
 };
 
 /// A single proxy node parsed from a share link (`vless://`, `hy2://`, `tt://`, `trojan://`,
@@ -29,6 +30,7 @@ pub fn parse_proxy_link(raw: &str, default_fp: Option<&str>) -> Result<Vec<Parse
     let scheme = scheme_raw.to_ascii_lowercase();
     match scheme.as_str() {
         "vless" => Ok(vec![parse_vless_link(rest, default_fp)?]),
+        "fp" | "finiteproto" => Ok(vec![parse_finiteproto_direct_link(rest, default_fp)?]),
         "vmess" => Ok(vec![parse_vmess_link(rest, default_fp)?]),
         "hysteria2" | "hy2" => Ok(vec![parse_hysteria2_link(rest)?]),
         "tt" => parse_trusttunnel_link(rest),
@@ -59,8 +61,9 @@ pub fn is_supported_link_scheme(s: &str) -> bool {
     };
     let scheme_lower = scheme.to_ascii_lowercase();
     match scheme_lower.as_str() {
-        "vless" | "vmess" | "hysteria2" | "hy2" | "tt" | "trojan" | "ss" | "anytls" | "tuic"
-        | "naive" | "naive+https" | "naive+quic" | "mierus" | "socks" | "socks5" => true,
+        "vless" | "fp" | "finiteproto" | "vmess" | "hysteria2" | "hy2" | "tt" | "trojan" | "ss"
+        | "anytls" | "tuic" | "naive" | "naive+https" | "naive+quic" | "mierus" | "socks"
+        | "socks5" => true,
         "desync" => !rest.trim().is_empty() && parse_desync_link(rest).is_ok(),
         "http" | "https" => {
             is_trusttunnel_connect_url(rest) || parse_http_link(&scheme_lower, rest).is_ok()
@@ -86,13 +89,24 @@ fn split_uri(rest: &str, default_port: u16) -> Result<SplitUri<'_>> {
         Some((a, b)) => (a, b),
         None => (before_frag, ""),
     };
-    let authority = match before_query.find('/') {
-        Some(idx) => &before_query[..idx],
-        None => before_query,
-    };
-    let (userinfo, hostport) = match authority.rsplit_once('@') {
-        Some((u, hp)) => (u, hp),
-        None => ("", authority),
+    let (userinfo, hostport) = match before_query.rsplit_once('@') {
+        Some((u, after_at)) => {
+            let hp = match after_at.find('/') {
+                Some(idx) => &after_at[..idx],
+                None => after_at,
+            };
+            if hp.is_empty() {
+                // `@` occurred inside the path after `/`, not as userinfo separator.
+                let auth = before_query.split('/').next().unwrap_or(before_query);
+                ("", auth)
+            } else {
+                (u, hp)
+            }
+        }
+        None => {
+            let auth = before_query.split('/').next().unwrap_or(before_query);
+            ("", auth)
+        }
     };
     let (host, port) = parse_host_port(hostport, default_port)?;
     let params = parse_query(query_raw);
@@ -240,10 +254,15 @@ fn build_transport_from_params(params: &HashMap<String, String>) -> Option<Trans
         }))),
         "grpc" => Some(TransportField::Config(Box::new(TransportConfig {
             transport_type: "grpc".to_string(),
+            host: param(params, "authority")
+                .or_else(|| param(params, "host"))
+                .map(|h| StringOrVec(vec![h.to_string()]))
+                .unwrap_or_default(),
             service_name: Some(
                 param(params, "servicename")
                     .or_else(|| param(params, "path"))
                     .unwrap_or("")
+                    .trim_start_matches('/')
                     .to_string(),
             ),
             ..Default::default()
@@ -276,6 +295,9 @@ fn parse_alpn(params: &HashMap<String, String>) -> StringOrVec {
 
 fn parse_vless_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink> {
     let u = split_uri(rest, 443)?;
+    if is_finiteproto_vless_query(&u.params) {
+        return parse_vless_finiteproto_link(u, default_fp);
+    }
     let uuid = percent_decode(u.userinfo);
     if uuid.is_empty() {
         bail!("vless link missing UUID");
@@ -355,6 +377,240 @@ fn parse_vless_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink> 
             ..Default::default()
         },
     })
+}
+
+fn is_finiteproto_vless_query(params: &HashMap<String, String>) -> bool {
+    if param(params, "type").is_some_and(|v| v.eq_ignore_ascii_case("finiteproto"))
+        || param(params, "mode").is_some_and(|v| v.eq_ignore_ascii_case("finiteproto"))
+        || param(params, "fp_proto").is_some_and(|v| v == "1")
+    {
+        return true;
+    }
+    if let Some(extra_raw) = param(params, "extra")
+        && let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(extra_raw)
+    {
+        if map
+            .get("transportEngine")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("finiteproto"))
+        {
+            return true;
+        }
+        if map.get("finiteproto").and_then(|v| v.as_bool()) == Some(true) {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_finiteproto_outbound(
+    host: String,
+    port: u16,
+    name: String,
+    uuid: Option<String>,
+    client_id: String,
+    secret_hex: String,
+    uri_path: Option<&str>,
+    params: &HashMap<String, String>,
+    default_tls: bool,
+    default_fp: Option<&str>,
+) -> Result<ParsedLink> {
+    let fp_v = param(params, "fp_v")
+        .or_else(|| param(params, "fp_version"))
+        .or_else(|| param(params, "v"))
+        .unwrap_or("");
+    if !fp_v.is_empty() && fp_v != "2" {
+        bail!("legacy FiniteProto v1 profile requires migration to v2 credentials");
+    }
+
+    let method = param(params, "fp_method")
+        .or_else(|| param(params, "method"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let cid = client_id.trim().to_string();
+    let sec = secret_hex.trim().to_ascii_lowercase();
+    validate_finiteproto_v2_fields(&name, &cid, &sec, method.as_deref())?;
+
+    let mut path = param(params, "path")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            uri_path
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "/")
+        })
+        .unwrap_or("/cdn-bridge")
+        .to_string();
+    if !path.starts_with('/') {
+        path.insert(0, '/');
+    }
+
+    let http_host = param(params, "host")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| host.clone());
+
+    let sec_mode = param(params, "security")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| {
+            if default_tls {
+                "tls".to_string()
+            } else {
+                "none".to_string()
+            }
+        });
+    let sni = param(params, "sni")
+        .or_else(|| param(params, "servername"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| Some(http_host.clone()));
+    let insecure = param_bool(params, "allowinsecure") || param_bool(params, "insecure");
+    let fragment = param_fragment(params);
+    let fp = default_fp
+        .or_else(|| param(params, "fp"))
+        .unwrap_or("chrome")
+        .to_string();
+
+    let tls = match sec_mode.as_str() {
+        "none" | "off" | "false" | "0" => None,
+        _ => {
+            // FiniteProto speaks strictly HTTP/1.1; always force HTTP/1.1 ALPN even if link has alpn=h2,http/1.1.
+            let alpn = StringOrVec(vec!["http/1.1".to_string()]);
+            Some(TlsConfig {
+                enabled: true,
+                server_name: sni,
+                insecure,
+                fragment,
+                alpn,
+                utls: Some(UtlsConfig {
+                    enabled: true,
+                    fingerprint: fp,
+                }),
+                ..Default::default()
+            })
+        }
+    };
+
+    Ok(ParsedLink {
+        name: name.clone(),
+        outbound: OutboundConfig {
+            outbound_type: "finiteproto".to_string(),
+            tag: name,
+            server: Some(host),
+            server_port: Some(port),
+            uuid,
+            client_id: Some(cid),
+            secret: Some(sec),
+            path: Some(path),
+            host: Some(http_host),
+            method,
+            tls,
+            ..Default::default()
+        },
+    })
+}
+
+fn parse_vless_finiteproto_link(u: SplitUri<'_>, default_fp: Option<&str>) -> Result<ParsedLink> {
+    let uuid = {
+        let from_user = percent_decode(u.userinfo);
+        if !from_user.is_empty() {
+            Some(from_user)
+        } else {
+            param(&u.params, "id").map(str::to_string)
+        }
+    };
+    let name = if u.fragment.is_empty() {
+        format!("{}:{}", u.host, u.port)
+    } else {
+        u.fragment
+    };
+
+    let mut fp_id = param(&u.params, "fp_id")
+        .or_else(|| param(&u.params, "fp_client_id"))
+        .or_else(|| param(&u.params, "client_id"))
+        .unwrap_or("")
+        .to_string();
+    let mut fp_secret = param(&u.params, "fp_secret")
+        .or_else(|| param(&u.params, "fp_secret_hex"))
+        .or_else(|| param(&u.params, "secret"))
+        .unwrap_or("")
+        .to_string();
+    if (fp_id.is_empty() || fp_secret.is_empty())
+        && let Some(extra_raw) = param(&u.params, "extra")
+        && let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(extra_raw)
+    {
+        if fp_id.is_empty()
+            && let Some(v) = map
+                .get("fpClientId")
+                .or_else(|| map.get("fp_id"))
+                .and_then(|v| v.as_str())
+        {
+            fp_id = v.trim().to_string();
+        }
+        if fp_secret.is_empty()
+            && let Some(v) = map
+                .get("fpSecretHex")
+                .or_else(|| map.get("fp_secret"))
+                .and_then(|v| v.as_str())
+        {
+            fp_secret = v.trim().to_string();
+        }
+    }
+
+    build_finiteproto_outbound(
+        u.host, u.port, name, uuid, fp_id, fp_secret, None, &u.params, true, default_fp,
+    )
+}
+
+fn parse_finiteproto_direct_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink> {
+    let before_frag = rest.split_once('#').map_or(rest, |(a, _)| a);
+    let before_query = before_frag.split_once('?').map_or(before_frag, |(a, _)| a);
+    let uri_path = before_query
+        .find('/')
+        .map(|idx| percent_decode(&before_query[idx..]));
+
+    let u = split_uri(rest, 443)?;
+    if u.userinfo.is_empty() {
+        bail!("finiteproto link missing client_id credentials (v2 required)");
+    }
+    let (cid_raw, pwd_raw) = match u.userinfo.split_once(':') {
+        Some((c, p)) => (percent_decode(c), percent_decode(p)),
+        None => (percent_decode(u.userinfo), String::new()),
+    };
+    let secret = if !pwd_raw.is_empty() {
+        pwd_raw
+    } else {
+        param(&u.params, "secret")
+            .or_else(|| param(&u.params, "fp_secret"))
+            .or_else(|| param(&u.params, "fp_secret_hex"))
+            .unwrap_or("")
+            .to_string()
+    };
+    let uuid = param(&u.params, "uuid").map(str::to_string);
+    let name = if u.fragment.is_empty() {
+        format!("{}:{}", u.host, u.port)
+    } else {
+        u.fragment
+    };
+
+    build_finiteproto_outbound(
+        u.host,
+        u.port,
+        name,
+        uuid,
+        cid_raw,
+        secret,
+        uri_path.as_deref(),
+        &u.params,
+        true,
+        default_fp,
+    )
 }
 
 fn parse_vmess_uri_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink> {
@@ -687,6 +943,9 @@ fn parse_trojan_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink>
     } else {
         u.fragment
     };
+    let security = param(&u.params, "security")
+        .unwrap_or("tls")
+        .to_ascii_lowercase();
     let sni = param(&u.params, "sni")
         .or_else(|| param(&u.params, "peer"))
         .map(str::to_string);
@@ -696,16 +955,14 @@ fn parse_trojan_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink>
         .unwrap_or("chrome")
         .to_string();
     let transport = build_transport_from_params(&u.params);
-
-    Ok(ParsedLink {
-        name: name.clone(),
-        outbound: OutboundConfig {
-            outbound_type: "trojan".to_string(),
-            tag: name,
-            server: Some(u.host),
-            server_port: Some(u.port),
-            password: Some(password),
-            tls: Some(TlsConfig {
+    let tls = match security.as_str() {
+        "none" => None,
+        "reality" => {
+            let pbk = param(&u.params, "pbk")
+                .ok_or_else(|| anyhow::anyhow!("trojan reality link missing pbk"))?
+                .to_string();
+            let sid = param(&u.params, "sid").unwrap_or("").to_string();
+            Some(TlsConfig {
                 enabled: true,
                 server_name: sni,
                 insecure,
@@ -715,8 +972,37 @@ fn parse_trojan_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink>
                     enabled: true,
                     fingerprint: fp,
                 }),
+                reality: Some(RealityConfig {
+                    enabled: true,
+                    public_key: pbk,
+                    short_id: sid,
+                }),
                 ..Default::default()
+            })
+        }
+        _ => Some(TlsConfig {
+            enabled: true,
+            server_name: sni,
+            insecure,
+            fragment: param_fragment(&u.params),
+            alpn: parse_alpn(&u.params),
+            utls: Some(UtlsConfig {
+                enabled: true,
+                fingerprint: fp,
             }),
+            ..Default::default()
+        }),
+    };
+
+    Ok(ParsedLink {
+        name: name.clone(),
+        outbound: OutboundConfig {
+            outbound_type: "trojan".to_string(),
+            tag: name,
+            server: Some(u.host),
+            server_port: Some(u.port),
+            password: Some(password),
+            tls,
             transport,
             ..Default::default()
         },
@@ -745,10 +1031,10 @@ fn parse_ss_link(rest: &str) -> Result<ParsedLink> {
     let body = body.trim_end_matches('/');
 
     let (method, password, host, port) = if let Some((user_raw, hp)) = body.rsplit_once('@') {
-        let (m, p) = if let Some((m_raw, p_raw)) = user_raw.split_once(':') {
-            (percent_decode(m_raw), percent_decode(p_raw))
+        let user_dec = percent_decode(user_raw);
+        let (m, p) = if let Some((m_dec, p_dec)) = user_dec.split_once(':') {
+            (m_dec.to_string(), p_dec.to_string())
         } else {
-            let user_dec = percent_decode(user_raw);
             let decoded = String::from_utf8(decode_b64_flexible(&user_dec)?)
                 .context("SS userinfo not UTF-8")?;
             let (m, p) = decoded
@@ -2053,6 +2339,140 @@ mod tests {
                 None
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn parses_finiteproto_direct_and_vless_v2_links() {
+        let sec = "a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff01";
+        assert!(is_supported_link_scheme(&format!(
+            "fp://client1:{sec}@cdn.example.com:443?path=%2Fcdn-bridge#FP-Direct"
+        )));
+        assert!(is_supported_link_scheme(&format!(
+            "finiteproto://client1:{sec}@cdn.example.com/custom-fp#FP-Alias"
+        )));
+
+        let direct = parse_proxy_link(
+            &format!(
+                "fp://client1:{sec}@cdn.example.com:8443/alt-path?host=edge.example.com&sni=edge.example.com&fp_method=head_get#FP-CDN"
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].name, "FP-CDN");
+        assert_eq!(direct[0].outbound.outbound_type, "finiteproto");
+        assert_eq!(
+            direct[0].outbound.server.as_deref(),
+            Some("cdn.example.com")
+        );
+        assert_eq!(direct[0].outbound.server_port, Some(8443));
+        assert_eq!(direct[0].outbound.client_id.as_deref(), Some("client1"));
+        assert_eq!(direct[0].outbound.secret.as_deref(), Some(sec));
+        assert_eq!(direct[0].outbound.path.as_deref(), Some("/alt-path"));
+        assert_eq!(direct[0].outbound.host.as_deref(), Some("edge.example.com"));
+        assert_eq!(direct[0].outbound.method.as_deref(), Some("head_get"));
+        let tls = direct[0].outbound.tls.as_ref().expect("default TLS");
+        assert!(tls.enabled);
+        assert_eq!(tls.alpn.0, vec!["http/1.1".to_string()]);
+
+        // VLESS-wrapped FiniteProto v2 link with omitted security= defaults to TLS + forced http/1.1 ALPN
+        let vless_fp_default_tls = format!(
+            "vless://11111111-2222-3333-4444-555555555555@cdn.example.com:443?type=xhttp&alpn=h2,http/1.1&mode=finiteproto&fp_id=cid3&fp_secret={sec}#VLESS-FP-TLS"
+        );
+        let parsed_tls = parse_proxy_link(&vless_fp_default_tls, None).unwrap();
+        let tls_v = parsed_tls[0]
+            .outbound
+            .tls
+            .as_ref()
+            .expect("VLESS FP defaults to TLS");
+        assert!(tls_v.enabled);
+        assert_eq!(tls_v.alpn.0, vec!["http/1.1".to_string()]);
+
+        // VLESS-wrapped FiniteProto v2 link with explicit security=none stays plaintext
+        let vless_fp = format!(
+            "vless://11111111-2222-3333-4444-555555555555@cdn.example.com:443?encryption=none&security=none&type=xhttp&host=cdn.example.com&path=%2Fcdn-bridge&mode=finiteproto&fp_v=2&fp_id=cid2&fp_secret={sec}&fp_method=post#VLESS-FP"
+        );
+        let parsed = parse_proxy_link(&vless_fp, None).unwrap();
+        assert_eq!(parsed[0].outbound.outbound_type, "finiteproto");
+        assert_eq!(parsed[0].outbound.client_id.as_deref(), Some("cid2"));
+        assert_eq!(parsed[0].outbound.method.as_deref(), Some("post"));
+        assert!(parsed[0].outbound.tls.is_none());
+
+        // Legacy v1 or missing secret MUST be rejected
+        assert!(
+            parse_proxy_link(
+                "fp://11111111-2222-3333-4444-555555555555@cdn.example.com:443#Legacy",
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            parse_proxy_link(
+                "fp://cid1:0000000000000000000000000000000000000000000000000000000000000000@cdn.example.com:443#Zero",
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            parse_proxy_link(
+                &format!("vless://11111111-2222-3333-4444-555555555555@cdn.example.com:443?mode=finiteproto&fp_v=1&fp_id=c&fp_secret={sec}"),
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_slash_in_password_ss2022_encoded_colon_grpc_and_trojan_security() {
+        // 1. Slash in Trojan password before `@` + security=none + gRPC leading `/` & authority
+        let tr = parse_proxy_link(
+            "trojan://abc/def+123@proxy.example.com:8443/?security=none&type=grpc&serviceName=/my-svc&authority=auth.example.com#TrNone",
+            None,
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(tr.outbound.password.as_deref(), Some("abc/def+123"));
+        assert_eq!(tr.outbound.server.as_deref(), Some("proxy.example.com"));
+        assert_eq!(tr.outbound.server_port, Some(8443));
+        assert!(tr.outbound.tls.is_none());
+        let tp = tr.outbound.transport.as_ref().unwrap().as_config().unwrap();
+        assert_eq!(tp.service_name.as_deref(), Some("my-svc"));
+        assert_eq!(tp.host.0, vec!["auth.example.com"]);
+
+        // 2. Trojan with security=reality
+        let tr_r = parse_proxy_link(
+            "trojan://secret@1.2.3.4:443?security=reality&sni=example.com&pbk=pub123&sid=abcd#TrReal",
+            None,
+        )
+        .unwrap()
+        .remove(0);
+        let reality = tr_r
+            .outbound
+            .tls
+            .as_ref()
+            .unwrap()
+            .reality
+            .as_ref()
+            .unwrap();
+        assert!(reality.enabled);
+        assert_eq!(reality.public_key, "pub123");
+        assert_eq!(reality.short_id, "abcd");
+
+        // 3. SIP022 SS-2022 with percent-encoded `%3A` between method and base64 key
+        let ss = parse_proxy_link(
+            "ss://2022-blake3-aes-128-gcm%3A4L4k8pM2nQ9rT1vX3zB5cA%3D%3D@ss.example.com:8388#SS22",
+            None,
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(
+            ss.outbound.method.as_deref(),
+            Some("2022-blake3-aes-128-gcm")
+        );
+        assert_eq!(
+            ss.outbound.password.as_deref(),
+            Some("4L4k8pM2nQ9rT1vX3zB5cA==")
         );
     }
 }

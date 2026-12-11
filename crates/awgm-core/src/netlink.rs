@@ -40,6 +40,8 @@ const NLM_F_ROOT: u16 = 0x0100;
 const NLM_F_MATCH: u16 = 0x0200;
 #[cfg(target_os = "linux")]
 const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
+#[cfg(target_os = "linux")]
+const NLM_F_REPLACE: u16 = 0x0100;
 const NLM_F_EXCL: u16 = 0x0200;
 const NLM_F_CREATE: u16 = 0x0400;
 
@@ -800,15 +802,22 @@ mod linux_impl {
             let mut installed = Vec::with_capacity(unique.len());
             for spec in unique {
                 seq = seq.wrapping_add(1).max(1);
-                let msg = encode_rtm_route_msg(
-                    RTM_NEWROUTE,
-                    NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
-                    seq,
-                    pid,
-                    &spec,
-                    oif_index,
-                );
-                let res = send_and_await_ack(&fd, &msg, seq).and_then(|code| {
+                let mut flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+                let msg = encode_rtm_route_msg(RTM_NEWROUTE, flags, seq, pid, &spec, oif_index);
+                let mut code = send_and_await_ack(&fd, &msg, seq);
+                // In dedicated policy tables (not `main`), replace any stale leftover route from
+                // a previously killed worker rather than failing startup with EEXIST.
+                if let Ok(err_code) = code
+                    && err_code == -libc::EEXIST
+                    && spec.table != RT_TABLE_MAIN
+                {
+                    seq = seq.wrapping_add(1).max(1);
+                    flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
+                    let rep_msg =
+                        encode_rtm_route_msg(RTM_NEWROUTE, flags, seq, pid, &spec, oif_index);
+                    code = send_and_await_ack(&fd, &rep_msg, seq);
+                }
+                let res = code.and_then(|code| {
                     if code == 0 {
                         Ok(())
                     } else {

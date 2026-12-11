@@ -345,7 +345,11 @@ fn spawn_hy2_udp_demux(conn: Connection, demux: UdpDemuxMap) -> tokio::task::Joi
             };
 
             if let Some(pkt) = complete {
-                let tx_opt = demux.read().unwrap().get(&sid).cloned();
+                let tx_opt = demux
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&sid)
+                    .cloned();
                 if let Some(tx) = tx_opt {
                     let _ = tx.try_send(pkt);
                 }
@@ -439,7 +443,10 @@ impl Outbound for Hysteria2Outbound {
             }
             let sid = self.next_udp_sid.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = mpsc::channel(128);
-            sess.udp_demux.write().unwrap().insert(sid, tx);
+            sess.udp_demux
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(sid, tx);
             Ok(Box::new(Hy2UdpStream {
                 sess,
                 session_id: sid,
@@ -1074,7 +1081,7 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
         if bufs.is_empty() || meta.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let mut raw = self.rx_scratch.lock().unwrap();
+        let mut raw = self.rx_scratch.lock().unwrap_or_else(|e| e.into_inner());
         // H7: Loop on runt packets (< 9 bytes) so epoll readiness is always re-armed cleanly.
         loop {
             let mut rbuf = ReadBuf::new(&mut raw);

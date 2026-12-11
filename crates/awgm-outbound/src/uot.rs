@@ -6,6 +6,8 @@ use tokio::sync::Mutex;
 
 use awgm_proto::{BoxFuture, PacketStream, ProxyStream, TargetAddr};
 
+use crate::replay::ReplayReader;
+
 pub const UOT_V2_MAGIC_HOST: &str = "sp.v2.udp-over-tcp.arpa";
 const UOT_ATYP_IPV4: u8 = 0x00;
 const UOT_ATYP_IPV6: u8 = 0x01;
@@ -13,7 +15,7 @@ const UOT_ATYP_DOMAIN: u8 = 0x02;
 
 /// Bidirectional sing-box UoT v2 (`SagerNet/sing/common/uot`) packet stream over any `AsyncRead`/`AsyncWrite`.
 pub struct UotV2PacketStream<R = ReadHalf<ProxyStream>, W = WriteHalf<ProxyStream>> {
-    reader: Mutex<R>,
+    reader: Mutex<ReplayReader<R>>,
     writer: Mutex<W>,
 }
 
@@ -21,7 +23,7 @@ impl UotV2PacketStream<ReadHalf<ProxyStream>, WriteHalf<ProxyStream>> {
     pub fn from_stream(stream: ProxyStream) -> Self {
         let (r, w) = tokio::io::split(stream);
         Self {
-            reader: Mutex::new(r),
+            reader: Mutex::new(ReplayReader::new(r)),
             writer: Mutex::new(w),
         }
     }
@@ -30,7 +32,7 @@ impl UotV2PacketStream<ReadHalf<ProxyStream>, WriteHalf<ProxyStream>> {
 impl<R, W> UotV2PacketStream<R, W> {
     pub fn new(reader: R, writer: W) -> Self {
         Self {
-            reader: Mutex::new(reader),
+            reader: Mutex::new(ReplayReader::new(reader)),
             writer: Mutex::new(writer),
         }
     }
@@ -150,12 +152,14 @@ where
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
             let mut r = self.reader.lock().await;
+            r.begin();
             let addr = decode_uot_addr_async(&mut *r).await?;
             let mut len_b = [0u8; 2];
             r.read_exact(&mut len_b).await?;
             let len = u16::from_be_bytes(len_b) as usize;
             let mut pkt = vec![0u8; len];
             r.read_exact(&mut pkt).await?;
+            r.commit();
             let n = len.min(buf.len());
             buf[..n].copy_from_slice(&pkt[..n]);
             Ok((n, addr))

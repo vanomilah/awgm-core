@@ -25,8 +25,9 @@ pub mod wire;
 
 pub use cache::{
     AdaptiveCacheConfig, AdaptiveStrategyCache, CacheMetrics, CacheMetricsSnapshot, CacheSnapshot,
-    EntrySnapshot, FailureKind, InstantClock, MonotonicClock, ProbePermit, RotationOutcome,
-    SelectionPlan, TargetHint, build_lookup_keys,
+    DetailedCacheSnapshot, DetailedEntrySnapshot, DetailedStrategyScore, EntrySnapshot,
+    FailureKind, InstantClock, MonotonicClock, ProbePermit, RotationOutcome, SelectionPlan,
+    TargetHint, build_lookup_keys,
 };
 #[cfg(unix)]
 pub use dialer::DesyncTcpDialer;
@@ -35,7 +36,8 @@ pub use dialer::{
     DirectTcpConnector, FallbackConnectFuture, FallbackStream, FallbackTcpConnector,
     InterfaceFallbackTcpConnector, MAX_HELD_QUIC_INITIALS, RelayStats, TokioDirectTcpConnector,
     UdpIngressAction, bind_udp_with_options, classify_close, classify_desync_error,
-    classify_io_error, connect_tcp_with_options, relay_tcp_bidirectional,
+    classify_io_error, connect_tcp_with_observer, connect_tcp_with_options,
+    relay_tcp_bidirectional,
 };
 pub use error::{DesyncError, Result};
 #[cfg(unix)]
@@ -68,17 +70,21 @@ pub use quic::{
     QUIC_MIN_INITIAL_SIZE, QuicDesyncConfig, QuicDesyncPlan, QuicFakeKind, QuicFrameOrder,
     build_fake_quic_initial, execute_quic_plan_on_socket, plan_quic_desync,
 };
+#[cfg(target_os = "linux")]
+pub use sock::LinuxRawTcpSession;
 pub use sock::{
-    DEFAULT_FALLBACK_TTL, TcpRawContext, TtlGuard, bind_to_device, get_ip_ttl, infer_auto_ttl,
-    send_oob_byte, send_raw_ip_packet, set_ip_ttl, set_sock_mark, set_tcp_cork, set_tcp_nodelay,
+    DEFAULT_FALLBACK_TTL, SynAckObs, SynAckObserver, TcpRawContext, TtlGuard, bind_to_device,
+    get_ip_ttl, infer_auto_ttl, parse_ipv4_synack_packet, probe_raw_tcp_capability, send_oob_byte,
+    send_raw_ip_packet, set_ip_ttl, set_sock_mark, set_tcp_cork, set_tcp_nodelay,
+};
+pub use tcp::{
+    DEFAULT_FAKE_SNI, FakePlacement, LinuxRawPacketSink, MAX_QUEUED_RAW_FLIGHT, MAX_TCP_REPEATS,
+    RawPacketSink, RawWireOp, SegmentOrder, TcpDesyncConfig, TcpDesyncMode, TcpDesyncPlan,
+    TcpFooling, TcpPlanAction, apply_observed_ttl, execute_tcp_raw_plan, execute_tcp_stream_plan,
+    materialize_tcp_raw_ops, plan_needs_raw_real_segments, plan_tcp_desync,
 };
 #[cfg(unix)]
-pub use tcp::execute_tcp_stream_plan_tokio;
-pub use tcp::{
-    DEFAULT_FAKE_SNI, FakePlacement, LinuxRawPacketSink, MAX_TCP_REPEATS, RawPacketSink, RawWireOp,
-    SegmentOrder, TcpDesyncConfig, TcpDesyncMode, TcpDesyncPlan, TcpFooling, TcpPlanAction,
-    execute_tcp_raw_plan, execute_tcp_stream_plan, materialize_tcp_raw_ops, plan_tcp_desync,
-};
+pub use tcp::{execute_tcp_plan_tokio, execute_tcp_raw_plan_tokio, execute_tcp_stream_plan_tokio};
 pub use wire::{
     Ipv6ExtHeader, MAX_RAW_TCP_PAYLOAD, TcpSegmentParams, build_fake_tls_client_hello,
     build_fake_tls_handshake, build_tcp_packet, corrupt_checksum, fragment_ip_packet,

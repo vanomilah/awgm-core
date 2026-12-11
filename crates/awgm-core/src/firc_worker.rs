@@ -20,9 +20,7 @@ use awgm_inbound::relay::{InboundRuntime, normalize_sockaddr, relay_tcp_forced};
 use awgm_inbound::run_tun_channel_with_ready;
 use awgm_outbound::block::BlockOutbound;
 use awgm_outbound::direct::DialOptions;
-use awgm_outbound::{
-    OutboundRegistry, build_leaf_outbound, probe_outbound_delay, probe_outbound_delay_timed,
-};
+use awgm_outbound::{OutboundRegistry, build_leaf_outbound, probe_outbound_delay_timed};
 use awgm_proto::config::{
     Config, InboundConfig, InboundUser, OutboundConfig, RouteConfig, StringOrVec, TunChannelConfig,
 };
@@ -41,8 +39,55 @@ const CTL_MAP_MAX: usize = 65_536;
 const CTL_ASK_MAX: usize = 256;
 const FIRC_LINE_MAX_BYTES: usize = 1023; // `fircd` `FIRC_TUN_LINE_MAX = 1024` including '\n'
 const PROBE_URL: &str = "http://www.gstatic.com/generate_204";
+const MAX_PROBE_URLS: usize = 8;
 const MISS_WAIT_TIMEOUT: Duration = Duration::from_millis(1500);
 const NO_NODE_RETRY_SECS: u32 = 5;
+const DESYNC_STATS_MAX_BYTES: usize = 512 * 1024;
+static DESYNC_STATS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProbeMatchMode {
+    #[default]
+    Any,
+    All,
+}
+
+impl ProbeMatchMode {
+    fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "any" | "or" => Ok(Self::Any),
+            "all" | "and" => Ok(Self::All),
+            other => bail!("invalid --probe-match '{other}' (expected any|all)"),
+        }
+    }
+}
+
+fn validate_and_push_probe_url(
+    dst: &mut Vec<String>,
+    raw: &str,
+    require_non_empty: bool,
+) -> Result<()> {
+    let mut added_any = false;
+    for part in raw.split([',', '\n']) {
+        let u = part.trim();
+        if u.is_empty() {
+            continue;
+        }
+        awgm_outbound::registry::validate_probe_url(u)
+            .with_context(|| format!("invalid --probe-url '{u}'"))?;
+        added_any = true;
+        if !dst.iter().any(|existing| existing == u) {
+            if dst.len() >= MAX_PROBE_URLS {
+                bail!("too many --probe-url entries (max {MAX_PROBE_URLS})");
+            }
+            dst.push(u.to_string());
+        }
+    }
+    if require_non_empty && !added_any {
+        bail!("--probe-url requires at least one non-empty http:// or https:// URL");
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpreadMode {
@@ -86,6 +131,8 @@ pub struct FircArgs {
     pub no_retry: bool,
     pub list: bool,
     pub probe: bool,
+    pub probe_urls: Vec<String>,
+    pub probe_match: ProbeMatchMode,
     pub jobs: usize,
     pub want_nodes: Vec<usize>,
     pub show_version: bool,
@@ -118,6 +165,8 @@ impl Default for FircArgs {
             no_retry: false,
             list: false,
             probe: false,
+            probe_urls: Vec::new(),
+            probe_match: ProbeMatchMode::Any,
             jobs: 1,
             want_nodes: Vec::new(),
             show_version: false,
@@ -138,8 +187,28 @@ fn parse_u32_radix(s: &str) -> Result<u32> {
 }
 
 impl FircArgs {
+    /// Returns the effective probe URLs (explicit `--probe-url` / `AWGM_PROBE_URLS`, or default `PROBE_URL`).
+    pub fn effective_probe_urls(&self) -> Vec<String> {
+        if self.probe_urls.is_empty() {
+            vec![PROBE_URL.to_string()]
+        } else {
+            self.probe_urls.clone()
+        }
+    }
+
     pub fn parse(args: &[String]) -> Result<Self> {
+        let env_urls = std::env::var("AWGM_PROBE_URLS").ok();
+        let env_match = std::env::var("AWGM_PROBE_MATCH").ok();
+        Self::parse_with_env(args, env_urls.as_deref(), env_match.as_deref())
+    }
+
+    fn parse_with_env(
+        args: &[String],
+        env_probe_urls: Option<&str>,
+        env_probe_match: Option<&str>,
+    ) -> Result<Self> {
         let mut cfg = Self::default();
+        let mut probe_match_explicit = false;
         let mut i = 0usize;
         let next_val = |idx: &mut usize, flag: &str| -> Result<String> {
             let val = args
@@ -298,6 +367,15 @@ impl FircArgs {
                     cfg.probe = true;
                     i += 1;
                 }
+                "--probe-url" => {
+                    let v = next_val(&mut i, arg)?;
+                    validate_and_push_probe_url(&mut cfg.probe_urls, &v, true)?;
+                }
+                "--probe-match" => {
+                    let v = next_val(&mut i, arg)?;
+                    cfg.probe_match = ProbeMatchMode::parse(&v)?;
+                    probe_match_explicit = true;
+                }
                 "-j" | "--jobs" => {
                     let v = next_val(&mut i, arg)?;
                     let n = parse_u32_radix(&v)? as usize;
@@ -339,6 +417,18 @@ impl FircArgs {
         if cfg.show_version || cfg.show_help {
             return Ok(cfg);
         }
+        if cfg.probe_urls.is_empty()
+            && let Some(env_urls) = env_probe_urls
+            && !env_urls.trim().is_empty()
+        {
+            validate_and_push_probe_url(&mut cfg.probe_urls, env_urls, false)?;
+        }
+        if !probe_match_explicit
+            && let Some(env_match) = env_probe_match
+            && !env_match.trim().is_empty()
+        {
+            cfg.probe_match = ProbeMatchMode::parse(env_match)?;
+        }
         if cfg.control {
             if !cfg.sources.is_empty() {
                 bail!("--control reads nodes from stdin, not positional arguments");
@@ -362,10 +452,10 @@ pub fn print_firc_usage(version: &str) {
          USAGE:\n\
          \tawgm-core firc-worker --control [options]\n\
          \tawgm-core firc-worker [options] <link | file | ->...\n\n\
-         Supported links: vless://, hy2://, hysteria2://, tt://, https://...?d=, trojan://, ss://, anytls://, tuic://, naive://, socks5://, http://\n\
+         Supported links: vless://, fp://, finiteproto://, vmess://, hy2://, hysteria2://, tt://, https://...?d=, trojan://, ss://, anytls://, tuic://, naive://, naive+https://, naive+quic://, mierus://, socks5://, http://, desync://\n\
          Options: -d/--dev, -a/--addr, -r/--route, -T/--table, -A/--active, --by, --interval, --silence, --failback,\n\
                   -t/--timeout, -m/--mark, -b/--bind-dev, --tcp-port, --tcp-pool, --insecure, --ca, --fp,\n\
-                  --no-probe, --no-retry, -l/--list, -p/--probe, -j/--jobs, -n/--node"
+                  --no-probe, --no-retry, -l/--list, -p/--probe, --probe-url, --probe-match, -j/--jobs, -n/--node"
     );
 }
 
@@ -404,10 +494,16 @@ impl FircPoolOutbound {
         })
     }
 
-    fn set_candidates_and_active(&self, candidates: Vec<PoolNode>, active: Vec<usize>) {
+    fn set_candidates_and_active(
+        &self,
+        candidates: Vec<PoolNode>,
+        active: Vec<usize>,
+    ) -> Vec<PoolNode> {
         let mut g = self.state.write().unwrap_or_else(|e| e.into_inner());
-        g.candidates = candidates;
+        let old = std::mem::replace(&mut g.candidates, candidates);
         g.active = active;
+        drop(g);
+        old
     }
 
     fn set_active(&self, active: Vec<usize>) {
@@ -428,7 +524,11 @@ impl FircPoolOutbound {
     /// Replaces the candidate list while keeping exact previously active `(key, server)` endpoints
     /// active (capped to `max_active`) until the asynchronous selection probe finishes, avoiding
     /// both transient blackholes and activating untested sibling endpoints of multi-address links.
-    fn replace_candidates_preserving_active(&self, candidates: Vec<PoolNode>, max_active: usize) {
+    fn replace_candidates_preserving_active(
+        &self,
+        candidates: Vec<PoolNode>,
+        max_active: usize,
+    ) -> Vec<PoolNode> {
         let mut g = self.state.write().unwrap_or_else(|e| e.into_inner());
         let prev_endpoints: HashSet<(String, String)> = g
             .active
@@ -446,8 +546,10 @@ impl FircPoolOutbound {
             })
             .collect();
         preserved.truncate(max_active);
-        g.candidates = candidates;
+        let old = std::mem::replace(&mut g.candidates, candidates);
         g.active = preserved;
+        drop(g);
+        old
     }
 
     fn pick_node(&self, target: &TargetAddr, client_ip: Option<IpAddr>) -> Option<OutboundRef> {
@@ -991,7 +1093,152 @@ enum CtlCmd {
     Close(Vec<String>),
     Inbounds(Vec<String>),
     Wake(Vec<String>),
+    DesyncStats { seq: u64, path: String, clear: bool },
     Eof,
+}
+
+fn is_valid_desync_ctl_path(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.len() > 512
+        || raw.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || raw.ends_with('/')
+        || raw.ends_with('\\')
+        || raw.split(['/', '\\']).any(|seg| seg == "." || seg == "..")
+    {
+        return false;
+    }
+    let p = std::path::Path::new(raw);
+    if !p.is_absolute() {
+        return false;
+    }
+    let mut has_normal_name = false;
+    for comp in p.components() {
+        match comp {
+            std::path::Component::ParentDir | std::path::Component::CurDir => return false,
+            std::path::Component::Normal(_) => has_normal_name = true,
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
+        }
+    }
+    has_normal_name
+        && matches!(
+            p.components().next_back(),
+            Some(std::path::Component::Normal(_))
+        )
+}
+
+fn parse_desync_ctl_line(line: &str) -> Option<(u64, String, bool)> {
+    let mut parts = line.split(' ');
+    let verb = parts.next()?;
+    let clear = match verb {
+        "desync_stats" => false,
+        "desync_clear" => true,
+        _ => return None,
+    };
+    let seq_str = parts.next()?;
+    let path = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let seq: u64 = seq_str.parse().ok()?;
+    if !is_valid_desync_ctl_path(path) {
+        return None;
+    }
+    Some((seq, path.to_string(), clear))
+}
+
+fn validate_desync_stats_dest(dst: &std::path::Path) -> bool {
+    let Some(raw) = dst.to_str() else {
+        return false;
+    };
+    if !is_valid_desync_ctl_path(raw) {
+        return false;
+    }
+    let Some(parent) = dst.parent() else {
+        return false;
+    };
+    let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {
+        return false;
+    };
+    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+        return false;
+    }
+    if let Ok(dst_meta) = std::fs::symlink_metadata(dst)
+        && (dst_meta.file_type().is_symlink() || !dst_meta.file_type().is_file())
+    {
+        return false;
+    }
+    true
+}
+
+fn handle_desync_stats_cmd(pool: &FircPoolOutbound, path: &str, clear: bool) -> bool {
+    let dst = std::path::Path::new(path);
+    if !validate_desync_stats_dest(dst) {
+        return false;
+    }
+    let (cands, active) = pool.snapshot_candidates();
+    let desync_ob = active
+        .iter()
+        .filter_map(|&i| cands.get(i))
+        .find(|n| n.kind == "Desync")
+        .or_else(|| cands.iter().find(|n| n.kind == "Desync"))
+        .map(|n| Arc::clone(&n.outbound));
+    let Some(ob) = desync_ob else {
+        return false;
+    };
+    if clear {
+        let _ = ob.clear_desync_cache();
+    }
+    let Some(mut diag) = ob.desync_status() else {
+        return false;
+    };
+    let mut bytes = match serde_json::to_vec(&diag) {
+        Ok(b) => b,
+        Err(_) => return false,
+    };
+    if bytes.len() > DESYNC_STATS_MAX_BYTES {
+        if let Some(map) = diag.as_object_mut() {
+            map.remove("tcp_cache");
+            map.remove("quic_cache");
+            map.remove("learner");
+        }
+        bytes = match serde_json::to_vec(&diag) {
+            Ok(b) => b,
+            Err(_) => return false,
+        };
+    }
+    if bytes.is_empty() || bytes.len() > DESYNC_STATS_MAX_BYTES {
+        return false;
+    }
+    let tmp_seq = DESYNC_STATS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.tmp.{}.{}",
+        dst.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("desync-stats"),
+        std::process::id(),
+        tmp_seq
+    );
+    let tmp_path = dst.with_file_name(tmp_name);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(&bytes)?;
+        f.flush()?;
+        drop(f);
+        std::fs::rename(&tmp_path, dst)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return false;
+    }
+    true
 }
 
 fn spawn_stdin_reader(initial_done_rx: std::sync::mpsc::Receiver<()>) -> mpsc::Receiver<CtlCmd> {
@@ -1016,28 +1263,32 @@ fn spawn_stdin_reader(initial_done_rx: std::sync::mpsc::Receiver<()>) -> mpsc::R
                     if cmd.is_empty() {
                         continue;
                     }
-                    let block_res = match cmd {
-                        "nodes" => {
-                            read_block(&mut reader, CTL_STDIN_MAX, usize::MAX).map(CtlCmd::Nodes)
-                        }
-                        "map" => read_block(&mut reader, usize::MAX, CMD_MAX_LINES)
-                            .map(|lines| CtlCmd::Map { lines, all: false }),
-                        "mapall" => read_block(&mut reader, usize::MAX, CMD_MAX_LINES)
-                            .map(|lines| CtlCmd::Map { lines, all: true }),
-                        "close" => {
-                            read_block(&mut reader, usize::MAX, CMD_MAX_LINES).map(CtlCmd::Close)
-                        }
-                        "inbounds" => {
-                            read_block(&mut reader, usize::MAX, CMD_MAX_LINES).map(CtlCmd::Inbounds)
-                        }
-                        "wake" => {
-                            read_block(&mut reader, CTL_STDIN_MAX, usize::MAX).map(CtlCmd::Wake)
-                        }
-                        other => {
-                            log::warn!("firc-worker stdin: unknown command '{other}' — ignored");
-                            continue;
-                        }
-                    };
+                    let block_res =
+                        match cmd {
+                            "nodes" => read_block(&mut reader, CTL_STDIN_MAX, usize::MAX)
+                                .map(CtlCmd::Nodes),
+                            "map" => read_block(&mut reader, CTL_STDIN_MAX, CMD_MAX_LINES)
+                                .map(|lines| CtlCmd::Map { lines, all: false }),
+                            "mapall" => read_block(&mut reader, CTL_STDIN_MAX, CMD_MAX_LINES)
+                                .map(|lines| CtlCmd::Map { lines, all: true }),
+                            "close" => read_block(&mut reader, CTL_STDIN_MAX, CMD_MAX_LINES)
+                                .map(CtlCmd::Close),
+                            "inbounds" => read_block(&mut reader, CTL_STDIN_MAX, CMD_MAX_LINES)
+                                .map(CtlCmd::Inbounds),
+                            "wake" => {
+                                read_block(&mut reader, CTL_STDIN_MAX, usize::MAX).map(CtlCmd::Wake)
+                            }
+                            other => {
+                                if let Some((seq, path, clear)) = parse_desync_ctl_line(other) {
+                                    ReadBlock::Ok(CtlCmd::DesyncStats { seq, path, clear })
+                                } else {
+                                    log::warn!(
+                                        "firc-worker stdin: unknown command '{other}' — ignored"
+                                    );
+                                    continue;
+                                }
+                            }
+                        };
                     match block_res {
                         ReadBlock::Ok(c) => {
                             if tx.blocking_send(c).is_err() {
@@ -1047,13 +1298,6 @@ fn spawn_stdin_reader(initial_done_rx: std::sync::mpsc::Receiver<()>) -> mpsc::R
                         ReadBlock::Eof => {
                             log::warn!(
                                 "firc-worker stdin closed mid-command '{cmd}' — shutting down"
-                            );
-                            let _ = tx.blocking_send(CtlCmd::Eof);
-                            break;
-                        }
-                        ReadBlock::Oversized => {
-                            log::warn!(
-                                "firc-worker stdin command '{cmd}' exceeded max block size — shutting down"
                             );
                             let _ = tx.blocking_send(CtlCmd::Eof);
                             break;
@@ -1070,7 +1314,6 @@ fn spawn_stdin_reader(initial_done_rx: std::sync::mpsc::Receiver<()>) -> mpsc::R
 enum ReadBlock<T> {
     Ok(T),
     Eof,
-    Oversized,
 }
 
 impl<T> ReadBlock<T> {
@@ -1078,7 +1321,6 @@ impl<T> ReadBlock<T> {
         match self {
             Self::Ok(v) => ReadBlock::Ok(f(v)),
             Self::Eof => ReadBlock::Eof,
-            Self::Oversized => ReadBlock::Oversized,
         }
     }
 }
@@ -1090,19 +1332,30 @@ fn read_block<R: BufRead>(
 ) -> ReadBlock<Vec<String>> {
     let mut lines = Vec::new();
     let mut total_bytes = 0usize;
+    let mut truncated = false;
     let mut buf = String::new();
     loop {
         buf.clear();
         match reader.read_line(&mut buf) {
             Ok(0) | Err(_) => return ReadBlock::Eof,
             Ok(n) => {
-                total_bytes = total_bytes.saturating_add(n);
-                if total_bytes > max_bytes {
-                    return ReadBlock::Oversized;
-                }
                 let trimmed = buf.trim_end_matches(['\r', '\n']);
                 if trimmed.is_empty() {
+                    if truncated {
+                        log::warn!(
+                            "firc-worker stdin block exceeded {max_bytes} bytes; truncated to {} line(s)",
+                            lines.len()
+                        );
+                    }
                     return ReadBlock::Ok(lines);
+                }
+                if truncated {
+                    continue;
+                }
+                total_bytes = total_bytes.saturating_add(n);
+                if total_bytes > max_bytes {
+                    truncated = true;
+                    continue;
                 }
                 if lines.len() < max_lines {
                     lines.push(trimmed.to_string());
@@ -1186,6 +1439,7 @@ fn build_nodes_from_lines(
                 continue;
             }
             let server_str = if item.outbound.outbound_type == "desync" {
+                item.outbound.tag = format!("firc-{}", args.dev);
                 let label = item
                     .outbound
                     .preset
@@ -1310,6 +1564,11 @@ fn build_probe_entries(lines: &[String], args: &FircArgs) -> Vec<ProbeEntry> {
                 continue;
             }
             let server_str = if item.outbound.outbound_type == "desync" {
+                item.outbound.tag = format!("firc-probe-{}", args.dev);
+                item.outbound
+                    .adaptive
+                    .get_or_insert_with(Default::default)
+                    .cache_file = Some("off".to_string());
                 let label = item
                     .outbound
                     .preset
@@ -1359,23 +1618,99 @@ fn build_probe_entries(lines: &[String], args: &FircArgs) -> Vec<ProbeEntry> {
     entries
 }
 
+/// Probes `ob` against one or more HTTP/HTTPS URLs using `match_mode`:
+/// - `ProbeMatchMode::Any`: succeeds as soon as any probe URL responds (cancelling slower probes).
+/// - `ProbeMatchMode::All`: requires every probe URL to succeed within `timeout_ms` (returning max timings).
+async fn probe_outbound_multi_timed(
+    ob: OutboundRef,
+    urls: &[String],
+    match_mode: ProbeMatchMode,
+    timeout_ms: u64,
+) -> Result<(u32, u32)> {
+    if urls.is_empty() {
+        return probe_outbound_delay_timed(ob, PROBE_URL, timeout_ms).await;
+    }
+    if urls.len() == 1 {
+        return probe_outbound_delay_timed(ob, &urls[0], timeout_ms).await;
+    }
+    let mut set = JoinSet::new();
+    for url in urls.iter().cloned() {
+        let ob_c = Arc::clone(&ob);
+        set.spawn(async move {
+            let res = probe_outbound_delay_timed(ob_c, &url, timeout_ms).await;
+            (url, res)
+        });
+    }
+    match match_mode {
+        ProbeMatchMode::Any => {
+            let mut last_err: Option<anyhow::Error> = None;
+            while let Some(joined) = set.join_next().await {
+                if let Ok((_url, res)) = joined {
+                    match res {
+                        Ok(timing) => {
+                            set.abort_all();
+                            return Ok(timing);
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all probe URLs failed")))
+        }
+        ProbeMatchMode::All => {
+            let mut max_hs: u32 = 0;
+            let mut max_ttfb: u32 = 0;
+            let mut succeeded = 0usize;
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok((_url, Ok((hs, ttfb)))) => {
+                        succeeded += 1;
+                        max_hs = max_hs.max(hs);
+                        max_ttfb = max_ttfb.max(ttfb);
+                    }
+                    Ok((url, Err(e))) => {
+                        set.abort_all();
+                        return Err(e.context(format!("probe URL '{url}' failed")));
+                    }
+                    Err(e) => {
+                        set.abort_all();
+                        bail!("probe task panicked: {e}");
+                    }
+                }
+            }
+            if succeeded != urls.len() {
+                bail!("only {succeeded}/{} probe URLs succeeded", urls.len());
+            }
+            Ok((max_hs, max_ttfb))
+        }
+    }
+}
+
 /// Probes all expanded endpoints for a single input node index and returns exactly ONE result:
 /// fastest succeeding endpoint if any answers, or the last error if all fail.
 async fn probe_node_group(
     nodes: Vec<PoolNode>,
+    probe_urls: Arc<[String]>,
+    probe_match: ProbeMatchMode,
     timeout_ms: u64,
 ) -> (i32, String, Result<(u32, u32)>) {
     let idx = nodes[0].index;
     let name = nodes[0].name.clone();
     if nodes.len() == 1 {
-        let res =
-            probe_outbound_delay_timed(Arc::clone(&nodes[0].outbound), PROBE_URL, timeout_ms).await;
+        let res = probe_outbound_multi_timed(
+            Arc::clone(&nodes[0].outbound),
+            &probe_urls,
+            probe_match,
+            timeout_ms,
+        )
+        .await;
         return (idx, name, res);
     }
     let mut inner = JoinSet::new();
     for n in nodes {
+        let urls_c = Arc::clone(&probe_urls);
         inner.spawn(async move {
-            let r = probe_outbound_delay_timed(n.outbound, PROBE_URL, timeout_ms).await;
+            let r = probe_outbound_multi_timed(n.outbound, &urls_c, probe_match, timeout_ms).await;
             (n.name, r)
         });
     }
@@ -1585,6 +1920,8 @@ async fn select_active_nodes(
     max_active: usize,
     timeout_s: u64,
     no_probe: bool,
+    probe_urls: &[String],
+    probe_match: ProbeMatchMode,
 ) -> Vec<usize> {
     if candidates.is_empty() {
         return Vec::new();
@@ -1599,9 +1936,14 @@ async fn select_active_nodes(
         if active_indices.contains(&node.index) {
             continue;
         }
-        if probe_outbound_delay(Arc::clone(&node.outbound), PROBE_URL, timeout_ms)
-            .await
-            .is_ok()
+        if probe_outbound_multi_timed(
+            Arc::clone(&node.outbound),
+            probe_urls,
+            probe_match,
+            timeout_ms,
+        )
+        .await
+        .is_ok()
         {
             active_indices.insert(node.index);
             active.push(idx);
@@ -1681,14 +2023,17 @@ async fn reconcile_inbounds(
         })
         .collect();
     for port in to_remove {
-        pinned_outbounds
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&port);
         if let Some(old) = running.remove(&port) {
             old.stats.close_all();
             old.handle.abort();
             let _ = old.handle.await;
+        }
+        let removed_ob = pinned_outbounds
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&port);
+        if let Some(ob) = removed_ob {
+            let _ = tokio::task::spawn_blocking(move || ob.flush_desync_cache()).await;
         }
     }
 
@@ -1875,6 +2220,14 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
         return Ok(());
     }
 
+    // Ensure the worker terminates cleanly with SIGTERM if its parent (`fircd`) dies abruptly.
+    #[cfg(target_os = "linux")]
+    if cfg.control {
+        unsafe {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+        }
+    }
+
     // Read initial nodes (blocking stdin before control loop, or positional sources)
     let (init_done_tx, init_done_rx) = std::sync::mpsc::channel::<()>();
     let initial_lines = if cfg.control {
@@ -1883,9 +2236,6 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
         match read_block(&mut reader, CTL_STDIN_MAX, usize::MAX) {
             ReadBlock::Ok(lines) => lines,
             ReadBlock::Eof => return Ok(()),
-            ReadBlock::Oversized => {
-                bail!("initial --control node block exceeded {CTL_STDIN_MAX} bytes")
-            }
         }
     } else {
         load_standalone_lines(&cfg)?
@@ -1906,22 +2256,25 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
             entries = filtered;
         }
         let timeout_ms = cfg.timeout_s * 1000;
+        let probe_urls: Arc<[String]> = cfg.effective_probe_urls().into();
+        let probe_match = cfg.probe_match;
         let sem = Arc::new(tokio::sync::Semaphore::new(cfg.jobs));
         let mut set = JoinSet::new();
         let stdout = std::io::stdout();
-        let mut out = stdout.lock();
         for entry in entries {
             match entry {
                 ProbeEntry::Skipped { idx, name, why } => {
                     let line = format_probe_line(idx, &name, &Err(anyhow::anyhow!(why)));
+                    let mut out = stdout.lock();
                     let _ = writeln!(out, "{line}");
                     let _ = out.flush();
                 }
                 ProbeEntry::Ready { nodes, .. } => {
                     let sem_c = Arc::clone(&sem);
+                    let urls_c = Arc::clone(&probe_urls);
                     set.spawn(async move {
                         let _p = sem_c.acquire().await.ok();
-                        probe_node_group(nodes, timeout_ms).await
+                        probe_node_group(nodes, urls_c, probe_match, timeout_ms).await
                     });
                 }
             }
@@ -1933,6 +2286,7 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                     ok_any = true;
                 }
                 let line = format_probe_line(idx, &name, &res);
+                let mut out = stdout.lock();
                 let _ = writeln!(out, "{line}");
                 let _ = out.flush();
             }
@@ -1989,15 +2343,23 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
     let mut probe_task: Option<ActiveProbe> = None;
     let mut initial_emitted_sync = false;
     if cfg.no_retry || cfg.no_probe || all_nodes.len() <= 1 {
-        let initial_active =
-            select_active_nodes(&all_nodes, cfg.active, cfg.timeout_s, cfg.no_probe).await;
+        let probe_urls = cfg.effective_probe_urls();
+        let initial_active = select_active_nodes(
+            &all_nodes,
+            cfg.active,
+            cfg.timeout_s,
+            cfg.no_probe,
+            &probe_urls,
+            cfg.probe_match,
+        )
+        .await;
         if cfg.no_retry && initial_active.is_empty() {
             bail!("no proxy candidate answered at startup (--no-retry)");
         }
-        pool.set_candidates_and_active(all_nodes.clone(), initial_active);
+        let _ = pool.set_candidates_and_active(all_nodes, initial_active);
         initial_emitted_sync = true;
     } else {
-        pool.set_candidates_and_active(all_nodes.clone(), Vec::new());
+        let _ = pool.set_candidates_and_active(all_nodes, Vec::new());
     }
 
     // Build separate StatsRegistry instances for TUN vs `--tcp-port` so byte deltas never double-count.
@@ -2155,9 +2517,21 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
 
     // Install requested kernel routes via pure-Rust Linux rtnetlink (RAII cleanup on exit/failure).
     let route_table = cfg.table.unwrap_or(crate::netlink::RT_TABLE_MAIN);
-    let mut route_specs = Vec::with_capacity(cfg.routes.len());
+    let mut route_specs = Vec::with_capacity(cfg.routes.len() + 1);
     for raw in &cfg.routes {
-        route_specs.push(crate::netlink::parse_route_spec(raw, route_table)?);
+        // In RT_TABLE_MAIN, split `default` into `0.0.0.0/1` + `128.0.0.0/1` (matching `tunvless`)
+        // so the router's primary `0.0.0.0/0` WAN gateway is never clobbered.
+        if raw.trim().eq_ignore_ascii_case("default")
+            && route_table == crate::netlink::RT_TABLE_MAIN
+        {
+            route_specs.push(crate::netlink::parse_route_spec("0.0.0.0/1", route_table)?);
+            route_specs.push(crate::netlink::parse_route_spec(
+                "128.0.0.0/1",
+                route_table,
+            )?);
+        } else {
+            route_specs.push(crate::netlink::parse_route_spec(raw, route_table)?);
+        }
     }
     let route_guard = match crate::netlink::NetlinkRouteGuard::install(&actual_dev, &route_specs) {
         Ok(g) => g,
@@ -2203,14 +2577,24 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
         let (cands, act) = pool.snapshot_candidates();
         emit_active_event(&emitter, &cands, &act);
     } else {
-        let cands = all_nodes.clone();
+        let (cands, _) = pool.snapshot_candidates();
         let max_act = cfg.active;
         let timeout_s = cfg.timeout_s;
+        let probe_urls = cfg.effective_probe_urls();
+        let probe_match = cfg.probe_match;
         let generation = probe_gen;
         probe_task = Some(ActiveProbe {
             is_select: true,
             handle: tokio::spawn(async move {
-                let active = select_active_nodes(&cands, max_act, timeout_s, false).await;
+                let active = select_active_nodes(
+                    &cands,
+                    max_act,
+                    timeout_s,
+                    false,
+                    &probe_urls,
+                    probe_match,
+                )
+                .await;
                 ProbeOutcome::Select { generation, active }
             }),
         });
@@ -2243,7 +2627,27 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
     stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     stats_tick.tick().await;
 
-    let shutdown = crate::wait_for_shutdown_signal();
+    let shutdown = async {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sighup = signal(SignalKind::hangup()).ok();
+            tokio::select! {
+                _ = crate::wait_for_shutdown_signal() => {}
+                _ = async {
+                    if let Some(s) = sighup.as_mut() {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            crate::wait_for_shutdown_signal().await;
+        }
+    };
     tokio::pin!(shutdown);
 
     let mut exit_err: Option<anyhow::Error> = None;
@@ -2363,6 +2767,15 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                 match cmd {
                     None | Some(CtlCmd::Eof) => break,
                     Some(CtlCmd::Nodes(lines)) => {
+                        let (cands_to_flush, _) = pool.snapshot_candidates();
+                        if !cands_to_flush.is_empty() {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                for node in &cands_to_flush {
+                                    node.outbound.flush_desync_cache();
+                                }
+                            })
+                            .await;
+                        }
                         let (new_nodes, accepted_links) =
                             build_nodes_from_lines(&lines, &cfg, &mut index_table, true);
                         emitter.emit(&FircEvent::Nodes { count: accepted_links });
@@ -2372,22 +2785,37 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                         probe_gen = probe_gen.wrapping_add(1).max(1);
                         if cfg.no_probe || new_nodes.len() <= 1 {
                             let new_active = select_unique_index_prefix(&new_nodes, cfg.active);
-                            pool.set_candidates_and_active(new_nodes.clone(), new_active.clone());
+                            let old_nodes =
+                                pool.set_candidates_and_active(new_nodes.clone(), new_active.clone());
+                            if !old_nodes.is_empty() {
+                                let _ = tokio::task::spawn_blocking(move || drop(old_nodes)).await;
+                            }
                             emit_active_event(&emitter, &new_nodes, &new_active);
                         } else {
-                            pool.replace_candidates_preserving_active(
+                            let old_nodes = pool.replace_candidates_preserving_active(
                                 new_nodes.clone(),
                                 cfg.active,
                             );
+                            if !old_nodes.is_empty() {
+                                let _ = tokio::task::spawn_blocking(move || drop(old_nodes)).await;
+                            }
                             let max_act = cfg.active;
                             let timeout_s = cfg.timeout_s;
+                            let probe_urls = cfg.effective_probe_urls();
+                            let probe_match = cfg.probe_match;
                             let generation = probe_gen;
                             probe_task = Some(ActiveProbe {
                                 is_select: true,
                                 handle: tokio::spawn(async move {
-                                    let active =
-                                        select_active_nodes(&new_nodes, max_act, timeout_s, false)
-                                            .await;
+                                    let active = select_active_nodes(
+                                        &new_nodes,
+                                        max_act,
+                                        timeout_s,
+                                        false,
+                                        &probe_urls,
+                                        probe_match,
+                                    )
+                                    .await;
                                     ProbeOutcome::Select { generation, active }
                                 }),
                             });
@@ -2418,6 +2846,15 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                         )
                         .await;
                     }
+                    Some(CtlCmd::DesyncStats { seq, path, clear }) => {
+                        let pool_c = Arc::clone(&pool);
+                        let ok = tokio::task::spawn_blocking(move || {
+                            handle_desync_stats_cmd(&pool_c, &path, clear)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        emitter.emit(&FircEvent::DesyncStats { ok, seq });
+                    }
                     Some(CtlCmd::Wake(keys)) => {
                         let (cand_len, _) = pool.counts();
                         if cand_len > 0 {
@@ -2433,12 +2870,20 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                                 // `Active`/`NoNode` emission are preserved.
                                 let max_act = cfg.active;
                                 let timeout_s = cfg.timeout_s;
+                                let probe_urls = cfg.effective_probe_urls();
+                                let probe_match = cfg.probe_match;
                                 probe_task = Some(ActiveProbe {
                                     is_select: true,
                                     handle: tokio::spawn(async move {
-                                        let active =
-                                            select_active_nodes(&cands, max_act, timeout_s, false)
-                                                .await;
+                                        let active = select_active_nodes(
+                                            &cands,
+                                            max_act,
+                                            timeout_s,
+                                            false,
+                                            &probe_urls,
+                                            probe_match,
+                                        )
+                                        .await;
                                         ProbeOutcome::Select { generation, active }
                                     }),
                                 });
@@ -2469,22 +2914,37 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
     if let Some(p) = probe_task.take() {
         p.handle.abort();
     }
-    tcp_flows.close_all();
-    tun_stats.close_all();
-    tcp_stats.close_all();
-    pinned_outbounds
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
     for (_, ib) in running_inbounds {
         ib.stats.close_all();
         ib.handle.abort();
+        let _ = ib.handle.await;
     }
-    drop(route_guard);
+    tcp_flows.close_all();
+    tun_stats.close_all();
+    tcp_stats.close_all();
     tun_handle.abort();
     for h in bg_handles {
         h.abort();
     }
+    let old_pool_cands = pool.set_candidates_and_active(Vec::new(), Vec::new());
+    let drained_pinned: Vec<Arc<dyn Outbound>> = {
+        let mut map = pinned_outbounds.write().unwrap_or_else(|e| e.into_inner());
+        map.drain().map(|(_, ob)| ob).collect()
+    };
+    if !old_pool_cands.is_empty() || !drained_pinned.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || {
+            for node in &old_pool_cands {
+                node.outbound.flush_desync_cache();
+            }
+            for ob in &drained_pinned {
+                ob.flush_desync_cache();
+            }
+            drop(old_pool_cands);
+            drop(drained_pinned);
+        })
+        .await;
+    }
+    drop(route_guard);
     match exit_err {
         Some(e) => Err(e),
         None => Ok(()),
@@ -2509,6 +2969,8 @@ async fn run_health_check_bg(
         };
     }
     let timeout_ms = cfg.timeout_s * 1000;
+    let probe_urls = cfg.effective_probe_urls();
+    let probe_match = cfg.probe_match;
     let mut changed = false;
     let mut events = Vec::new();
 
@@ -2520,7 +2982,14 @@ async fn run_health_check_bg(
             changed = true;
             continue;
         };
-        match probe_outbound_delay(Arc::clone(&node.outbound), PROBE_URL, timeout_ms).await {
+        match probe_outbound_multi_timed(
+            Arc::clone(&node.outbound),
+            &probe_urls,
+            probe_match,
+            timeout_ms,
+        )
+        .await
+        {
             Ok(_) => surviving.push(idx),
             Err(e) => {
                 changed = true;
@@ -2552,9 +3021,14 @@ async fn run_health_check_bg(
             {
                 continue;
             }
-            if probe_outbound_delay(Arc::clone(&node.outbound), PROBE_URL, timeout_ms)
-                .await
-                .is_ok()
+            if probe_outbound_multi_timed(
+                Arc::clone(&node.outbound),
+                &probe_urls,
+                probe_match,
+                timeout_ms,
+            )
+            .await
+            .is_ok()
             {
                 active_indices.insert(node.index);
                 surviving.push(idx);
@@ -2584,9 +3058,14 @@ async fn run_health_check_bg(
             {
                 continue;
             }
-            if probe_outbound_delay(Arc::clone(&node.outbound), PROBE_URL, timeout_ms)
-                .await
-                .is_ok()
+            if probe_outbound_multi_timed(
+                Arc::clone(&node.outbound),
+                &probe_urls,
+                probe_match,
+                timeout_ms,
+            )
+            .await
+            .is_ok()
             {
                 // If a lower-priority sibling endpoint (`s > idx`) of the same multi-address link
                 // is active, replace that sibling rather than duplicating `node.index`.
@@ -2622,9 +3101,14 @@ async fn run_health_check_bg(
             {
                 continue;
             }
-            if probe_outbound_delay(Arc::clone(&node.outbound), PROBE_URL, timeout_ms)
-                .await
-                .is_ok()
+            if probe_outbound_multi_timed(
+                Arc::clone(&node.outbound),
+                &probe_urls,
+                probe_match,
+                timeout_ms,
+            )
+            .await
+            .is_ok()
             {
                 active_indices.insert(node.index);
                 surviving.push(idx);
@@ -2653,7 +3137,7 @@ mod tests {
 
     #[test]
     fn parses_live_keenetic_tunvless_command_lines() {
-        // Exact CLI arguments captured from a live Keenetic MIPS32 `tunvless0`
+        // Exact CLI arguments captured from 192.168.90.3 live `tunvless0`
         let argv: Vec<String> = [
             "--control",
             "-d",
@@ -2850,6 +3334,23 @@ mod tests {
         assert_eq!(m_cnt, 1);
         assert_eq!(m_nodes.len(), 1);
         assert_eq!(m_nodes[0].server, "203.0.113.10:10072-10074");
+
+        // FiniteProto direct (`fp://`) and v2 VLESS (`mode=finiteproto`) links build FiniteProto nodes.
+        let fp_sec = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6";
+        let fp_link = format!(
+            "fp://fp-client-1:{fp_sec}@cdn.example.com:443?path=%2Ffp&method=head_get&sni=cdn.example.com#FP-CDN"
+        );
+        let vless_fp = format!(
+            "vless://11111111-2222-3333-4444-555555555555@cdn.example.com:443?mode=finiteproto&client_id=fp-v2&secret={fp_sec}&path=%2Fapi&security=tls&sni=cdn.example.com#VLESS-FP"
+        );
+        let (fp_nodes, fp_cnt) =
+            build_nodes_from_lines(&[fp_link, vless_fp], &cfg, &mut standalone_tbl, true);
+        assert_eq!(fp_cnt, 2);
+        assert_eq!(fp_nodes.len(), 2);
+        assert_eq!(fp_nodes[0].kind, "FiniteProto");
+        assert_eq!(fp_nodes[0].name, "FP-CDN");
+        assert_eq!(fp_nodes[1].kind, "FiniteProto");
+        assert_eq!(fp_nodes[1].name, "VLESS-FP");
 
         // Bounded JSON line length stays strictly < 1024 bytes even with 8 long multibyte names
         let emoji_name = "🚀Привет".repeat(40);
@@ -3206,5 +3707,252 @@ mod tests {
             }
             _ => panic!("expected Health outcome"),
         }
+    }
+
+    #[test]
+    fn parses_multi_probe_urls_and_match_mode() {
+        let args: Vec<String> = [
+            "--control",
+            "--probe-url",
+            "http://cp.cloudflare.com/generate_204",
+            "--probe-url",
+            "http://www.gstatic.com/generate_204,https://connectivitycheck.gstatic.com/generate_204",
+            "--probe-url",
+            "http://cp.cloudflare.com/generate_204",
+            "--probe-match",
+            "all",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let parsed = FircArgs::parse(&args).unwrap();
+        assert_eq!(parsed.probe_match, ProbeMatchMode::All);
+        assert_eq!(
+            parsed.effective_probe_urls(),
+            vec![
+                "http://cp.cloudflare.com/generate_204".to_string(),
+                "http://www.gstatic.com/generate_204".to_string(),
+                "https://connectivitycheck.gstatic.com/generate_204".to_string(),
+            ]
+        );
+        // Reject non-http(s) URLs, empty/hostless URLs, and bad match modes
+        assert!(
+            FircArgs::parse(&[
+                "--control".to_string(),
+                "--probe-url".to_string(),
+                "ftp://example.com".to_string(),
+            ])
+            .is_err()
+        );
+        assert!(
+            FircArgs::parse(&[
+                "--control".to_string(),
+                "--probe-url".to_string(),
+                ",,,".to_string(),
+            ])
+            .is_err()
+        );
+        assert!(
+            FircArgs::parse(&[
+                "--control".to_string(),
+                "--probe-url".to_string(),
+                "http://".to_string(),
+            ])
+            .is_err()
+        );
+        for bad_url in [
+            "http://example.com:0/",
+            "http://example.com:99999/",
+            "http://example.com:abc/",
+            "http://[bad]/",
+        ] {
+            assert!(
+                FircArgs::parse(&[
+                    "--control".to_string(),
+                    "--probe-url".to_string(),
+                    bad_url.to_string(),
+                ])
+                .is_err(),
+                "expected invalid probe URL '{bad_url}' to be rejected"
+            );
+        }
+        assert!(
+            FircArgs::parse(&[
+                "--control".to_string(),
+                "--probe-match".to_string(),
+                "quorum".to_string(),
+            ])
+            .is_err()
+        );
+        // Explicit `--probe-match any` must override `AWGM_PROBE_MATCH=all`
+        let env_override = FircArgs::parse_with_env(
+            &[
+                "--control".to_string(),
+                "--probe-match".to_string(),
+                "any".to_string(),
+            ],
+            Some("http://1.1.1.1/generate_204"),
+            Some("all"),
+        )
+        .unwrap();
+        assert_eq!(env_override.probe_match, ProbeMatchMode::Any);
+        assert_eq!(
+            env_override.effective_probe_urls(),
+            vec!["http://1.1.1.1/generate_204".to_string()]
+        );
+        let env_default =
+            FircArgs::parse_with_env(&["--control".to_string()], None, Some("all")).unwrap();
+        assert_eq!(env_default.probe_match, ProbeMatchMode::All);
+    }
+
+    #[tokio::test]
+    async fn multi_url_probe_any_and_all_semantics() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Start one working HTTP 204 listener and one closed port
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        let ok_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = ok_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let direct = Arc::new(awgm_outbound::direct::DirectOutbound::new(
+            "direct".to_string(),
+            DialOptions::default(),
+        )) as OutboundRef;
+
+        let mixed_urls = vec![
+            format!("http://{dead_addr}/dead"),
+            format!("http://{ok_addr}/generate_204"),
+        ];
+        // Any mode: succeeds even when first URL is dead
+        assert!(
+            probe_outbound_multi_timed(Arc::clone(&direct), &mixed_urls, ProbeMatchMode::Any, 3000)
+                .await
+                .is_ok()
+        );
+        // All mode: fails when any URL is dead
+        assert!(
+            probe_outbound_multi_timed(Arc::clone(&direct), &mixed_urls, ProbeMatchMode::All, 3000)
+                .await
+                .is_err()
+        );
+        // All mode: succeeds when all URLs answer
+        let good_urls = vec![format!("http://{ok_addr}/a"), format!("http://{ok_addr}/b")];
+        assert!(
+            probe_outbound_multi_timed(Arc::clone(&direct), &good_urls, ProbeMatchMode::All, 3000)
+                .await
+                .is_ok()
+        );
+        ok_srv.abort();
+    }
+
+    #[test]
+    fn desync_ctl_line_parsing_and_file_dump_roundtrip() {
+        let native_p7 = std::env::temp_dir().join("req-7.json");
+        let native_p7_s = native_p7.to_str().unwrap();
+        let native_p42 = std::env::temp_dir().join("req-42.json");
+        let native_p42_s = native_p42.to_str().unwrap();
+        assert_eq!(
+            parse_desync_ctl_line(&format!("desync_stats 7 {native_p7_s}")),
+            Some((7, native_p7_s.to_string(), false))
+        );
+        assert_eq!(
+            parse_desync_ctl_line(&format!("desync_clear 42 {native_p42_s}")),
+            Some((42, native_p42_s.to_string(), true))
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                parse_desync_ctl_line("desync_stats 7 /tmp/req-7.json"),
+                Some((7, "/tmp/req-7.json".to_string(), false))
+            );
+            assert_eq!(
+                parse_desync_ctl_line("desync_clear 42 /tmp/req-42.json"),
+                Some((42, "/tmp/req-42.json".to_string(), true))
+            );
+        }
+        assert_eq!(parse_desync_ctl_line("desync_stats nope /tmp/a.json"), None);
+        assert_eq!(
+            parse_desync_ctl_line("desync_stats 1 /tmp/a.json extra"),
+            None
+        );
+        assert_eq!(parse_desync_ctl_line("unknown 1 /tmp/a.json"), None);
+        assert_eq!(
+            parse_desync_ctl_line("desync_stats 1 relative/a.json"),
+            None
+        );
+        assert_eq!(
+            parse_desync_ctl_line("desync_stats 1 /tmp/../etc/a.json"),
+            None
+        );
+        assert_eq!(parse_desync_ctl_line("desync_stats 1 /"), None);
+        assert_eq!(parse_desync_ctl_line("desync_stats 1 /tmp/dir/"), None);
+        assert_eq!(parse_desync_ctl_line("desync_stats 1 /tmp/."), None);
+        assert_eq!(parse_desync_ctl_line("desync_stats 1 /tmp/./a.json"), None);
+
+        #[cfg(feature = "desync")]
+        {
+            let args = FircArgs {
+                dev: "tunvless9".to_string(),
+                ..FircArgs::default()
+            };
+            let mut idx = NodeIndexTable::default();
+            let (nodes, accepted) = build_nodes_from_lines(
+                &["desync://auto?foreign_interface=nwg3,nwg2#DPI".to_string()],
+                &args,
+                &mut idx,
+                true,
+            );
+            assert_eq!(accepted, 1);
+            assert_eq!(nodes.len(), 1);
+            let pool = FircPoolOutbound::new(SpreadMode::Connection);
+            let _ = pool.set_candidates_and_active(nodes, vec![0]);
+
+            let dir = std::env::temp_dir().join(format!("awgm-firc-desync-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let out_path = dir.join("req-1.json");
+            let _ = std::fs::remove_file(&out_path);
+
+            assert!(handle_desync_stats_cmd(
+                &pool,
+                out_path.to_str().unwrap(),
+                false
+            ));
+            let raw = std::fs::read_to_string(&out_path).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(v["partition"], "firc-tunvless9");
+            assert_eq!(v["hybrid"]["foreign_interface"], "nwg3,nwg2");
+            assert_eq!(v["hybrid"]["foreign_devs"].as_array().unwrap().len(), 2);
+
+            assert!(handle_desync_stats_cmd(
+                &pool,
+                out_path.to_str().unwrap(),
+                true
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn read_block_truncates_oversized_and_drains_to_blank_line() {
+        let input = b"line1\nline2-overflow\nline3-also-drained\n\nnext-cmd\n";
+        let mut cursor = std::io::Cursor::new(&input[..]);
+        let res = read_block(&mut cursor, 10, usize::MAX);
+        assert_eq!(res, ReadBlock::Ok(vec!["line1".to_string()]));
+        let mut next = String::new();
+        cursor.read_line(&mut next).unwrap();
+        assert_eq!(next, "next-cmd\n");
     }
 }

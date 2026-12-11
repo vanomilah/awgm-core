@@ -61,8 +61,17 @@ impl FakeIpPool {
             bail!("fakeip inet6_range '{}' too small", cfg.inet6_range);
         }
 
-        let v4_cap = NonZeroUsize::new((v4_size.saturating_sub(2) as usize).min(65_536)).unwrap();
-        let v6_cap = NonZeroUsize::new((v6_size.saturating_sub(2).min(65_536)) as usize).unwrap();
+        #[cfg(target_pointer_width = "32")]
+        const FAKEIP_MAX_ENTRIES: usize = 8_192;
+        #[cfg(not(target_pointer_width = "32"))]
+        const FAKEIP_MAX_ENTRIES: usize = 32_768;
+
+        let v4_cap =
+            NonZeroUsize::new((v4_size.saturating_sub(2) as usize).min(FAKEIP_MAX_ENTRIES))
+                .unwrap();
+        let v6_cap =
+            NonZeroUsize::new((v6_size.saturating_sub(2) as usize).min(FAKEIP_MAX_ENTRIES))
+                .unwrap();
         Ok(Self {
             v4_net,
             v6_net,
@@ -92,7 +101,7 @@ impl FakeIpPool {
 
     pub fn allocate_v4(&self, domain: &str) -> Ipv4Addr {
         let key = normalize_domain(domain);
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&ip) = g.domain_to_v4.get(&key) {
             g.v4_to_domain.get(&ip);
             return ip;
@@ -135,7 +144,7 @@ impl FakeIpPool {
 
     pub fn allocate_v6(&self, domain: &str) -> Ipv6Addr {
         let key = normalize_domain(domain);
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&ip) = g.domain_to_v6.get(&key) {
             g.v6_to_domain.get(&ip);
             return ip;
@@ -180,7 +189,7 @@ impl FakeIpPool {
         if !self.contains(ip) {
             return None;
         }
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match ip {
             IpAddr::V4(v4) => {
                 let d = g.v4_to_domain.get(&v4).cloned()?;

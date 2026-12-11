@@ -106,7 +106,7 @@ build_mips() {
         ln -sf "${libgcc_eh}" "${shim_dir}/libunwind.a"
     fi
     CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_LINKER="${cc}" \
-    CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static,+soft-float -C link-self-contained=no -L native=${shim_dir}" \
+    CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-cpu=mips32r2 -C target-feature=+crt-static,+soft-float -C link-self-contained=no -L native=${shim_dir}" \
     cargo +nightly build --manifest-path "${ROOT_DIR}/Cargo.toml" \
         -Z build-std=std,panic_abort \
         --release --target mips-unknown-linux-musl --bin awgm-core "${EXTRA_FEAT_FLAGS[@]}"

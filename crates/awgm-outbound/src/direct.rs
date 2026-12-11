@@ -316,7 +316,29 @@ pub async fn resolve_target_with_opts(
     }
 }
 
+type ResolvConfCacheEntry = (std::time::Instant, Vec<SocketAddr>);
+static RESOLV_CONF_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<ResolvConfCacheEntry>>> =
+    std::sync::OnceLock::new();
+
+pub fn invalidate_resolv_conf_cache() {
+    if let Some(lock) = RESOLV_CONF_CACHE.get() {
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 fn read_resolv_conf_servers() -> Vec<SocketAddr> {
+    use std::sync::Mutex as StdMutex;
+    use std::time::Instant;
+
+    const RESOLV_CACHE_TTL: Duration = Duration::from_secs(5);
+    let lock = RESOLV_CONF_CACHE.get_or_init(|| StdMutex::new(None));
+    let now = Instant::now();
+    if let Some((ts, servers)) = lock.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && now.saturating_duration_since(*ts) < RESOLV_CACHE_TTL
+    {
+        return servers.clone();
+    }
+
     let mut out = Vec::new();
     if let Ok(content) = std::fs::read_to_string("/etc/resolv.conf") {
         for line in content.lines() {
@@ -332,6 +354,7 @@ fn read_resolv_conf_servers() -> Vec<SocketAddr> {
             }
         }
     }
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, out.clone()));
     out
 }
 
@@ -666,21 +689,54 @@ pub async fn dial_udp_via_detour(
 
 #[cfg(target_os = "linux")]
 fn apply_tcp_silence_options(stream: &TcpStream, opts: &DialOptions) {
-    let Some(silence) = opts.tcp_user_timeout else {
-        return;
-    };
-    let secs = silence.as_secs();
-    if secs == 0 {
-        return;
-    }
     use std::os::fd::AsRawFd;
     const LINUX_TCP_USER_TIMEOUT: libc::c_int = 18;
     let fd = stream.as_raw_fd();
+    let one: libc::c_int = 1;
+
+    let Some(silence) = opts.tcp_user_timeout.filter(|d| d.as_secs() > 0) else {
+        // Default TCP keepalive for outbound connections in sing-box mode so half-dead
+        // WAN/NAT links are reaped instead of sitting zombie until idle timeout.
+        let idle: libc::c_int = 60;
+        let intvl: libc::c_int = 15;
+        let cnt: libc::c_int = 4;
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPIDLE,
+                (&idle as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                (&intvl as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPCNT,
+                (&cnt as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        return;
+    };
+    let secs = silence.as_secs();
     let ms = secs.saturating_mul(1000).min(i32::MAX as u64) as libc::c_uint;
     let idle = (secs / 2).max(5).min(i32::MAX as u64) as libc::c_int;
     let intvl = (secs / 4).max(2).min(i32::MAX as u64) as libc::c_int;
     let cnt: libc::c_int = 3;
-    let one: libc::c_int = 1;
     unsafe {
         let _ = libc::setsockopt(
             fd,
@@ -849,6 +905,10 @@ impl Outbound for DirectOutbound {
 
     fn detour_tag(&self) -> Option<&str> {
         self.opts.detour_tag()
+    }
+
+    fn on_network_change(&self) {
+        invalidate_resolv_conf_cache();
     }
 
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {

@@ -3,7 +3,6 @@ use std::any::Any;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -18,6 +17,106 @@ use awgm_proto::{Network, ProxyStream, TargetAddr};
 use awgm_router::{DnsServer, MatchContext, RouteAction, Router};
 
 const RELAY_BUF_SIZE: usize = 64 * 1024;
+/// Both directions silent for this long => the relay is a zombie (dead NAT/mobile peer).
+const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// After one side half-closed, the remaining direction gets a shorter silence budget.
+const RELAY_HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Shared liveness for both relay directions: any read in either direction refreshes it,
+/// so a long one-way download never trips the timeout on the silent upload side.
+struct RelayIdle {
+    start: tokio::time::Instant,
+    last_ms: portable_atomic::AtomicU64,
+    half_closed: AtomicBool,
+}
+
+impl RelayIdle {
+    fn new() -> Self {
+        Self {
+            start: tokio::time::Instant::now(),
+            last_ms: portable_atomic::AtomicU64::new(0),
+            half_closed: AtomicBool::new(false),
+        }
+    }
+
+    fn new_half_closed() -> Self {
+        Self {
+            start: tokio::time::Instant::now(),
+            last_ms: portable_atomic::AtomicU64::new(0),
+            half_closed: AtomicBool::new(true),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.start.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    /// Remaining silence budget, or `None` when the relay must be torn down.
+    fn remaining(&self) -> Option<Duration> {
+        let budget = if self.half_closed.load(Ordering::Relaxed) {
+            RELAY_HALF_CLOSE_TIMEOUT
+        } else {
+            RELAY_IDLE_TIMEOUT
+        };
+        let idle_ms = self
+            .now_ms()
+            .saturating_sub(self.last_ms.load(Ordering::Relaxed));
+        budget
+            .checked_sub(Duration::from_millis(idle_ms))
+            .filter(|d| !d.is_zero())
+    }
+
+    /// Reads with the shared idle deadline; `TimedOut` once both sides stayed silent too long.
+    async fn read<R: AsyncRead + Unpin + ?Sized>(
+        &self,
+        r: &mut R,
+        buf: &mut [u8],
+    ) -> io::Result<usize> {
+        loop {
+            let Some(left) = self.remaining() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "relay idle timeout",
+                ));
+            };
+            // `read` on tokio streams is cancel-safe: a timed-out poll consumes no bytes.
+            // Cap each wait slice to `RELAY_HALF_CLOSE_TIMEOUT` so a sibling half-close
+            // shortens an already-parked read promptly instead of waiting the full 300s.
+            let slice = left.min(RELAY_HALF_CLOSE_TIMEOUT);
+            if let Ok(res) = tokio::time::timeout(slice, r.read(buf)).await {
+                let n = res?;
+                self.last_ms.store(self.now_ms(), Ordering::Relaxed);
+                return Ok(n);
+            }
+        }
+    }
+
+    /// Waits for a Linux `TcpStream` to become readable/writable under the shared idle deadline.
+    #[cfg(target_os = "linux")]
+    async fn wait_io<F, Fut>(&self, mut wait_fn: F) -> io::Result<()>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = io::Result<()>>,
+    {
+        loop {
+            let Some(left) = self.remaining() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "relay idle timeout",
+                ));
+            };
+            let slice = left.min(RELAY_HALF_CLOSE_TIMEOUT);
+            if let Ok(res) = tokio::time::timeout(slice, wait_fn()).await {
+                return res;
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn touch(&self) {
+        self.last_ms.store(self.now_ms(), Ordering::Relaxed);
+    }
+}
 const EARLY_DATA_WAIT: Duration = Duration::from_millis(50);
 
 pub struct InboundRuntime {
@@ -79,28 +178,28 @@ where
     let mut sniffed_proto: Option<String> = None;
     let mut sniffed_domain: Option<String> = None;
 
-    if sniff && target.domain().is_none() {
-        if pre_buf.is_empty() {
-            let mut peek = vec![0u8; 2048];
-            if let Ok(Ok(n)) =
-                tokio::time::timeout(Duration::from_millis(120), client.read(&mut peek)).await
-                && n > 0
-            {
-                peek.truncate(n);
-                pre_buf = peek;
-            }
+    let rule_sniff = rt.router.sniff_config(inbound_tag, Network::Tcp);
+    let effective_sniff = sniff || rule_sniff.is_some();
+    let effective_override = rule_sniff.and_then(|(_, ov)| ov).unwrap_or(sniff_override);
+    let sniff_timeout = rule_sniff
+        .map(|(d, _)| d)
+        .unwrap_or(Duration::from_millis(300));
+
+    if effective_sniff && target.domain().is_none() {
+        if !read_sniff_prefix(&mut client, &mut pre_buf, sniff_timeout).await? {
+            return Ok(());
         }
         if !pre_buf.is_empty() {
             if let Some(sni) = sniff_tls_sni(&pre_buf) {
                 sniffed_proto = Some("tls".to_string());
                 sniffed_domain = Some(sni.clone());
-                if sniff_override {
+                if effective_override {
                     target = TargetAddr::Domain(sni, target.port());
                 }
             } else if let Some(host) = sniff_http_host(&pre_buf) {
                 sniffed_proto = Some("http".to_string());
                 sniffed_domain = Some(host.clone());
-                if sniff_override {
+                if effective_override {
                     target = TargetAddr::Domain(host, target.port());
                 }
             }
@@ -128,7 +227,7 @@ where
         }
         RouteAction::HijackDns => {
             if let Some(dns) = &rt.dns {
-                return handle_hijacked_tcp_dns(client, pre_buf, dns).await;
+                return handle_hijacked_tcp_dns(client, pre_buf, dns, Some(peer_addr.ip())).await;
             }
             log::debug!(
                 "hijack-dns matched tcp {} -> {} but no DnsServer configured; dropping",
@@ -407,6 +506,7 @@ async fn splice_one_direction<F>(
     dst: &TcpStream,
     pipe: PipePair,
     any_moved: &AtomicBool,
+    idle: &RelayIdle,
     on_bytes: F,
 ) -> Result<(), SpliceOutcome>
 where
@@ -424,16 +524,21 @@ where
         // Invariant: `in_pipe == 0` before reading `src` -> pipe is empty, so EAGAIN means `src`
         // is not readable (never that the pipe is full).
         while in_pipe == 0 && !eof {
-            src.readable().await.map_err(|_| SpliceOutcome::Io)?;
+            idle.wait_io(|| src.readable())
+                .await
+                .map_err(|_| SpliceOutcome::Io)?;
             match src.try_io(Interest::READABLE, || {
                 splice_once(src_fd, pipe.w, RELAY_BUF_SIZE)
             }) {
                 Ok(0) => {
                     any_moved.store(true, Ordering::Release);
+                    idle.touch();
+                    idle.half_closed.store(true, Ordering::Relaxed);
                     eof = true;
                 }
                 Ok(n) => {
                     any_moved.store(true, Ordering::Release);
+                    idle.touch();
                     in_pipe = n;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
@@ -447,11 +552,14 @@ where
         // Invariant: `in_pipe > 0` before writing `dst` -> pipe is non-empty, so EAGAIN means `dst`
         // is not writable (never that the pipe is empty).
         while in_pipe > 0 {
-            dst.writable().await.map_err(|_| SpliceOutcome::Io)?;
+            idle.wait_io(|| dst.writable())
+                .await
+                .map_err(|_| SpliceOutcome::Io)?;
             match dst.try_io(Interest::WRITABLE, || splice_once(pipe.r, dst_fd, in_pipe)) {
                 Ok(0) => return Err(SpliceOutcome::Io),
                 Ok(n) => {
                     in_pipe -= n;
+                    idle.touch();
                     on_bytes(n as u64);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
@@ -476,10 +584,11 @@ async fn splice_bidirectional_tracked(
     conn: &ActiveConnection,
 ) -> Result<(), SpliceOutcome> {
     let any_moved = AtomicBool::new(false);
-    let up_fut = splice_one_direction(client, upstream, up_pipe, &any_moved, |n| {
+    let idle = RelayIdle::new();
+    let up_fut = splice_one_direction(client, upstream, up_pipe, &any_moved, &idle, |n| {
         stats.add_upload(conn, n);
     });
-    let down_fut = splice_one_direction(upstream, client, down_pipe, &any_moved, |n| {
+    let down_fut = splice_one_direction(upstream, client, down_pipe, &any_moved, &idle, |n| {
         stats.add_download(conn, n);
     });
 
@@ -501,10 +610,11 @@ where
     A: AsyncWrite + Unpin,
     B: AsyncRead + Unpin,
 {
+    let idle = RelayIdle::new_half_closed();
     let down_fut = async {
         let mut buf = vec![0u8; RELAY_BUF_SIZE];
         loop {
-            let n = upstream.read(&mut buf).await?;
+            let n = idle.read(upstream, &mut buf).await?;
             if n == 0 {
                 let _ = client.flush().await;
                 let _ = client.shutdown().await;
@@ -534,13 +644,16 @@ where
     let (mut cr, mut cw) = tokio::io::split(client);
     let (mut ur, mut uw) = tokio::io::split(upstream);
 
+    let idle = RelayIdle::new();
+
     // H2: Always flush after write_all so buffered outbounds (Tls13Stream, Shadowsocks, Vision)
     // never leave encrypted record tail bytes stuck in userspace when TCP send buffers transiently fill.
     let up_fut = async {
         let mut buf = vec![0u8; RELAY_BUF_SIZE];
         loop {
-            let n = cr.read(&mut buf).await?;
+            let n = idle.read(&mut cr, &mut buf).await?;
             if n == 0 {
+                idle.half_closed.store(true, Ordering::Relaxed);
                 let _ = uw.flush().await;
                 let _ = uw.shutdown().await;
                 return Ok::<(), io::Error>(());
@@ -554,8 +667,9 @@ where
     let down_fut = async {
         let mut buf = vec![0u8; RELAY_BUF_SIZE];
         loop {
-            let n = ur.read(&mut buf).await?;
+            let n = idle.read(&mut ur, &mut buf).await?;
             if n == 0 {
+                idle.half_closed.store(true, Ordering::Relaxed);
                 let _ = cw.flush().await;
                 let _ = cw.shutdown().await;
                 return Ok::<(), io::Error>(());
@@ -574,6 +688,93 @@ where
             res.map(|_| ())
         }
     }
+}
+
+const SNIFF_MAX_BYTES: usize = 8192;
+
+fn looks_like_http_method_prefix(buf: &[u8]) -> bool {
+    const METHODS: &[&[u8]] = &[
+        b"GET ",
+        b"POST ",
+        b"HEAD ",
+        b"PUT ",
+        b"DELETE ",
+        b"OPTIONS ",
+        b"PATCH ",
+        b"CONNECT ",
+    ];
+    METHODS.iter().any(|m| {
+        if buf.len() <= m.len() {
+            m.starts_with(buf)
+        } else {
+            buf.starts_with(m)
+        }
+    })
+}
+
+/// Buffers the initial client handshake prefix for TLS SNI / HTTP Host sniffing.
+///
+/// Reassembles multi-segment PQ TLS 1.3 ClientHellos (up to 8 KiB) within `timeout`.
+/// Returns `Ok(false)` if the client closed cleanly before sending any bytes.
+async fn read_sniff_prefix<S: AsyncRead + Unpin>(
+    client: &mut S,
+    pre_buf: &mut Vec<u8>,
+    timeout: Duration,
+) -> Result<bool> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut chunk = vec![0u8; 2048];
+    loop {
+        if pre_buf.len() >= SNIFF_MAX_BYTES {
+            break;
+        }
+        if !pre_buf.is_empty() {
+            if pre_buf[0] == 0x16 {
+                if pre_buf.len() >= 5 {
+                    let rec_len = u16::from_be_bytes([pre_buf[3], pre_buf[4]]) as usize;
+                    let target_len = 5usize.saturating_add(rec_len).min(SNIFF_MAX_BYTES);
+                    if pre_buf.len() >= target_len {
+                        break;
+                    }
+                }
+            } else if looks_like_http_method_prefix(pre_buf) {
+                if sniff_http_host(pre_buf).is_some()
+                    || pre_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                {
+                    break;
+                }
+            } else {
+                // Non-TLS, non-HTTP payload: no reason to wait for more bytes.
+                break;
+            }
+        }
+        let now = tokio::time::Instant::now();
+        let Some(rem) = deadline.checked_duration_since(now) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
+        }
+        let max_read = (SNIFF_MAX_BYTES - pre_buf.len()).min(chunk.len());
+        match tokio::time::timeout(rem, client.read(&mut chunk[..max_read])).await {
+            Ok(Ok(0)) => {
+                if pre_buf.is_empty() {
+                    return Ok(false);
+                }
+                break;
+            }
+            Ok(Ok(n)) => {
+                pre_buf.extend_from_slice(&chunk[..n]);
+            }
+            Ok(Err(e)) => {
+                if pre_buf.is_empty() {
+                    return Err(e.into());
+                }
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(true)
 }
 
 /// Extracts TLS ClientHello SNI hostname if `data` starts with a TLS Handshake ClientHello.
@@ -630,11 +831,16 @@ pub fn sniff_tls_sni(data: &[u8]) -> Option<String> {
 }
 
 /// Answers RFC 1035 TCP DNS (2-byte BE length-prefixed messages) via `DnsServer`.
-async fn handle_hijacked_tcp_dns<S>(mut client: S, mut buf: Vec<u8>, dns: &DnsServer) -> Result<()>
+async fn handle_hijacked_tcp_dns<S>(
+    mut client: S,
+    mut buf: Vec<u8>,
+    dns: &DnsServer,
+    client_ip: Option<std::net::IpAddr>,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut tmp = [0u8; 4096];
+    let mut tmp = vec![0u8; 4096];
     loop {
         while buf.len() >= 2 {
             let msg_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
@@ -646,7 +852,7 @@ where
             }
             let query = buf[2..2 + msg_len].to_vec();
             buf.drain(..2 + msg_len);
-            if let Some(reply) = dns.handle_query(&query).await
+            if let Some(reply) = dns.handle_query_with_client(&query, client_ip).await
                 && reply.len() <= u16::MAX as usize
             {
                 let mut frame = Vec::with_capacity(2 + reply.len());
@@ -763,6 +969,122 @@ mod tests {
         );
         let long_host = format!("GET / HTTP/1.1\r\nHost: {}.com\r\n\r\n", "a".repeat(256));
         assert_eq!(sniff_http_host(long_host.as_bytes()), None);
+    }
+
+    #[tokio::test]
+    async fn read_sniff_prefix_reassembles_multi_segment_pq_client_hello() {
+        // Build a synthetic ~2100-byte PQ TLS 1.3 ClientHello where SNI sits past 1460 bytes.
+        let sni_host = b"pq.example.com";
+        let mut sni_ext = Vec::new();
+        sni_ext.extend_from_slice(&0x0000u16.to_be_bytes());
+        let sni_body_len = 2 + 1 + 2 + sni_host.len();
+        sni_ext.extend_from_slice(&(sni_body_len as u16).to_be_bytes());
+        sni_ext.extend_from_slice(&((1 + 2 + sni_host.len()) as u16).to_be_bytes());
+        sni_ext.push(0x00);
+        sni_ext.extend_from_slice(&(sni_host.len() as u16).to_be_bytes());
+        sni_ext.extend_from_slice(sni_host);
+
+        // Large fake key_share extension (~1800 bytes) before SNI so SNI is in TCP segment 2.
+        let mut ks_ext = Vec::new();
+        ks_ext.extend_from_slice(&0x0033u16.to_be_bytes());
+        ks_ext.extend_from_slice(&1800u16.to_be_bytes());
+        ks_ext.resize(ks_ext.len() + 1800, 0xAB);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // legacy_version
+        body.extend_from_slice(&[0x11; 32]); // random
+        body.push(0); // session_id_len
+        body.extend_from_slice(&2u16.to_be_bytes()); // cipher_suites_len
+        body.extend_from_slice(&[0x13, 0x01]);
+        body.push(1); // comp_methods_len
+        body.push(0);
+        let exts_len = ks_ext.len() + sni_ext.len();
+        body.extend_from_slice(&(exts_len as u16).to_be_bytes());
+        body.extend_from_slice(&ks_ext);
+        body.extend_from_slice(&sni_ext);
+
+        let mut hs = Vec::new();
+        hs.push(0x01); // ClientHello
+        let blen = body.len();
+        hs.extend_from_slice(&[(blen >> 16) as u8, (blen >> 8) as u8, blen as u8]);
+        hs.extend_from_slice(&body);
+
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&[0x16, 0x03, 0x01]);
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        assert!(rec.len() > 1800);
+
+        let (mut cli_wr, mut srv_rd) = tokio::io::duplex(4096);
+        let rec_clone = rec.clone();
+        let sender = tokio::spawn(async move {
+            cli_wr.write_all(&rec_clone[..1400]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            cli_wr.write_all(&rec_clone[1400..]).await.unwrap();
+        });
+
+        let mut pre_buf = Vec::new();
+        let alive = read_sniff_prefix(&mut srv_rd, &mut pre_buf, Duration::from_secs(2))
+            .await
+            .unwrap();
+        sender.await.unwrap();
+        assert!(alive);
+        assert_eq!(pre_buf.len(), rec.len());
+        assert_eq!(sniff_tls_sni(&pre_buf).as_deref(), Some("pq.example.com"));
+    }
+
+    #[tokio::test]
+    async fn read_sniff_prefix_returns_false_on_immediate_eof() {
+        let (cli_wr, mut srv_rd) = tokio::io::duplex(64);
+        drop(cli_wr);
+        let mut pre_buf = Vec::new();
+        let alive = read_sniff_prefix(&mut srv_rd, &mut pre_buf, Duration::from_millis(200))
+            .await
+            .unwrap();
+        assert!(!alive);
+        assert!(pre_buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_sniff_prefix_does_not_drop_bytes_straddling_cap() {
+        // Oversized TLS record (> SNIFF_MAX_BYTES = 8192) split so the final read straddles 8192.
+        let rec_body_len: usize = 9500;
+        let mut full = Vec::with_capacity(5 + rec_body_len);
+        full.extend_from_slice(&[
+            0x16,
+            0x03,
+            0x01,
+            (rec_body_len >> 8) as u8,
+            (rec_body_len & 0xff) as u8,
+        ]);
+        for i in 0..rec_body_len {
+            full.push((i % 251) as u8);
+        }
+
+        let (mut cli_wr, mut srv_rd) = tokio::io::duplex(16 * 1024);
+        let full_c = full.clone();
+        let writer = tokio::spawn(async move {
+            // 7000 bytes first (< 8192), then remaining 2505 bytes in one write (straddles 8192).
+            cli_wr.write_all(&full_c[..7000]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            cli_wr.write_all(&full_c[7000..]).await.unwrap();
+            cli_wr.shutdown().await.unwrap();
+        });
+
+        let mut pre_buf = Vec::new();
+        let alive = read_sniff_prefix(&mut srv_rd, &mut pre_buf, Duration::from_millis(500))
+            .await
+            .unwrap();
+        assert!(alive);
+        assert_eq!(pre_buf.len(), SNIFF_MAX_BYTES);
+
+        let mut rest = Vec::new();
+        srv_rd.read_to_end(&mut rest).await.unwrap();
+        writer.await.unwrap();
+
+        let mut reassembled = pre_buf;
+        reassembled.extend_from_slice(&rest);
+        assert_eq!(reassembled, full);
     }
 
     #[cfg(target_os = "linux")]

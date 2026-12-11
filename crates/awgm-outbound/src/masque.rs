@@ -268,12 +268,20 @@ impl MasqueOutbound {
         let initial_packet_size = ep.initial_packet_size.unwrap_or(0);
         let default_mtu = if !use_h2 && initial_packet_size > 0 {
             (initial_packet_size as usize)
-                .saturating_sub(64)
+                .saturating_sub(80)
                 .clamp(576, 1440) as u32
         } else {
             DEFAULT_MASQUE_MTU as u32
         };
-        let mtu = ep.mtu.unwrap_or(default_mtu).clamp(576, 9000) as usize;
+        let mut mtu = ep.mtu.unwrap_or(default_mtu).clamp(576, 9000) as usize;
+        if !use_h2 && initial_packet_size > 0 {
+            let max_fit = (initial_packet_size as usize)
+                .saturating_sub(80)
+                .clamp(576, 1440);
+            if mtu > max_fit {
+                mtu = max_fit;
+            }
+        }
         let keepalive = parse_duration_opt(ep.keepalive.as_deref(), Duration::from_secs(30));
 
         let initial_target = Arc::new(MasqueTargetState {
@@ -839,7 +847,7 @@ async fn connect_masque_h3_once(
     } else {
         // Ensure initial QUIC UDP packet size accommodates tunnel MTU + 20B CID + QUIC/H3 framing
         // so full-MTU IP packets are not dropped as `TooLarge` before PMTUD finishes probing.
-        transport.initial_mtu((cfg.mtu.saturating_add(64)).clamp(1200, 1452) as u16);
+        transport.initial_mtu((cfg.mtu.saturating_add(80)).clamp(1200, 1452) as u16);
     }
     client_cfg.transport_config(Arc::new(transport));
 
@@ -959,7 +967,7 @@ async fn run_masque_h3_session(
     let qsid = h3.quarter_stream_id;
 
     if let Some(mut first) = pending_first.take() {
-        send_h3_ip_datagram(&cfg.tag, &h3.conn, qsid, &mut first)?;
+        send_h3_ip_datagram(&cfg.tag, &h3.conn, qsid, &mut first, inbound_disp)?;
     }
 
     // Hoist network-change waiter outside the hot per-packet loop (zero Notify mutex churn per packet).
@@ -975,7 +983,7 @@ async fn run_masque_h3_session(
                 let Some(mut pkt) = maybe_pkt else {
                     return Ok(MasqueSessionOutcome::Shutdown);
                 };
-                send_h3_ip_datagram(&cfg.tag, &h3.conn, qsid, &mut pkt)?;
+                send_h3_ip_datagram(&cfg.tag, &h3.conn, qsid, &mut pkt, inbound_disp)?;
             }
             dg_res = h3.conn.read_datagram() => {
                 let dg = dg_res.context("masque H3 datagram recv closed")?;
@@ -1001,22 +1009,129 @@ fn send_h3_ip_datagram(
     conn: &Connection,
     quarter_stream_id: u64,
     pkt: &mut [u8],
+    inbound_disp: &L3Dispatcher,
 ) -> Result<()> {
     if decrement_ip_ttl_in_place(pkt).is_err() {
         return Ok(());
     }
     let frame = encode_h3_ip_datagram(quarter_stream_id, pkt);
+    let h3_overhead = frame.len().saturating_sub(pkt.len());
     match conn.send_datagram(Bytes::from(frame)) {
         Ok(()) => Ok(()),
         Err(quinn::SendDatagramError::TooLarge) => {
+            let max_dg = conn.max_datagram_size();
+            let eff_mtu = max_dg
+                .unwrap_or(1200)
+                .saturating_sub(h3_overhead)
+                .clamp(576, 1500) as u16;
             log::debug!(
-                "masque '{tag}' (H3) dropped {}B IP packet exceeding QUIC max datagram size ({:?})",
+                "masque '{tag}' (H3) dropped {}B IP packet exceeding QUIC max datagram size ({max_dg:?}); synthesizing PMTUD mtu={eff_mtu}",
                 pkt.len(),
-                conn.max_datagram_size()
             );
+            if let Some(icmp) = build_pmtud_icmp_for_oversized(pkt, eff_mtu) {
+                inbound_disp.dispatch(icmp);
+            }
             Ok(())
         }
         Err(e) => Err(e).context("masque H3 send_datagram failed"),
+    }
+}
+
+fn ip_checksum_ones_complement(data: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let mut i = 0;
+    while i + 1 < data.len() {
+        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < data.len() {
+        sum += (data[i] as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Synthesizes an ICMPv4 Fragmentation Needed (Type 3, Code 4) or ICMPv6 Packet Too Big
+/// (Type 2, Code 0) message so senders immediately perform PMTUD instead of blackholing
+/// when QUIC's active `max_datagram_size()` is smaller than the outbound IP packet.
+fn build_pmtud_icmp_for_oversized(orig_pkt: &[u8], next_hop_mtu: u16) -> Option<Vec<u8>> {
+    if orig_pkt.is_empty() {
+        return None;
+    }
+    match orig_pkt[0] >> 4 {
+        4 => {
+            if orig_pkt.len() < 20 {
+                return None;
+            }
+            let ihl = ((orig_pkt[0] & 0x0f) as usize) * 4;
+            if ihl < 20 || orig_pkt.len() < ihl + 8 || orig_pkt[9] == 1 {
+                return None;
+            }
+            let quoted_len = (ihl + 8).min(orig_pkt.len());
+            let total_len = 20 + 8 + quoted_len;
+            let mut out = vec![0u8; total_len];
+            out[0] = 0x45;
+            out[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+            out[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // DF
+            out[8] = 64;
+            out[9] = 1; // ICMP
+            // Swap dst -> src, src -> dst
+            out[12..16].copy_from_slice(&orig_pkt[16..20]);
+            out[16..20].copy_from_slice(&orig_pkt[12..16]);
+            let ip_csum = ip_checksum_ones_complement(&out[..20]);
+            out[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+            // ICMP Type 3 (Dest Unreachable), Code 4 (Frag Needed), Next-Hop MTU
+            out[20] = 3;
+            out[21] = 4;
+            out[26..28].copy_from_slice(&next_hop_mtu.to_be_bytes());
+            out[28..28 + quoted_len].copy_from_slice(&orig_pkt[..quoted_len]);
+            let icmp_csum = ip_checksum_ones_complement(&out[20..]);
+            out[22..24].copy_from_slice(&icmp_csum.to_be_bytes());
+            Some(out)
+        }
+        6 => {
+            if orig_pkt.len() < 48 || orig_pkt[6] == 58 {
+                return None;
+            }
+            let quoted_len = orig_pkt.len().min(1280 - 40 - 8);
+            let icmp_len = 8 + quoted_len;
+            let mut out = vec![0u8; 40 + icmp_len];
+            out[0] = 0x60;
+            out[4..6].copy_from_slice(&(icmp_len as u16).to_be_bytes());
+            out[6] = 58; // ICMPv6
+            out[7] = 64;
+            out[8..24].copy_from_slice(&orig_pkt[24..40]);
+            out[24..40].copy_from_slice(&orig_pkt[8..24]);
+            out[40] = 2; // Packet Too Big
+            out[41] = 0;
+            let mtu_v6 = (next_hop_mtu as u32).max(1280);
+            out[44..48].copy_from_slice(&mtu_v6.to_be_bytes());
+            out[48..48 + quoted_len].copy_from_slice(&orig_pkt[..quoted_len]);
+            // ICMPv6 checksum over IPv6 pseudo-header + ICMPv6 message
+            let mut sum = 0u32;
+            for chunk in out[8..40].as_chunks::<2>().0 {
+                sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+            }
+            sum += icmp_len as u32;
+            sum += 58u32;
+            let mut i = 40;
+            while i + 1 < out.len() {
+                sum += u16::from_be_bytes([out[i], out[i + 1]]) as u32;
+                i += 2;
+            }
+            if i < out.len() {
+                sum += (out[i] as u32) << 8;
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            let csum = !(sum as u16);
+            out[42..44].copy_from_slice(&csum.to_be_bytes());
+            Some(out)
+        }
+        _ => None,
     }
 }
 
@@ -2663,6 +2778,27 @@ mod tests {
             .unwrap();
         assert_eq!(&out[..n], b"PONG-M-B");
         srv_b.await.unwrap();
+    }
+
+    #[test]
+    fn builds_valid_pmtud_icmp_for_oversized_h3_packets() {
+        let mut v4 = vec![0u8; 60];
+        v4[0] = 0x45;
+        v4[2..4].copy_from_slice(&60u16.to_be_bytes());
+        v4[8] = 64;
+        v4[9] = 6; // TCP
+        v4[12..16].copy_from_slice(&[172, 16, 0, 2]);
+        v4[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        let icmp4 = build_pmtud_icmp_for_oversized(&v4, 1220).unwrap();
+        assert_eq!(icmp4[0], 0x45);
+        assert_eq!(icmp4[9], 1);
+        assert_eq!(&icmp4[12..16], &[1, 1, 1, 1]);
+        assert_eq!(&icmp4[16..20], &[172, 16, 0, 2]);
+        assert_eq!(icmp4[20], 3); // Dest Unreachable
+        assert_eq!(icmp4[21], 4); // Frag Needed
+        assert_eq!(u16::from_be_bytes([icmp4[26], icmp4[27]]), 1220);
+        assert_eq!(ip_checksum_ones_complement(&icmp4[..20]), 0);
+        assert_eq!(ip_checksum_ones_complement(&icmp4[20..]), 0);
     }
 
     trait SendDataHelper {

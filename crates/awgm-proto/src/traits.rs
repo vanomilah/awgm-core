@@ -251,6 +251,9 @@ pub trait Outbound: Send + Sync {
             self.kind()
         ))
     }
+
+    /// Best-effort synchronous flush of adaptive desync persistence to disk (called on shutdown).
+    fn flush_desync_cache(&self) {}
 }
 
 pub type OutboundRef = Arc<dyn Outbound>;

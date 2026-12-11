@@ -4,6 +4,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
+use awgm_proto::TargetAddr;
 use portable_atomic::{AtomicU16, AtomicU64, Ordering};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
@@ -314,6 +315,300 @@ const DNS_IPV4_WAIT_AFTER_AAAA: Duration = Duration::from_millis(750);
 const MAX_RESOLV_CONF_SERVERS: usize = 4;
 const MAX_MISMATCHED_UDP_PKTS: usize = 8;
 
+/// DNS address-family selection strategy for server egress & post-DNS ACL resolution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DomainStrategy {
+    #[default]
+    Default,
+    Ipv4Only,
+    PreferIpv4,
+    PreferIpv6,
+    Ipv6Only,
+}
+
+impl DomainStrategy {
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "default" | "as_is" => Ok(Self::Default),
+            "ipv4_only" => Ok(Self::Ipv4Only),
+            "prefer_ipv4" => Ok(Self::PreferIpv4),
+            "prefer_ipv6" => Ok(Self::PreferIpv6),
+            "ipv6_only" => Ok(Self::Ipv6Only),
+            other => anyhow::bail!(
+                "invalid domain_strategy '{other}': expected ipv4_only, prefer_ipv4, prefer_ipv6, ipv6_only, or as_is"
+            ),
+        }
+    }
+
+    pub fn filter_and_order(&self, addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for sa in addrs {
+            match sa {
+                SocketAddr::V4(_) => {
+                    if !v4.contains(&sa) {
+                        v4.push(sa);
+                    }
+                }
+                SocketAddr::V6(_) => {
+                    if !v6.contains(&sa) {
+                        v6.push(sa);
+                    }
+                }
+            }
+        }
+        match self {
+            Self::Ipv4Only => v4,
+            Self::Ipv6Only => v6,
+            Self::PreferIpv6 => {
+                v6.extend(v4);
+                v6
+            }
+            Self::Default | Self::PreferIpv4 => {
+                v4.extend(v6);
+                v4
+            }
+        }
+    }
+}
+
+/// Optional custom DNS resolver settings for `vless`, `reality`, and `finiteproto` servers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DnsResolveConfig {
+    /// Custom UDP DNS servers tried before `/etc/resolv.conf` (e.g. `127.0.0.1:3553` for FIRC
+    /// or `127.0.0.1:<ndnproxy_port>` for an NDMS policy / Hydra Route Neo).
+    pub servers: Vec<SocketAddr>,
+    pub strategy: DomainStrategy,
+    /// When `true`, local LAN hostnames and KeenDNS domains skip `servers` and use system DNS.
+    pub bypass_local_for_custom: bool,
+}
+
+/// Target resolution & port-53 / SNI forwarding options shared across native servers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TargetResolveOptions {
+    pub dns: DnsResolveConfig,
+    /// When set, TCP/UDP connections targeting port 53 are redirected directly to this DNS proxy
+    /// socket address (bypassing destination ACL for the redirected address, matching `c-core/xhttpd`).
+    pub dns_forward_port53: Option<SocketAddr>,
+    /// When `true`, sniff TLS SNI / HTTP Host from initial TCP uplink bytes when the client
+    /// targeted an IP literal so custom DNS / FIRC / policy / SOCKS rules can route by domain.
+    pub sniff_override: bool,
+}
+
+/// Bounded wait for the first uplink payload chunk on IP-literal TCP connections so
+/// TLS SNI / HTTP Host can be sniffed before resolving & dialing (parity with `c-core/xhttpd`).
+pub const SNIFF_DEFER_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Returns `true` when dialing an IP-literal TCP destination should briefly wait for
+/// the first uplink payload chunk to sniff TLS SNI / HTTP Host.
+pub fn should_defer_dial_for_sniff(target: &TargetAddr, opts: &TargetResolveOptions) -> bool {
+    if !opts.sniff_override {
+        return false;
+    }
+    let TargetAddr::Ip(sa) = target else {
+        return false;
+    };
+    if crate::acl::is_private_lan_ip(sa.ip()) {
+        return false;
+    }
+    let is_fakeip = match sa.ip() {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            (a == 198 && (b == 18 || b == 19)) || (a == 10 && b == 255)
+        }
+        IpAddr::V6(_) => false,
+    };
+    is_fakeip || matches!(sa.port(), 443 | 8443 | 80 | 8080)
+}
+
+/// Returns `true` for single-label local hostnames, `.local`/`.lan`/`.home`/`.arpa` domains,
+/// and Keenetic / Netcraze KeenDNS domains (`.keenetic.*`, `.mykeenetic.*`, `.crazedns.*`,
+/// `.netcraze.*` — matching `c-core/xhttpd/sniff_and_dial.c` and Go `IsKeenDNSHost`).
+pub fn is_local_or_keendns_host(host: &str) -> bool {
+    let clean = host.trim().trim_end_matches('.');
+    if clean.is_empty() {
+        return true;
+    }
+    let unbracketed = clean
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(clean);
+    if unbracketed.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    if !clean.contains('.') {
+        return true;
+    }
+    let lower = clean.to_ascii_lowercase();
+    for suffix in [".local", ".lan", ".home", ".arpa", ".localdomain"] {
+        if lower.ends_with(suffix) {
+            return true;
+        }
+    }
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.len() >= 3 {
+        let tld = labels[labels.len() - 1];
+        let sld = labels[labels.len() - 2];
+        let sub = labels[labels.len() - 3];
+        if !sub.is_empty()
+            && !tld.is_empty()
+            && matches!(sld, "keenetic" | "mykeenetic" | "crazedns" | "netcraze")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_valid_sniffed_domain(raw: &str) -> bool {
+    let clean = raw.trim().trim_end_matches('.');
+    if clean.is_empty() || clean.len() > 253 || !clean.contains('.') {
+        return false;
+    }
+    if clean.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    for label in clean.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Pure-Rust bounds-checked TLS ClientHello SNI extractor (supports ClientHello split
+/// across multiple TLS handshake records, matching `c-core/xhttpd/sniff_and_dial.c`).
+pub fn sniff_tls_sni(data: &[u8]) -> Option<String> {
+    if data.len() < 5 || data[0] != 0x16 || data[1] != 0x03 {
+        return None;
+    }
+    let first_rec_len = u16::from_be_bytes([data[3], data[4]]) as usize;
+    let reassembled: Vec<u8>;
+    let rec: &[u8] = if 5 + first_rec_len >= data.len() {
+        data.get(5..5 + first_rec_len.min(data.len().saturating_sub(5)))?
+    } else {
+        // Reassemble consecutive TLS Handshake records (type 0x16) up to 4096 bytes.
+        let mut buf = Vec::with_capacity(data.len().min(4096));
+        let mut off = 0usize;
+        while off + 5 <= data.len()
+            && data[off] == 0x16
+            && data[off + 1] == 0x03
+            && buf.len() < 4096
+        {
+            let rlen = u16::from_be_bytes([data[off + 3], data[off + 4]]) as usize;
+            let avail = data.len().saturating_sub(off + 5);
+            let take = rlen.min(avail).min(4096 - buf.len());
+            buf.extend_from_slice(&data[off + 5..off + 5 + take]);
+            if rlen > avail {
+                break;
+            }
+            off += 5 + rlen;
+        }
+        reassembled = buf;
+        &reassembled
+    };
+    if rec.len() < 4 || rec[0] != 0x01 {
+        return None;
+    }
+    let hs_len = ((rec[1] as usize) << 16) | ((rec[2] as usize) << 8) | (rec[3] as usize);
+    let body = rec.get(4..4 + hs_len.min(rec.len().saturating_sub(4)))?;
+    // client_version (2) + random (32) + session_id_len (1)
+    let mut pos = 34usize;
+    let sid_len = *body.get(pos)? as usize;
+    pos = pos.checked_add(1 + sid_len)?;
+    let cs_len = u16::from_be_bytes([*body.get(pos)?, *body.get(pos + 1)?]) as usize;
+    pos = pos.checked_add(2 + cs_len)?;
+    let comp_len = *body.get(pos)? as usize;
+    pos = pos.checked_add(1 + comp_len)?;
+    let exts_len = u16::from_be_bytes([*body.get(pos)?, *body.get(pos + 1)?]) as usize;
+    pos += 2;
+    let exts_end = pos.checked_add(exts_len)?.min(body.len());
+    while pos + 4 <= exts_end {
+        let etype = u16::from_be_bytes([body[pos], body[pos + 1]]);
+        let elen = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
+        pos += 4;
+        if pos + elen > exts_end {
+            break;
+        }
+        if etype == 0x0000 && elen >= 5 {
+            let list_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+            let list_end = (pos + 2 + list_len).min(pos + elen);
+            let mut ep = pos + 2;
+            while ep + 3 <= list_end {
+                let name_type = body[ep];
+                let name_len = u16::from_be_bytes([body[ep + 1], body[ep + 2]]) as usize;
+                ep += 3;
+                if ep + name_len > list_end {
+                    break;
+                }
+                if name_type == 0x00
+                    && let Ok(sni) = std::str::from_utf8(&body[ep..ep + name_len])
+                {
+                    let trimmed = sni.trim().trim_end_matches('.');
+                    if is_valid_sniffed_domain(trimmed) {
+                        return Some(trimmed.to_ascii_lowercase());
+                    }
+                }
+                ep += name_len;
+            }
+        }
+        pos += elen;
+    }
+    None
+}
+
+/// Pure-Rust HTTP/1.x `Host:` header sniffer for cleartext HTTP connections.
+/// Inspects raw bytes up to the blank header terminator line so binary POST/PUT bodies
+/// inside the first 4 KiB never break UTF-8 decoding.
+pub fn sniff_http_host(data: &[u8]) -> Option<String> {
+    let head = &data[..data.len().min(4096)];
+    let first_line_end = head.iter().position(|&b| b == b'\n')?;
+    let first_line = std::str::from_utf8(&head[..first_line_end])
+        .ok()?
+        .trim_end_matches('\r');
+    let method = first_line.split_whitespace().next()?;
+    if !matches!(
+        method,
+        "GET" | "POST" | "HEAD" | "PUT" | "DELETE" | "OPTIONS" | "PATCH" | "CONNECT"
+    ) {
+        return None;
+    }
+    for raw_line in head[first_line_end + 1..].split(|&b| b == b'\n') {
+        let trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if trimmed.is_empty() {
+            break;
+        }
+        let Some(colon) = trimmed.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let key = &trimmed[..colon];
+        if key.trim_ascii().eq_ignore_ascii_case(b"host") {
+            let Ok(v) = std::str::from_utf8(&trimmed[colon + 1..]) else {
+                return None;
+            };
+            let mut val = v.trim();
+            if val.starts_with('[') {
+                return None; // IPv6 literal
+            }
+            if let Some((h, _)) = val.rsplit_once(':') {
+                val = h;
+            }
+            let clean = val.trim().trim_end_matches('.');
+            if is_valid_sniffed_domain(clean) {
+                return Some(clean.to_ascii_lowercase());
+            }
+            return None;
+        }
+    }
+    None
+}
+
 static FALLBACK_DNS_TXID: AtomicU16 = AtomicU16::new(0x5A3C);
 
 fn next_dns_txid() -> u16 {
@@ -574,12 +869,13 @@ async fn query_single_udp_dns(
     }
 }
 
-async fn resolve_host_addrs_from_servers_ex(
+async fn resolve_host_addrs_from_servers_with_strategy(
     host: &str,
     port: u16,
     servers: &[SocketAddr],
+    strategy: DomainStrategy,
     deadline: TokioInstant,
-) -> (Vec<SocketAddr>, bool) {
+) -> (Vec<SocketAddr>, bool, bool) {
     let mut v6_fallback: Vec<SocketAddr> = Vec::new();
     for &ns in servers {
         let now = TokioInstant::now();
@@ -587,6 +883,39 @@ async fn resolve_host_addrs_from_servers_ex(
             break;
         }
         let per_try = (deadline - now).min(DNS_PER_SERVER_TIMEOUT);
+
+        match strategy {
+            DomainStrategy::Ipv4Only => {
+                let res_a = query_single_udp_dns(ns, host, DNS_QTYPE_A, per_try).await;
+                match res_a {
+                    Ok((0, ips)) if !ips.is_empty() => {
+                        let out = ips
+                            .into_iter()
+                            .map(|ip| SocketAddr::new(ip, port))
+                            .collect();
+                        return (out, false, false);
+                    }
+                    Ok((3, _)) => return (Vec::new(), false, true),
+                    _ => continue,
+                }
+            }
+            DomainStrategy::Ipv6Only => {
+                let res_aaaa = query_single_udp_dns(ns, host, DNS_QTYPE_AAAA, per_try).await;
+                match res_aaaa {
+                    Ok((0, ips)) if !ips.is_empty() => {
+                        let out = ips
+                            .into_iter()
+                            .map(|ip| SocketAddr::new(ip, port))
+                            .collect();
+                        return (out, false, false);
+                    }
+                    Ok((3, _)) => return (Vec::new(), false, true),
+                    _ => continue,
+                }
+            }
+            DomainStrategy::Default | DomainStrategy::PreferIpv4 | DomainStrategy::PreferIpv6 => {}
+        }
+
         let aaaa_grace = per_try.min(DNS_DUAL_STACK_GRACE);
         let ipv4_grace = per_try.min(DNS_IPV4_WAIT_AFTER_AAAA);
 
@@ -614,7 +943,12 @@ async fn resolve_host_addrs_from_servers_ex(
                 // Keep waiting longer for A even if AAAA arrived first (e.g. cached locally),
                 // so IPv4-only Keenetic routers do not get stuck with IPv6-only results.
                 let a = if aaaa.as_ref().is_ok_and(|(_, v)| !v.is_empty()) {
-                    timeout(ipv4_grace, &mut fut_a).await.unwrap_or_else(|_| {
+                    let wait = if strategy == DomainStrategy::PreferIpv6 {
+                        aaaa_grace
+                    } else {
+                        ipv4_grace
+                    };
+                    timeout(wait, &mut fut_a).await.unwrap_or_else(|_| {
                         Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "UDP DNS A grace timeout",
@@ -656,22 +990,43 @@ async fn resolve_host_addrs_from_servers_ex(
             // If A failed (e.g. TC=1 truncated or SERVFAIL) while AAAA returned IPv6-only,
             // retain the IPv6 answers as fallback and keep trying remaining servers / TCP fallback
             // so IPv4-only routers still recover IPv4 records.
-            if a_failed && !out.iter().any(|sa| sa.is_ipv4()) {
+            if strategy != DomainStrategy::PreferIpv6
+                && a_failed
+                && !out.iter().any(|sa| sa.is_ipv4())
+            {
                 if v6_fallback.is_empty() {
                     v6_fallback = out;
                 }
                 continue;
             }
-            return (out, false);
+            return (strategy.filter_and_order(out), false, false);
         }
         if saw_nxdomain && !a_failed {
-            break;
+            return (Vec::new(), false, true);
         }
     }
     if !v6_fallback.is_empty() {
-        return (v6_fallback, true);
+        return (strategy.filter_and_order(v6_fallback), true, false);
     }
-    (Vec::new(), false)
+    (Vec::new(), false, false)
+}
+
+#[cfg(test)]
+async fn resolve_host_addrs_from_servers_ex(
+    host: &str,
+    port: u16,
+    servers: &[SocketAddr],
+    deadline: TokioInstant,
+) -> (Vec<SocketAddr>, bool) {
+    let (addrs, degraded, _) = resolve_host_addrs_from_servers_with_strategy(
+        host,
+        port,
+        servers,
+        DomainStrategy::Default,
+        deadline,
+    )
+    .await;
+    (addrs, degraded)
 }
 
 #[cfg(test)]
@@ -689,25 +1044,69 @@ pub(crate) async fn resolve_host_addrs_from_servers(
 async fn resolve_host_addrs_dns(
     clean: String,
     port: u16,
+    cfg: DnsResolveConfig,
     deadline: TokioInstant,
 ) -> io::Result<Vec<SocketAddr>> {
-    let servers = read_resolv_conf_servers();
+    let use_custom = !cfg.servers.is_empty()
+        && !(cfg.bypass_local_for_custom && is_local_or_keendns_host(&clean));
     let mut degraded_v6_fallback = Vec::new();
-    if !servers.is_empty() && TokioInstant::now() < deadline {
-        let (udp_addrs, ipv6_only_degraded) =
-            resolve_host_addrs_from_servers_ex(&clean, port, &servers, deadline).await;
+
+    if use_custom && TokioInstant::now() < deadline {
+        let (udp_addrs, ipv6_only_degraded, auth_nxdomain) =
+            resolve_host_addrs_from_servers_with_strategy(
+                &clean,
+                port,
+                &cfg.servers,
+                cfg.strategy,
+                deadline,
+            )
+            .await;
         if !udp_addrs.is_empty() {
             if !ipv6_only_degraded {
                 return Ok(udp_addrs);
             }
             degraded_v6_fallback = udp_addrs;
+        } else if auth_nxdomain {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "DNS NXDOMAIN from custom resolver",
+            ));
+        }
+    }
+
+    let mut sys_servers = read_resolv_conf_servers();
+    if use_custom {
+        sys_servers.retain(|s| !cfg.servers.contains(s));
+    }
+    if !sys_servers.is_empty() && TokioInstant::now() < deadline {
+        let (udp_addrs, ipv6_only_degraded, auth_nxdomain) =
+            resolve_host_addrs_from_servers_with_strategy(
+                &clean,
+                port,
+                &sys_servers,
+                cfg.strategy,
+                deadline,
+            )
+            .await;
+        if !udp_addrs.is_empty() {
+            if !ipv6_only_degraded {
+                return Ok(udp_addrs);
+            }
+            if degraded_v6_fallback.is_empty() {
+                degraded_v6_fallback = udp_addrs;
+            }
+        } else if auth_nxdomain && degraded_v6_fallback.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no DNS records found",
+            ));
         }
     }
 
     let lookup_res = timeout_at(deadline, tokio::net::lookup_host((clean.as_str(), port))).await;
     match lookup_res {
         Ok(Ok(iter)) => {
-            let addrs: Vec<SocketAddr> = iter.collect();
+            let addrs = cfg.strategy.filter_and_order(iter.collect());
             if !addrs.is_empty() {
                 return Ok(addrs);
             }
@@ -737,19 +1136,12 @@ async fn resolve_host_addrs_dns(
     }
 }
 
-/// Resolves `host:port` using a pure-Rust UDP `/etc/resolv.conf` A-first query before
-/// falling back to `tokio::net::lookup_host`.
-///
-/// Static musl builds on Keenetic routers hit `EAI_AGAIN` from libc `getaddrinfo`
-/// whenever `/etc/resolv.conf` specifies `options timeout:1 attempts:1` and `AAAA`
-/// times out; querying UDP directly avoids that stall while keeping OS fallback for
-/// `/etc/hosts`, Windows, and custom NSS setups.
-///
-/// The DNS network future is heap-boxed (`Box::pin`) so caller connection futures
-/// (`FpServer`, `VlessXhttpServer`, `RealityVlessServer`) stay compact on 128 MiB routers.
-pub(crate) async fn resolve_host_addrs(
+/// Resolves `host:port` using custom DNS servers (if configured), then pure-Rust UDP
+/// `/etc/resolv.conf` queries, and finally `tokio::net::lookup_host`, applying `cfg.strategy`.
+pub async fn resolve_host_addrs_with_config(
     host: &str,
     port: u16,
+    cfg: &DnsResolveConfig,
     deadline: TokioInstant,
 ) -> io::Result<Vec<SocketAddr>> {
     let clean = host
@@ -767,13 +1159,45 @@ pub(crate) async fn resolve_host_addrs(
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
     if clean.eq_ignore_ascii_case("localhost") {
-        return Ok(vec![
+        let addrs = cfg.strategy.filter_and_order(vec![
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
             SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port),
         ]);
+        if addrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no matching address family for localhost",
+            ));
+        }
+        return Ok(addrs);
     }
 
-    Box::pin(resolve_host_addrs_dns(clean.to_string(), port, deadline)).await
+    Box::pin(resolve_host_addrs_dns(
+        clean.to_string(),
+        port,
+        cfg.clone(),
+        deadline,
+    ))
+    .await
+}
+
+/// Resolves `host:port` using a pure-Rust UDP `/etc/resolv.conf` A-first query before
+/// falling back to `tokio::net::lookup_host`.
+///
+/// Static musl builds on Keenetic routers hit `EAI_AGAIN` from libc `getaddrinfo`
+/// whenever `/etc/resolv.conf` specifies `options timeout:1 attempts:1` and `AAAA`
+/// times out; querying UDP directly avoids that stall while keeping OS fallback for
+/// `/etc/hosts`, Windows, and custom NSS setups.
+///
+/// The DNS network future is heap-boxed (`Box::pin`) so caller connection futures
+/// (`FpServer`, `VlessXhttpServer`, `RealityVlessServer`) stay compact on 128 MiB routers.
+#[cfg(test)]
+pub(crate) async fn resolve_host_addrs(
+    host: &str,
+    port: u16,
+    deadline: TokioInstant,
+) -> io::Result<Vec<SocketAddr>> {
+    resolve_host_addrs_with_config(host, port, &DnsResolveConfig::default(), deadline).await
 }
 
 #[cfg(test)]
@@ -1437,5 +1861,169 @@ nameserver ::1
                 443
             )]
         );
+    }
+
+    #[tokio::test]
+    async fn custom_dns_config_honors_ipv4_only_and_returns_fakeip() {
+        let ns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ns_addr = ns.local_addr().unwrap();
+        let saw_aaaa = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_aaaa_bg = std::sync::Arc::clone(&saw_aaaa);
+
+        let srv = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            for _ in 0..4 {
+                let Ok((n, peer)) = ns.recv_from(&mut buf).await else {
+                    break;
+                };
+                let q_end = skip_wire_dns_name(&buf[..n], 12).unwrap();
+                let qtype = u16::from_be_bytes([buf[q_end], buf[q_end + 1]]);
+                if qtype == DNS_QTYPE_AAAA {
+                    saw_aaaa_bg.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let resp = build_dns_response(
+                        &buf[..n],
+                        0,
+                        &[],
+                        &[Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)],
+                    );
+                    let _ = ns.send_to(&resp, peer).await;
+                } else {
+                    let resp =
+                        build_dns_response(&buf[..n], 0, &[Ipv4Addr::new(198, 18, 0, 42)], &[]);
+                    let _ = ns.send_to(&resp, peer).await;
+                }
+            }
+        });
+
+        let cfg = DnsResolveConfig {
+            servers: vec![ns_addr],
+            strategy: DomainStrategy::Ipv4Only,
+            bypass_local_for_custom: true,
+        };
+        let addrs = resolve_host_addrs_with_config(
+            "youtube.com",
+            443,
+            &cfg,
+            TokioInstant::now() + Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        srv.abort();
+
+        assert!(!saw_aaaa.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(
+            addrs,
+            vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(198, 18, 0, 42)),
+                443
+            )]
+        );
+    }
+
+    #[test]
+    fn local_keendns_and_sniffers_work() {
+        assert!(is_local_or_keendns_host("router"));
+        assert!(is_local_or_keendns_host("nas.local"));
+        assert!(is_local_or_keendns_host("box.keenetic.pro"));
+        assert!(is_local_or_keendns_host("home.keenetic.ru"));
+        assert!(is_local_or_keendns_host("mybox.crazedns.ru"));
+        assert!(is_local_or_keendns_host("home.netcraze.club"));
+        assert!(is_local_or_keendns_host("home.mykeenetic.ru."));
+        assert!(!is_local_or_keendns_host("keenetic.ru"));
+        assert!(!is_local_or_keendns_host("keenetic.com"));
+        assert!(!is_local_or_keendns_host("netcraze.ru"));
+        assert!(!is_local_or_keendns_host("keenetic.evil.com"));
+        assert!(!is_local_or_keendns_host("evil-keenetic.com"));
+        assert!(!is_local_or_keendns_host("youtube.com"));
+        assert!(!is_local_or_keendns_host("1.1.1.1"));
+        assert!(!is_local_or_keendns_host("[2606:4700::1111]"));
+
+        // Minimal TLS ClientHello with SNI "example.org"
+        let host = b"example.org";
+        let mut sni_ext = Vec::new();
+        sni_ext.extend_from_slice(&0x0000u16.to_be_bytes());
+        sni_ext.extend_from_slice(&((host.len() + 5) as u16).to_be_bytes());
+        sni_ext.extend_from_slice(&((host.len() + 3) as u16).to_be_bytes());
+        sni_ext.push(0x00);
+        sni_ext.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        sni_ext.extend_from_slice(host);
+
+        let mut ch_body = Vec::new();
+        ch_body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
+        ch_body.extend_from_slice(&[0u8; 32]); // random
+        ch_body.push(0); // sid len
+        ch_body.extend_from_slice(&2u16.to_be_bytes());
+        ch_body.extend_from_slice(&[0x13, 0x01]); // cipher suite
+        ch_body.extend_from_slice(&[1, 0]); // compression
+        ch_body.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
+        ch_body.extend_from_slice(&sni_ext);
+
+        let mut ch = Vec::new();
+        ch.push(0x01);
+        let len = ch_body.len();
+        ch.push(((len >> 16) & 0xff) as u8);
+        ch.push(((len >> 8) & 0xff) as u8);
+        ch.push((len & 0xff) as u8);
+        ch.extend_from_slice(&ch_body);
+
+        let mut rec = vec![0x16, 0x03, 0x01];
+        rec.extend_from_slice(&(ch.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&ch);
+
+        assert_eq!(sniff_tls_sni(&rec).as_deref(), Some("example.org"));
+        assert_eq!(sniff_tls_sni(&rec[..10]), None);
+
+        // ClientHello split across two TLS handshake records must still extract SNI.
+        let split = ch.len() / 2;
+        let mut split_recs = vec![0x16, 0x03, 0x01];
+        split_recs.extend_from_slice(&(split as u16).to_be_bytes());
+        split_recs.extend_from_slice(&ch[..split]);
+        split_recs.extend_from_slice(&[0x16, 0x03, 0x01]);
+        split_recs.extend_from_slice(&((ch.len() - split) as u16).to_be_bytes());
+        split_recs.extend_from_slice(&ch[split..]);
+        assert_eq!(sniff_tls_sni(&split_recs).as_deref(), Some("example.org"));
+
+        assert_eq!(
+            sniff_http_host(b"GET / HTTP/1.1\r\nHost: API.Example.Com:8080\r\n\r\n").as_deref(),
+            Some("api.example.com")
+        );
+        // Binary (non-UTF-8) POST body inside first 4 KiB must not break Host sniffing.
+        let mut bin_post = b"POST /upload HTTP/1.1\r\nHost: upload.example.org\r\n\r\n".to_vec();
+        bin_post.extend_from_slice(&[0xff, 0xfe, 0x80, 0x81, 0x00]);
+        assert_eq!(
+            sniff_http_host(&bin_post).as_deref(),
+            Some("upload.example.org")
+        );
+        assert_eq!(
+            sniff_http_host(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:80\r\n\r\n"),
+            None
+        );
+
+        let opts = TargetResolveOptions {
+            sniff_override: true,
+            ..Default::default()
+        };
+        assert!(should_defer_dial_for_sniff(
+            &TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443)),
+            &opts
+        ));
+        assert!(should_defer_dial_for_sniff(
+            &TargetAddr::Ip(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(198, 18, 0, 5)),
+                9999
+            )),
+            &opts
+        ));
+        assert!(!should_defer_dial_for_sniff(
+            &TargetAddr::Ip(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+                443
+            )),
+            &opts
+        ));
+        assert!(!should_defer_dial_for_sniff(
+            &TargetAddr::Domain("example.com".into(), 443),
+            &opts
+        ));
     }
 }

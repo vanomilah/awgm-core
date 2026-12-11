@@ -23,6 +23,7 @@ use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
 use crate::direct::{DialOptions, dial_tcp_stream};
 use crate::multiplex::{MuxOptions, MuxPool, sing_mux_target};
+use crate::replay::ReplayReader;
 use crate::transport::{StreamSecurity, StreamTransport};
 
 const VMESS_MAGIC_UUID_SUFFIX: &[u8] = b"c48619fe-8f02-49e0-b9e9-edf763e17e21";
@@ -1214,8 +1215,9 @@ impl AsyncWrite for VmessTcpStream {
 // ---- Native VMess UDP PacketStream (`cmd = 0x02`, each datagram = 1 VMess AEAD chunk) ----
 
 struct VmessUdpReadState {
-    rd: tokio::io::ReadHalf<ProxyStream>,
+    rd: ReplayReader<tokio::io::ReadHalf<ProxyStream>>,
     resp_verified: bool,
+    pending_chunk: Option<(usize, usize)>,
     resp_key: [u8; 16],
     resp_iv: [u8; 16],
     response_v: u8,
@@ -1270,11 +1272,13 @@ impl PacketStream for VmessUdpStream {
         Box::pin(async move {
             let mut st = self.rd.lock().await;
             if !st.resp_verified {
+                st.rd.begin();
                 let mut l18 = [0u8; 18];
                 st.rd.read_exact(&mut l18).await?;
                 let hdr_len = decrypt_vmess_aead_response_len(&st.resp_key, &st.resp_iv, &l18)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                 if hdr_len > 4096 {
+                    st.rd.commit();
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("VMess UDP AEAD response header too large ({hdr_len})"),
@@ -1282,6 +1286,7 @@ impl PacketStream for VmessUdpStream {
                 }
                 let mut body = vec![0u8; hdr_len + AEAD_TAG_LEN];
                 st.rd.read_exact(&mut body).await?;
+                st.rd.commit();
                 decrypt_vmess_aead_response_body(
                     &st.resp_key,
                     &st.resp_iv,
@@ -1291,34 +1296,45 @@ impl PacketStream for VmessUdpStream {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                 st.resp_verified = true;
             }
-            // Read length header BEFORE advancing Shake128 padding XOF so timeout/select! cancellation
-            // never desynchronizes the global_padding stream.
-            let need = st.decoder.size_codec.size_bytes();
-            let mut lbuf = [0u8; 18];
-            st.rd.read_exact(&mut lbuf[..need]).await?;
-            let pad_len = st.decoder.size_codec.next_padding_len();
+            // Commit length header & cache `(body_len, pad_len)` before reading body so
+            // `select!`/`timeout` cancellation never desynchronizes the Shake128 XOF or framing.
             let overhead = st.decoder.overhead();
-            let body_len = st
-                .decoder
-                .size_codec
-                .decode_len(&lbuf[..need], overhead)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-            if body_len < pad_len + overhead {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "VMess UDP chunk length smaller than padding + AEAD tag",
-                ));
-            }
-            if overhead == 0 && body_len == pad_len {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "VMess UDP stream closed by remote",
-                ));
-            }
+            let (body_len, pad_len) = if let Some(pending) = st.pending_chunk {
+                pending
+            } else {
+                st.rd.begin();
+                let need = st.decoder.size_codec.size_bytes();
+                let mut lbuf = [0u8; 18];
+                st.rd.read_exact(&mut lbuf[..need]).await?;
+                st.rd.commit();
+                let pad_len = st.decoder.size_codec.next_padding_len();
+                let body_len = st
+                    .decoder
+                    .size_codec
+                    .decode_len(&lbuf[..need], overhead)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                if body_len < pad_len + overhead {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "VMess UDP chunk length smaller than padding + AEAD tag",
+                    ));
+                }
+                if overhead == 0 && body_len == pad_len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "VMess UDP stream closed by remote",
+                    ));
+                }
+                st.pending_chunk = Some((body_len, pad_len));
+                (body_len, pad_len)
+            };
             let mut cbuf = vec![0u8; body_len];
             if body_len > 0 {
+                st.rd.begin();
                 st.rd.read_exact(&mut cbuf).await?;
+                st.rd.commit();
             }
+            st.pending_chunk = None;
             let is_eof = st
                 .decoder
                 .decrypt_body(&mut cbuf, pad_len)
@@ -1345,7 +1361,7 @@ struct VmessXudpWriteState {
 
 pub(crate) struct VmessXudpStream {
     default_target: TargetAddr,
-    rd: Mutex<tokio::io::ReadHalf<ProxyStream>>,
+    rd: Mutex<ReplayReader<tokio::io::ReadHalf<ProxyStream>>>,
     wr: Mutex<VmessXudpWriteState>,
 }
 
@@ -1354,7 +1370,7 @@ impl VmessXudpStream {
         let (rd, wr) = tokio::io::split(stream);
         Self {
             default_target,
-            rd: Mutex::new(rd),
+            rd: Mutex::new(ReplayReader::new(rd)),
             wr: Mutex::new(VmessXudpWriteState {
                 wr,
                 request_written: false,
@@ -1409,10 +1425,12 @@ impl PacketStream for VmessXudpStream {
         Box::pin(async move {
             let mut rd = self.rd.lock().await;
             loop {
+                rd.begin();
                 let mut hdr = [0u8; 6];
                 rd.read_exact(&mut hdr).await?;
                 let meta_len = u16::from_be_bytes([hdr[0], hdr[1]]) as usize;
                 if meta_len < 4 {
+                    rd.commit();
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("invalid VMess XUDP frame length {meta_len}"),
@@ -1427,18 +1445,21 @@ impl PacketStream for VmessXudpStream {
                             let mut meta = vec![0u8; meta_len - 4];
                             rd.read_exact(&mut meta).await?;
                             if meta.len() < 4 {
+                                rd.commit();
                                 return Err(io::Error::new(
                                     io::ErrorKind::InvalidData,
                                     "truncated VMess XUDP address metadata",
                                 ));
                             }
                             let (addr, _) = decode_vmess_addr_slice(&meta[1..]).map_err(|e| {
+                                rd.commit();
                                 io::Error::new(io::ErrorKind::InvalidData, e.to_string())
                             })?;
                             dst = addr;
                         }
                     }
                     VMESS_XUDP_STATUS_END => {
+                        rd.commit();
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "VMess XUDP stream ended",
@@ -1451,6 +1472,7 @@ impl PacketStream for VmessXudpStream {
                         }
                     }
                     other => {
+                        rd.commit();
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!("unexpected VMess XUDP frame status {other}"),
@@ -1458,6 +1480,7 @@ impl PacketStream for VmessXudpStream {
                     }
                 }
                 if (opt & VMESS_XUDP_OPT_ERROR) != 0 {
+                    rd.commit();
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionReset,
                         "VMess XUDP remote closed",
@@ -1471,6 +1494,7 @@ impl PacketStream for VmessXudpStream {
                     if dlen > 0 {
                         rd.read_exact(&mut payload).await?;
                     }
+                    rd.commit();
                     if status == VMESS_XUDP_STATUS_KEEPALIVE {
                         continue;
                     }
@@ -1478,6 +1502,7 @@ impl PacketStream for VmessXudpStream {
                     buf[..n].copy_from_slice(&payload[..n]);
                     return Ok((n, dst));
                 }
+                rd.commit();
             }
         })
     }
@@ -1731,8 +1756,9 @@ impl VmessOutbound {
         Ok(VmessUdpStream {
             target: target.clone(),
             rd: Mutex::new(VmessUdpReadState {
-                rd,
+                rd: ReplayReader::new(rd),
                 resp_verified: false,
+                pending_chunk: None,
                 resp_key: secrets.resp_key,
                 resp_iv: secrets.resp_iv,
                 response_v: secrets.response_v,
@@ -2052,8 +2078,9 @@ mod tests {
             let udp = VmessUdpStream {
                 target: dst.clone(),
                 rd: Mutex::new(VmessUdpReadState {
-                    rd,
+                    rd: ReplayReader::new(rd),
                     resp_verified: false,
+                    pending_chunk: None,
                     resp_key: secrets.resp_key,
                     resp_iv: secrets.resp_iv,
                     response_v: secrets.response_v,

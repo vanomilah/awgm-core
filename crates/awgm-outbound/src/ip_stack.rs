@@ -781,10 +781,47 @@ async fn run_ip_stack_loop(
             idx += 1;
         }
 
-        // 3. Re-poll smoltcp to emit outbound SYN/ACK/DATA/FIN packets and forward to tunnel
-        iface.poll(smol_now(start_instant), &mut device, &mut sockets);
-        while let Some(pkt) = device.tx_queue.pop_front() {
-            let _ = tx_to_tunnel.try_send(pkt);
+        // 3. Re-poll smoltcp in a burst to emit full TCP congestion windows (not 1 MSS/tick)
+        // and apply backpressure when `tx_to_tunnel` is momentarily full instead of dropping.
+        const MAX_EGRESS_BURST_POLLS: usize = 64;
+        let poll_ts = smol_now(start_instant);
+        let _ = iface.poll(poll_ts, &mut device, &mut sockets);
+        for _ in 0..MAX_EGRESS_BURST_POLLS {
+            while device.tx_queue.front().is_some() {
+                match tx_to_tunnel.try_reserve() {
+                    Ok(permit) => {
+                        let pkt = device.tx_queue.pop_front().unwrap();
+                        permit.send(pkt);
+                    }
+                    Err(mpsc::error::TrySendError::Full(())) => break,
+                    Err(mpsc::error::TrySendError::Closed(())) => {
+                        device.tx_queue.clear();
+                        break;
+                    }
+                }
+            }
+            if !device.tx_queue.is_empty() {
+                break;
+            }
+            if iface.poll_egress(poll_ts, &mut device, &mut sockets)
+                == smoltcp::iface::PollResult::None
+                && device.tx_queue.is_empty()
+            {
+                break;
+            }
+        }
+        while device.tx_queue.front().is_some() {
+            match tx_to_tunnel.try_reserve() {
+                Ok(permit) => {
+                    let pkt = device.tx_queue.pop_front().unwrap();
+                    permit.send(pkt);
+                }
+                Err(mpsc::error::TrySendError::Full(())) => break,
+                Err(mpsc::error::TrySendError::Closed(())) => {
+                    device.tx_queue.clear();
+                    break;
+                }
+            }
         }
 
         // Reap sockets that transitioned to Closed after smoltcp has emitted any final segments
@@ -802,14 +839,21 @@ async fn run_ip_stack_loop(
         active_tcp_flows.store(tcp_flows.len(), Ordering::Relaxed);
 
         // 4. Compute exact sleep duration until next smoltcp timer (idle-friendly when no flows)
-        let wait_dur = if tcp_flows.is_empty() {
+        let wait_dur = if !device.tx_queue.is_empty() {
+            Duration::from_millis(1)
+        } else if tcp_flows.is_empty() {
             Duration::from_secs(60)
         } else {
-            iface
-                .poll_delay(smol_now(start_instant), &sockets)
-                .map(|d| Duration::from_micros(d.total_micros().max(500)))
-                .unwrap_or(Duration::from_millis(50))
-                .min(Duration::from_millis(50))
+            match iface.poll_delay(smol_now(start_instant), &sockets) {
+                Some(d) if d == SmolDuration::ZERO => {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                Some(d) => {
+                    Duration::from_micros(d.total_micros().max(250)).min(Duration::from_millis(50))
+                }
+                None => Duration::from_millis(50),
+            }
         };
 
         tokio::select! {
@@ -1124,6 +1168,9 @@ impl Device for VirtualIpDevice {
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
+        if self.tx_queue.len() >= 128 {
+            return None;
+        }
         Some(VirtualTxToken(&mut self.tx_queue))
     }
 

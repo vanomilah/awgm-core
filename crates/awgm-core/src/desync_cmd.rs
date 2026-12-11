@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
-use awgm_desync::{ProfileCatalog, ProfileProtocol};
+use awgm_desync::{ProfileCatalog, ProfileProtocol, preset_by_name};
 #[cfg(unix)]
 use awgm_desync::{
-    build_fake_tls_client_hello, connect_tcp_with_options, execute_tcp_stream_plan_tokio,
-    plan_tcp_desync,
+    TcpDesyncConfig, build_fake_tls_client_hello, connect_tcp_with_observer,
+    execute_tcp_plan_tokio, plan_tcp_desync, probe_raw_tcp_capability,
 };
 use awgm_outbound::desync::{parse_go_duration_strict, resolve_desync_options};
 #[cfg(unix)]
@@ -170,14 +170,22 @@ pub(crate) fn build_profiles_catalog_json() -> serde_json::Value {
     let tcp_cat = ProfileCatalog::default_tcp();
     let quic_cat = ProfileCatalog::default_quic();
 
+    let golden_zapret: Vec<awgm_desync::DesyncProfile> = (1u32..=45u32)
+        .filter_map(|n| preset_by_name(&format!("zapret-{n}")).ok())
+        .collect();
+    let golden_ids: std::collections::HashSet<&str> =
+        golden_zapret.iter().map(|p| p.id.as_str()).collect();
+
     let mut socket_safe = Vec::new();
-    let mut zapret = Vec::new();
+    let mut silver_zapret = Vec::new();
     let mut classic = Vec::new();
     for p in tcp_cat.profiles() {
         if !p.requires_raw() {
             socket_safe.push(p);
         } else if p.id.starts_with("zapret-") {
-            zapret.push(p);
+            if !golden_ids.contains(p.id.as_str()) {
+                silver_zapret.push(p);
+            }
         } else {
             classic.push(p);
         }
@@ -227,10 +235,12 @@ pub(crate) fn build_profiles_catalog_json() -> serde_json::Value {
         };
 
     push_group(1, "Socket-Safe TCP (awgm-core native)", &socket_safe);
-    push_group(2, "Zapret2 Curated TCP", &zapret);
-    push_group(3, "Classic & GT TCP", &classic);
+    let golden_refs: Vec<&awgm_desync::DesyncProfile> = golden_zapret.iter().collect();
+    push_group(2, "Zapret2 Golden TCP (1..45)", &golden_refs);
+    push_group(3, "Zapret2 Silver Champions", &silver_zapret);
+    push_group(4, "Classic & GT TCP", &classic);
     let quic_refs: Vec<&awgm_desync::DesyncProfile> = quic_cat.profiles().iter().collect();
-    push_group(4, "Golden QUIC", &quic_refs);
+    push_group(5, "Golden QUIC", &quic_refs);
 
     let dto = ProfilesCatalogDto {
         source: "awgm-desync",
@@ -619,7 +629,7 @@ fn build_probe_dns_server(
         &dns_cfg,
         None,
         routing_mark,
-        Arc::new(HashMap::new()),
+        Arc::new(std::sync::RwLock::new(HashMap::new())),
         lookup.as_ref().map(Arc::downgrade),
     )?;
     Ok(Some(ProbeDnsHandle {
@@ -917,6 +927,34 @@ async fn execute_desync_probe(
     port: u16,
     target_label: &str,
 ) -> DesyncProbeResult {
+    #[cfg(unix)]
+    let raw_capable = probe_raw_tcp_capability();
+    #[cfg(not(unix))]
+    let raw_capable = false;
+    execute_desync_probe_with_raw_cap(
+        parsed,
+        resolved,
+        dns_srv,
+        routing_mark,
+        host,
+        port,
+        target_label,
+        raw_capable,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_desync_probe_with_raw_cap(
+    parsed: &ProbeArgs,
+    resolved: &awgm_outbound::desync::ResolvedDesyncOptions,
+    dns_srv: Option<&ProbeDnsHandle>,
+    routing_mark: Option<u32>,
+    host: &str,
+    port: u16,
+    target_label: &str,
+    raw_capable: bool,
+) -> DesyncProbeResult {
     let fail = |msg: String, started: Instant| DesyncProbeResult {
         success: false,
         protocol: parsed.protocol.clone(),
@@ -931,10 +969,10 @@ async fn execute_desync_probe(
     };
 
     let started = Instant::now();
-    if resolved.tcp_requires_raw {
+    if !resolved.adaptive && resolved.tcp_requires_raw && !raw_capable {
         return fail(
             format!(
-                "TCP desync mode '{:?}' requires raw packet injection (awgm-core supports socket-safe modes: split, multi_split, tlsrec, tlsrec_split, oob, none)",
+                "TCP desync mode '{:?}' requires raw packet injection (CAP_NET_RAW / TCP_REPAIR unavailable; socket-safe modes: split, multi_split, tlsrec, tlsrec_split, oob, none)",
                 resolved.tcp_config.mode
             ),
             started,
@@ -949,8 +987,6 @@ async fn execute_desync_probe(
 
     #[cfg(unix)]
     {
-        use tokio::io::AsyncReadExt;
-
         let deadline = started + parsed.timeout;
         let rem = || deadline.saturating_duration_since(Instant::now());
 
@@ -976,10 +1012,6 @@ async fn execute_desync_probe(
         if left.is_zero() {
             return fail("probe timeout during DNS resolution".to_string(), started);
         }
-        let mut stream = match connect_tcp_with_options(dst, routing_mark, iface, left).await {
-            Ok(s) => s,
-            Err(e) => return fail(format!("connect {dst} failed: {e}"), started),
-        };
 
         let wire_host = normalize_probe_host(host);
         let payload = if parsed.protocol == "tls" {
@@ -1008,101 +1040,282 @@ async fn execute_desync_probe(
             .into_bytes()
         };
 
-        let plan = match plan_tcp_desync(&payload, &resolved.tcp_config) {
-            Ok(p) => p,
-            Err(e) => return fail(format!("plan TCP desync failed: {e}"), started),
-        };
-        if plan.requires_raw {
-            return fail(
-                format!(
-                    "TCP desync mode '{:?}' requires raw packet injection",
-                    plan.mode
-                ),
+        if !resolved.adaptive {
+            return probe_single_tcp_strategy(
+                parsed,
+                &resolved.tcp_config,
+                dst,
+                iface,
+                routing_mark,
+                &payload,
+                target_label,
+                raw_capable,
+                rem(),
                 started,
-            );
+            )
+            .await
+            .0;
         }
 
-        let left = rem();
-        if left.is_zero() {
-            return fail("probe timeout before send".to_string(), started);
-        }
-        match tokio::time::timeout(left, execute_tcp_stream_plan_tokio(&mut stream, &plan)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => return fail(format!("send desync payload failed: {e}"), started),
-            Err(_) => return fail("send desync payload timed out".to_string(), started),
-        }
-
-        let mut resp = Vec::with_capacity(4096);
-        let mut chunk = vec![0u8; 4096];
-        let mut ttfb_ms: Option<f64> = None;
-
-        while resp.len() < MAX_PROBE_READ_BYTES {
+        // Adaptive (`preset: "auto"`) probe: walk prioritized strategies within the total probe
+        // budget so DPI blackholes on early candidates (e.g. plain `split`) rotate to working
+        // Zapret2 / OOB / TLS-record strategies instead of burning the entire deadline on one try.
+        let candidates = adaptive_probe_candidates(raw_capable);
+        let mut last_err = String::new();
+        let mut tried = 0usize;
+        let total = candidates.len();
+        for (idx, cfg) in candidates.iter().enumerate() {
             let left = rem();
             if left.is_zero() {
-                if resp.is_empty() {
-                    return fail("timed out waiting for server response".to_string(), started);
+                break;
+            }
+            let budget = if idx + 1 == total {
+                left
+            } else {
+                (left / 3)
+                    .clamp(Duration::from_millis(600), Duration::from_millis(1800))
+                    .min(left)
+            };
+            tried += 1;
+            let (res, connect_failed) = probe_single_tcp_strategy(
+                parsed,
+                cfg,
+                dst,
+                iface,
+                routing_mark,
+                &payload,
+                target_label,
+                raw_capable,
+                budget,
+                started,
+            )
+            .await;
+            if res.success {
+                return res;
+            }
+            if connect_failed {
+                if tried == 1 || !rem().is_zero() {
+                    return res;
                 }
                 break;
             }
-            let read_wait = if resp.is_empty() {
-                left
+            last_err = res.error;
+        }
+
+        fail(
+            if last_err.is_empty() {
+                format!("adaptive desync probe timed out after {tried} strategies")
             } else {
-                left.min(Duration::from_millis(150))
-            };
-            match tokio::time::timeout(read_wait, stream.read(&mut chunk)).await {
-                Ok(Ok(0)) => break,
-                Ok(Ok(n)) => {
-                    if ttfb_ms.is_none() {
-                        ttfb_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
-                    }
-                    let take = n.min(MAX_PROBE_READ_BYTES - resp.len());
-                    resp.extend_from_slice(&chunk[..take]);
-                    if parsed.protocol == "tls" && resp.len() >= 5 {
-                        if resp[0] == 0x16 || resp[0] == 0x15 {
-                            let rec_need = 5usize
-                                .saturating_add(u16::from_be_bytes([resp[3], resp[4]]) as usize);
-                            if resp.len() >= rec_need {
-                                break;
-                            }
-                        } else {
+                format!("adaptive desync probe exhausted {tried} strategies ({last_err})")
+            },
+            started,
+        )
+    }
+}
+
+#[cfg(unix)]
+fn adaptive_probe_candidates(raw_capable: bool) -> Vec<TcpDesyncConfig> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let priority: &[&str] = if raw_capable {
+        &[
+            "split",
+            "zapret-2",
+            "zapret-22",
+            "zapret-23",
+            "oob",
+            "tlsrec",
+            "zapret-21",
+            "zapret-63",
+            "zapret-345",
+            "zapret-57",
+            "disorder",
+            "fake_split",
+            "tlsrec_split",
+        ]
+    } else {
+        &["split", "tlsrec", "oob", "multi_split", "tlsrec_split"]
+    };
+
+    for &name in priority {
+        if let Ok(p) = preset_by_name(name)
+            && (!p.requires_raw() || raw_capable)
+            && seen.insert(p.id.clone())
+            && let Some(tcp) = p.tcp
+        {
+            out.push(tcp);
+        }
+    }
+
+    let catalog = if raw_capable {
+        ProfileCatalog::default_tcp()
+    } else {
+        ProfileCatalog::socket_safe_tcp()
+    };
+    for p in catalog.profiles() {
+        if p.id == "none" || (p.requires_raw() && !raw_capable) {
+            continue;
+        }
+        if seen.insert(p.id.clone())
+            && let Some(tcp) = p.tcp.clone()
+        {
+            out.push(tcp);
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn probe_single_tcp_strategy(
+    parsed: &ProbeArgs,
+    cfg: &TcpDesyncConfig,
+    dst: SocketAddr,
+    iface: Option<&str>,
+    routing_mark: Option<u32>,
+    payload: &[u8],
+    target_label: &str,
+    raw_capable: bool,
+    attempt_budget: Duration,
+    overall_started: Instant,
+) -> (DesyncProbeResult, bool) {
+    use tokio::io::AsyncReadExt;
+
+    let fail = |msg: String, connect_failed: bool| {
+        (
+            DesyncProbeResult {
+                success: false,
+                protocol: parsed.protocol.clone(),
+                target: target_label.to_string(),
+                latency_ms: 0.0,
+                duration_ms: overall_started.elapsed().as_secs_f64() * 1000.0,
+                bytes: 0,
+                throughput_bps: 0.0,
+                status: None,
+                tls_version: None,
+                error: msg,
+            },
+            connect_failed,
+        )
+    };
+
+    let attempt_started = Instant::now();
+    let deadline = attempt_started + attempt_budget;
+    let rem = || deadline.saturating_duration_since(Instant::now());
+
+    let plan = match plan_tcp_desync(payload, cfg) {
+        Ok(p) => p,
+        Err(e) => return fail(format!("plan TCP desync failed: {e}"), false),
+    };
+    if plan.requires_raw && !raw_capable {
+        return fail(
+            format!(
+                "TCP desync mode '{:?}' requires raw packet injection",
+                plan.mode
+            ),
+            false,
+        );
+    }
+
+    let left = rem();
+    if left.is_zero() {
+        return fail("probe timeout before connect".to_string(), true);
+    }
+    let want_obs = plan.requires_raw || plan.autottl;
+    let (mut stream, synack_obs) =
+        match connect_tcp_with_observer(dst, routing_mark, iface, left, want_obs).await {
+            Ok(pair) => pair,
+            Err(e) => return fail(format!("connect {dst} failed: {e}"), true),
+        };
+
+    let left = rem();
+    if left.is_zero() {
+        return fail("probe timeout before send".to_string(), false);
+    }
+    let send_timeout = left.min(Duration::from_secs(2));
+    match tokio::time::timeout(
+        send_timeout,
+        execute_tcp_plan_tokio(&mut stream, &plan, synack_obs.as_ref(), send_timeout),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => return fail(format!("send desync payload failed: {e}"), false),
+        Err(_) => return fail("send desync payload timed out".to_string(), false),
+    }
+
+    let mut resp = Vec::with_capacity(4096);
+    let mut chunk = vec![0u8; 4096];
+    let mut ttfb_ms: Option<f64> = None;
+
+    while resp.len() < MAX_PROBE_READ_BYTES {
+        let left = rem();
+        if left.is_zero() {
+            if resp.is_empty() {
+                return fail("timed out waiting for server response".to_string(), false);
+            }
+            break;
+        }
+        let read_wait = if resp.is_empty() {
+            left
+        } else {
+            left.min(Duration::from_millis(150))
+        };
+        match tokio::time::timeout(read_wait, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                if ttfb_ms.is_none() {
+                    ttfb_ms = Some(attempt_started.elapsed().as_secs_f64() * 1000.0);
+                }
+                let take = n.min(MAX_PROBE_READ_BYTES - resp.len());
+                resp.extend_from_slice(&chunk[..take]);
+                if parsed.protocol == "tls" && resp.len() >= 5 {
+                    if resp[0] == 0x16 || resp[0] == 0x15 {
+                        let rec_need =
+                            5usize.saturating_add(u16::from_be_bytes([resp[3], resp[4]]) as usize);
+                        if resp.len() >= rec_need {
                             break;
                         }
-                    } else if parsed.protocol == "http" && resp.windows(4).any(|w| w == b"\r\n\r\n")
-                    {
+                    } else {
                         break;
                     }
-                }
-                Ok(Err(e)) => {
-                    if resp.is_empty() {
-                        return fail(format!("read response failed: {e}"), started);
-                    }
-                    break;
-                }
-                Err(_) => {
-                    if resp.is_empty() {
-                        return fail("timed out waiting for server response".to_string(), started);
-                    }
+                } else if parsed.protocol == "http" && resp.windows(4).any(|w| w == b"\r\n\r\n") {
                     break;
                 }
             }
+            Ok(Err(e)) => {
+                if resp.is_empty() {
+                    return fail(format!("read response failed: {e}"), false);
+                }
+                break;
+            }
+            Err(_) => {
+                if resp.is_empty() {
+                    return fail("timed out waiting for server response".to_string(), false);
+                }
+                break;
+            }
         }
+    }
 
-        if resp.is_empty() {
-            return fail("connection closed with empty response".to_string(), started);
-        }
+    if resp.is_empty() {
+        return fail("connection closed with empty response".to_string(), false);
+    }
 
-        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let latency_ms = ttfb_ms.unwrap_or(total_ms);
-        let bytes = resp.len() as i64;
-        let throughput_bps = if total_ms > 0.0 {
-            (resp.len() as f64) / (total_ms / 1000.0)
-        } else {
-            0.0
-        };
+    let total_ms = overall_started.elapsed().as_secs_f64() * 1000.0;
+    let attempt_ms = attempt_started.elapsed().as_secs_f64() * 1000.0;
+    let latency_ms = ttfb_ms.unwrap_or(attempt_ms);
+    let bytes = resp.len() as i64;
+    let throughput_bps = if attempt_ms > 0.0 {
+        (resp.len() as f64) / (attempt_ms / 1000.0)
+    } else {
+        0.0
+    };
 
-        if parsed.protocol == "tls" {
-            match parse_tls_server_hello_version(&resp) {
-                Ok(ver) => DesyncProbeResult {
+    if parsed.protocol == "tls" {
+        match parse_tls_server_hello_version(&resp) {
+            Ok(ver) => (
+                DesyncProbeResult {
                     success: true,
                     protocol: parsed.protocol.clone(),
                     target: target_label.to_string(),
@@ -1114,11 +1327,14 @@ async fn execute_desync_probe(
                     tls_version: Some(ver),
                     error: String::new(),
                 },
-                Err(e) => fail(e.to_string(), started),
-            }
-        } else {
-            match parse_http_status_code(&resp) {
-                Ok(code) => DesyncProbeResult {
+                false,
+            ),
+            Err(e) => fail(e.to_string(), false),
+        }
+    } else {
+        match parse_http_status_code(&resp) {
+            Ok(code) => (
+                DesyncProbeResult {
                     success: true,
                     protocol: parsed.protocol.clone(),
                     target: target_label.to_string(),
@@ -1130,8 +1346,9 @@ async fn execute_desync_probe(
                     tls_version: None,
                     error: String::new(),
                 },
-                Err(e) => fail(e.to_string(), started),
-            }
+                false,
+            ),
+            Err(e) => fail(e.to_string(), false),
         }
     }
 }
@@ -1204,18 +1421,34 @@ mod tests {
     #[test]
     fn profiles_catalog_has_valid_shape() {
         let cat = build_profiles_catalog_json();
-        assert!(cat["profile_count"].as_u64().unwrap() >= 40);
-        assert!(cat["family_count"].as_u64().unwrap() >= 3);
-        assert!(cat["families"].as_array().unwrap().len() >= 3);
-        assert!(cat["profiles"].as_array().unwrap().len() >= 40);
+        assert!(cat["profile_count"].as_u64().unwrap() >= 80);
+        assert!(cat["family_count"].as_u64().unwrap() >= 4);
+        assert!(cat["families"].as_array().unwrap().len() >= 4);
+        let profiles = cat["profiles"].as_array().unwrap();
+        assert!(profiles.len() >= 80);
         // R4 L5: Zapret2 ts_offset presets (e.g. zapret-1 / zapret-2) must advertise needs_timestamps=true
-        let z1 = cat["profiles"]
-            .as_array()
-            .unwrap()
+        let z1 = profiles
             .iter()
             .find(|p| p["preset"] == "zapret-1")
             .expect("zapret-1 in profiles catalog");
         assert_eq!(z1["needs_timestamps"], true);
+        // All 45 Golden Zapret2 profiles must appear in catalog without duplicates
+        let mut seen = std::collections::HashSet::new();
+        for p in profiles {
+            let id = p["preset"].as_str().unwrap();
+            assert!(
+                seen.insert(id.to_string()),
+                "duplicate preset '{id}' in catalog"
+            );
+        }
+        for n in 1..=45 {
+            assert!(
+                seen.contains(&format!("zapret-{n}")),
+                "missing golden zapret-{n} in profiles catalog"
+            );
+        }
+        assert!(seen.contains("zapret-63"));
+        assert!(seen.contains("zapret-481"));
     }
 
     #[test]
@@ -1339,10 +1572,10 @@ mod tests {
         assert!(res.bytes > 0);
         srv.await.unwrap();
 
-        // Raw-only mode returns success=false (exit 0) instead of crashing or lying
+        // Raw-only mode returns success=false (exit 0) instead of crashing or lying when raw is unavailable
         let raw_ob = parse_desync_input(r#"{"preset":"fake_split"}"#).unwrap();
         let raw_res = resolve_desync_options(&raw_ob).unwrap();
-        let r2 = execute_desync_probe(
+        let r2 = execute_desync_probe_with_raw_cap(
             &parsed,
             &raw_res,
             None,
@@ -1350,6 +1583,7 @@ mod tests {
             "127.0.0.1",
             addr.port(),
             &addr.to_string(),
+            false,
         )
         .await;
         assert!(!r2.success);
@@ -1589,5 +1823,118 @@ mod tests {
         );
 
         stall_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn adaptive_probe_rotates_from_blocked_split_to_working_tlsrec() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Simulated DPI server: drops connections whose first TLS record spans the whole
+        // ClientHello (as `split` sends), and returns a valid TLS 1.3 ServerHello when the
+        // ClientHello is fragmented into small TLS records (as `tlsrec` sends).
+        let full_rec_len = build_probe_client_hello("example.com", None).unwrap().len() - 5;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let mut sh = vec![0x02, 0x00, 0x00, 0x2e, 0x03, 0x03];
+            sh.extend_from_slice(&[0xAB; 32]);
+            sh.extend_from_slice(&[
+                0x00, 0x13, 0x01, 0x00, 0x00, 0x06, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04,
+            ]);
+            let mut sh_rec = vec![0x16, 0x03, 0x03];
+            sh_rec.extend_from_slice(&(sh.len() as u16).to_be_bytes());
+            sh_rec.extend_from_slice(&sh);
+
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut hdr = [0u8; 5];
+                if sock.read_exact(&mut hdr).await.is_err() {
+                    continue;
+                }
+                let rec_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+                if hdr[0] == 0x16 && rec_len > 0 && rec_len < full_rec_len {
+                    // Fragmented TLS record (`tlsrec` / `tlsrec_split`) -> pass!
+                    let _ = sock.write_all(&sh_rec).await;
+                    let _ = sock.flush().await;
+                    break;
+                }
+                // Unfragmented single TLS record -> simulate DPI immediate FIN/close.
+                drop(sock);
+            }
+        });
+
+        let ob = parse_desync_input(r#"{"preset":"auto"}"#).unwrap();
+        let resolved = resolve_desync_options(&ob).unwrap();
+        assert!(resolved.adaptive);
+        let parsed = ProbeArgs {
+            options_path: String::new(),
+            target: addr.to_string(),
+            protocol: "tls".to_string(),
+            timeout: Duration::from_secs(6),
+            dns_server: None,
+            ch_size: None,
+            interface: None,
+        };
+        // Verify adaptive candidate lists include raw Zapret2 profiles when raw_capable=true
+        // and strictly socket-safe profiles when raw_capable=false.
+        let raw_cands = adaptive_probe_candidates(true);
+        assert!(
+            raw_cands.iter().any(|c| c.mode.requires_raw_socket()),
+            "raw_capable=true adaptive candidates must include raw Zapret2 modes"
+        );
+        let safe_cands = adaptive_probe_candidates(false);
+        assert!(
+            !safe_cands.is_empty() && safe_cands.iter().all(|c| !c.mode.requires_raw_socket()),
+            "raw_capable=false adaptive candidates must all be socket-safe"
+        );
+
+        let res = execute_desync_probe_with_raw_cap(
+            &parsed,
+            &resolved,
+            None,
+            None,
+            "127.0.0.1",
+            addr.port(),
+            &addr.to_string(),
+            false,
+        )
+        .await;
+        srv.abort();
+        let _ = srv.await;
+        assert!(
+            res.success,
+            "adaptive probe should rotate past blocked split and succeed via tlsrec: {res:?}"
+        );
+        assert_eq!(res.tls_version, Some(0x0304));
+
+        // Adaptive probe must stop after 1 connect failure (no redundant SYN retries across candidates)
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let closed_parsed = ProbeArgs {
+            target: closed_addr.to_string(),
+            ..parsed
+        };
+        let fail_res = execute_desync_probe_with_raw_cap(
+            &closed_parsed,
+            &resolved,
+            None,
+            None,
+            "127.0.0.1",
+            closed_addr.port(),
+            &closed_addr.to_string(),
+            false,
+        )
+        .await;
+        assert!(!fail_res.success);
+        assert!(
+            fail_res.error.contains("connect "),
+            "connect failure should return direct connect error without exhausting all candidates: {}",
+            fail_res.error
+        );
     }
 }

@@ -23,7 +23,9 @@ use crate::parser::{
 };
 use crate::profiles::ProfileProtocol;
 use crate::quic::{QuicDesyncPlan, plan_quic_desync};
-use crate::sock::{normalize_socket_addr, set_tcp_nodelay};
+use crate::sock::{
+    SynAckObs, SynAckObserver, normalize_socket_addr, probe_raw_tcp_capability, set_tcp_nodelay,
+};
 #[cfg(unix)]
 use crate::tcp::plan_tcp_desync;
 
@@ -185,6 +187,10 @@ pub struct FallbackStream {
 /// Boxed future returned by [`DirectTcpConnector::connect`].
 pub type DirectConnectFuture<'a> = Pin<Box<dyn Future<Output = Result<TcpStream>> + Send + 'a>>;
 
+/// Boxed future returned by [`DirectTcpConnector::connect_with_obs`].
+pub type DirectConnectObsFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(TcpStream, Option<SynAckObs>)>> + Send + 'a>>;
+
 /// Boxed future returned by [`FallbackTcpConnector::connect_fallback`].
 pub type FallbackConnectFuture<'a> =
     Pin<Box<dyn Future<Output = Result<FallbackStream>> + Send + 'a>>;
@@ -192,6 +198,26 @@ pub type FallbackConnectFuture<'a> =
 /// Pluggable direct upstream TCP connector (production Linux socket2/Tokio or test mock).
 pub trait DirectTcpConnector: Send + Sync {
     fn connect<'a>(&'a self, dst: SocketAddr, timeout: Duration) -> DirectConnectFuture<'a>;
+
+    /// Connects and optionally captures IPv4 SYN-ACK metadata (`autottl` / `peer_ts_val`).
+    fn connect_with_obs<'a>(
+        &'a self,
+        dst: SocketAddr,
+        timeout: Duration,
+        want_obs: bool,
+    ) -> DirectConnectObsFuture<'a> {
+        let _ = want_obs;
+        Box::pin(async move {
+            let stream = self.connect(dst, timeout).await?;
+            Ok((stream, None))
+        })
+    }
+
+    /// Returns `true` when raw TCP packet injection (`TCP_REPAIR` + `SOCK_RAW`) is supported
+    /// on streams returned by this connector.
+    fn supports_raw(&self) -> bool {
+        false
+    }
 }
 
 /// Pluggable `desyncFallback` connector (e.g., VLESS/Hysteria2/WireGuard tunnel or `iface:<name>`).
@@ -217,6 +243,22 @@ impl DirectTcpConnector for TokioDirectTcpConnector {
         Box::pin(async move {
             connect_tcp_with_options(dst, self.mark, self.bind_dev.as_deref(), timeout).await
         })
+    }
+
+    fn connect_with_obs<'a>(
+        &'a self,
+        dst: SocketAddr,
+        timeout: Duration,
+        want_obs: bool,
+    ) -> DirectConnectObsFuture<'a> {
+        Box::pin(async move {
+            connect_tcp_with_observer(dst, self.mark, self.bind_dev.as_deref(), timeout, want_obs)
+                .await
+        })
+    }
+
+    fn supports_raw(&self) -> bool {
+        probe_raw_tcp_capability()
     }
 }
 
@@ -273,12 +315,15 @@ impl FallbackTcpConnector for InterfaceFallbackTcpConnector {
 
 /// Connects an async Tokio TCP stream with optional Linux `SO_MARK` / `SO_BINDTODEVICE` applied
 /// before `connect(2)` so the initial SYN follows the intended routing table/interface.
-pub async fn connect_tcp_with_options(
+/// Connects a non-blocking Tokio [`TcpStream`] applying `TCP_NODELAY`, optional Linux `SO_MARK`,
+/// optional `SO_BINDTODEVICE`, and optional IPv4 cBPF SYN-ACK observation (`autottl` + `ts_ecr`).
+pub async fn connect_tcp_with_observer(
     dst: SocketAddr,
     mark: Option<u32>,
     bind_dev: Option<&str>,
     timeout: Duration,
-) -> Result<TcpStream> {
+    want_obs: bool,
+) -> Result<(TcpStream, Option<SynAckObs>)> {
     let dst = normalize_socket_addr(dst);
     let domain = if dst.is_ipv6() {
         Domain::IPV6
@@ -296,6 +341,12 @@ pub async fn connect_tcp_with_options(
         crate::sock::bind_to_device(&sock, dev)?;
     }
 
+    let observer = if want_obs {
+        SynAckObserver::open(dst)
+    } else {
+        None
+    };
+
     let std_stream: std::net::TcpStream = sock.into();
     let tokio_sock = TcpSocket::from_std_stream(std_stream);
     let stream = match tokio::time::timeout(timeout, tokio_sock.connect(dst)).await {
@@ -309,7 +360,29 @@ pub async fn connect_tcp_with_options(
         }
     };
     let _ = stream.set_nodelay(true);
-    Ok(stream)
+    let obs = if let Some(o) = observer {
+        if let Ok(lp) = stream.local_addr().map(|a| a.port()) {
+            Some(o.finish_async(lp).await)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok((stream, obs))
+}
+
+/// Connects a non-blocking Tokio [`TcpStream`] applying `TCP_NODELAY` and optional Linux `SO_MARK`
+/// / `SO_BINDTODEVICE`.
+pub async fn connect_tcp_with_options(
+    dst: SocketAddr,
+    mark: Option<u32>,
+    bind_dev: Option<&str>,
+    timeout: Duration,
+) -> Result<TcpStream> {
+    connect_tcp_with_observer(dst, mark, bind_dev, timeout, false)
+        .await
+        .map(|(s, _)| s)
 }
 
 /// Binds a non-blocking Tokio UDP socket with optional Linux `SO_MARK` / `SO_BINDTODEVICE`.
@@ -581,39 +654,46 @@ impl DesyncTcpDialer {
             }
         }
 
-        // 3. Filter to socket-safe (non-raw) profiles BEFORE truncating to `max_tries`, topping up
-        //    from the catalog so raw-only entries never starve `max_redials`. During backoff when
-        //    fallback is unavailable, allow 1 direct attempt instead of blackholing with 0 tries.
-        let max_tries = if replayable && !in_backoff {
+        // 3. Filter profiles by raw-socket eligibility BEFORE truncating to `max_candidates`, topping up
+        //    from the catalog so ineligible entries never starve `max_redials`. Keep up to
+        //    `max_redials` candidates so pure pre-flight rejections (`InvalidProfile`/`Unsupported`,
+        //    zero bytes sent) can rotate even for `!replayable` / `in_backoff` flows, while enforcing
+        //    `max_wire_tries = 1` once any strategy actually transmits on the wire.
+        let max_candidates = self.cfg.max_redials;
+        let max_wire_tries = if replayable && !in_backoff {
             self.cfg.max_redials
         } else {
             1
         };
+        let allow_raw = self.direct.supports_raw() && !self.cache.config().require_non_raw;
         let mut try_ids: Vec<String> = candidates
             .into_iter()
             .filter(|id| {
                 self.cache.catalog().get(id).is_some_and(|p| {
-                    p.protocol == ProfileProtocol::Tcp && p.tcp.is_some() && !p.requires_raw()
+                    p.protocol == ProfileProtocol::Tcp
+                        && p.tcp.is_some()
+                        && (allow_raw || !p.requires_raw())
                 })
             })
             .collect();
-        if try_ids.len() < max_tries {
+        if try_ids.len() < max_candidates {
             for p in self.cache.catalog().profiles() {
                 if p.protocol == ProfileProtocol::Tcp
                     && p.tcp.is_some()
-                    && !p.requires_raw()
+                    && (allow_raw || !p.requires_raw())
                     && !try_ids.iter().any(|id| id == &p.id)
                 {
                     try_ids.push(p.id.clone());
-                    if try_ids.len() >= max_tries {
+                    if try_ids.len() >= max_candidates {
                         break;
                     }
                 }
             }
         }
-        try_ids.truncate(max_tries);
+        try_ids.truncate(max_candidates);
 
         let mut attempts = 0usize;
+        let mut wire_attempts = 0usize;
         let mut payload_sent = false;
 
         for profile_id in &try_ids {
@@ -627,20 +707,21 @@ impl DesyncTcpDialer {
                 continue;
             };
             let plan = match plan_tcp_desync(first_payload, tcp_cfg) {
-                Ok(p) if !p.requires_raw => p,
+                Ok(p) if allow_raw || !p.requires_raw => p,
                 _ => continue,
             };
 
             attempts += 1;
             let started = Instant::now();
 
-            // 3a. Connect upstream socket.
-            let mut stream = match self
+            // 3a. Connect upstream socket (with SYN-ACK observer when raw/autottl needs it).
+            let want_obs = plan.requires_raw || plan.autottl;
+            let (mut stream, obs) = match self
                 .direct
-                .connect(norm_dst, self.cfg.connect_timeout)
+                .connect_with_obs(norm_dst, self.cfg.connect_timeout, want_obs)
                 .await
             {
-                Ok(s) => s,
+                Ok(pair) => pair,
                 Err(e) => {
                     let kind = classify_desync_error(&e);
                     record_failure(profile_id, kind);
@@ -653,31 +734,53 @@ impl DesyncTcpDialer {
 
             // 3b. Play TCP desync plan with single send-timeout stall abandonment (`51e1bc2`).
             if !first_payload.is_empty() {
-                payload_sent = true;
                 match tokio::time::timeout(
                     self.cfg.send_timeout,
-                    crate::tcp::execute_tcp_stream_plan_tokio(&mut stream, &plan),
+                    crate::tcp::execute_tcp_plan_tokio(
+                        &mut stream,
+                        &plan,
+                        obs.as_ref(),
+                        self.cfg.send_timeout,
+                    ),
                 )
                 .await
                 {
-                    Ok(Ok(_)) => {}
+                    Ok(Ok(_)) => {
+                        payload_sent = true;
+                        wire_attempts += 1;
+                    }
                     Ok(Err(e)) => {
+                        // Pure pre-flight rejections (e.g. `InvalidProfile` when peer did not
+                        // negotiate TCP timestamps, or `Unsupported`) fail BEFORE `queue_sent` or
+                        // any wire transmit, so non-replayable flows may safely rotate/fallback.
+                        let preflight_only = matches!(
+                            e,
+                            DesyncError::InvalidProfile(_) | DesyncError::Unsupported(_)
+                        );
+                        if !preflight_only {
+                            payload_sent = true;
+                            wire_attempts += 1;
+                        }
                         let kind = classify_desync_error(&e);
                         record_failure(profile_id, kind);
                         last_err = Some(e);
-                        if !replayable || route_changed() {
+                        if (!preflight_only && (!replayable || wire_attempts >= max_wire_tries))
+                            || route_changed()
+                        {
                             break;
                         }
                         continue;
                     }
                     Err(_) => {
                         // Stalled strategy playback: abandon immediately after one send timeout.
+                        payload_sent = true;
+                        wire_attempts += 1;
                         record_failure(profile_id, FailureKind::Stall);
                         last_err = Some(DesyncError::Io(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "desync strategy send stalled",
                         )));
-                        if !replayable || route_changed() {
+                        if !replayable || wire_attempts >= max_wire_tries || route_changed() {
                             break;
                         }
                         continue;
@@ -744,7 +847,7 @@ impl DesyncTcpDialer {
                         },
                         "upstream failed handshake verification under desync strategy",
                     )));
-                    if route_changed() {
+                    if wire_attempts >= max_wire_tries || route_changed() {
                         break;
                     }
                     continue;

@@ -26,7 +26,7 @@ use crate::tg_web::{
     TgWebTimeouts, TokenSigner, decode_profile_secret, default_trusted_proxies, validate_base_path,
     validate_public_hostname,
 };
-use crate::util::SecretKey32;
+use crate::util::{SecretKey32, TargetResolveOptions};
 use crate::vless::VlessClientSpec;
 
 fn default_true() -> bool {
@@ -206,6 +206,7 @@ impl RealityServerJsonConfig {
             clients,
             acl: std::mem::take(&mut self.acl).into(),
             skip_dns_acl: self.skip_dns_acl,
+            resolve_opts: TargetResolveOptions::default(),
             max_concurrent_conns: self.max_concurrent_conns.unwrap_or(512),
         }
         .normalized()
@@ -682,6 +683,7 @@ impl FpServerJsonConfig {
             trusted_proxies,
             trust_cf_connecting_ip: self.trust_cf_connecting_ip,
             skip_dns_acl: self.skip_dns_acl,
+            resolve_opts: TargetResolveOptions::default(),
             idle_timeout: Duration::from_secs(self.idle_timeout_secs.unwrap_or(120)),
             max_sessions: self.max_sessions.unwrap_or(FP_MAX_SESSIONS),
             max_global_buf_bytes: self.max_global_buf_bytes.unwrap_or(FP_MAX_GLOBAL_BUF),

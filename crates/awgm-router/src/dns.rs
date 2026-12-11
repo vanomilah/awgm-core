@@ -2,11 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use ipnet::IpNet;
 use lru::LruCache;
+use regex_lite::{Regex, RegexBuilder};
 use rustls::pki_types::ServerName;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,8 +21,12 @@ use awgm_crypto::tls::{build_quic_client_config_with_ca, build_tls_client_config
 use awgm_proto::config::{DnsConfig, DnsRuleConfig, DnsServerConfig, parse_ip_or_cidr};
 use awgm_proto::{BoxFuture, DomainResolver, OutboundLookup, ProxyStream, TargetAddr};
 
+use crate::autolist::unwrap_v4_mapped;
 use crate::fakeip::FakeIpPool;
-use crate::ruleset::{RuleSetData, matches_suffix_set, normalize_host, normalize_suffix};
+use crate::ruleset::{
+    RuleSetData, RuleSetMap, matches_suffix_set, normalize_host, normalize_suffix,
+    parse_ip_or_cidr as parse_cidr_net,
+};
 
 const QTYPE_A: u16 = 1;
 const QTYPE_AAAA: u16 = 28;
@@ -34,6 +40,8 @@ const RCODE_REFUSED: u8 = 5;
 
 const MAX_CONCURRENT_DNS_FORWARDS: usize = 128;
 const DNS_CACHE_CAPACITY: usize = 2048;
+/// Skip caching oversized EDNS0/DNSSEC replies so 2048 entries stay bounded to ~3 MiB on MIPS32.
+const DNS_CACHE_MAX_REPLY_BYTES: usize = 1536;
 const DNS_MIN_TTL_SECS: u32 = 5;
 const DNS_MAX_TTL_SECS: u32 = 3600;
 const DNS_NXDOMAIN_MAX_TTL_SECS: u32 = 60;
@@ -375,22 +383,148 @@ struct NamedDnsServer {
     tag: String,
     upstream: DnsUpstream,
     client_subnet: Option<EdnsClientSubnet>,
+    domain_resolver: Option<String>,
+    domain_strategy: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PredefinedRr {
+    qtype: u16,
+    ttl: u32,
+    rdata: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
 enum DnsRuleAction {
     Server(String),
-    Reject(u8),
+    Reject {
+        rcode: u8,
+        drop: bool,
+    },
+    Predefined {
+        rcode: u8,
+        answers: Vec<PredefinedRr>,
+    },
     Return,
+}
+
+/// Non-matcher metadata/action keys that sing-box configs may attach to DNS rules
+/// without narrowing which queries match.
+const KNOWN_DNS_NON_MATCHER_KEYS: &[&str] = &[
+    "tag",
+    "disable_cache",
+    "rewrite_ttl",
+    "strategy",
+    "mode",
+    "ns",
+    "extra",
+    "server",
+];
+
+fn unsupported_dns_matcher_keys(extra: &HashMap<String, serde_json::Value>) -> Vec<&str> {
+    let mut keys: Vec<&str> = extra
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !KNOWN_DNS_NON_MATCHER_KEYS.contains(k))
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+fn encode_dns_wire_name(name: &str) -> Result<Vec<u8>> {
+    let trimmed = name.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return Ok(vec![0]);
+    }
+    let mut out = Vec::with_capacity(trimmed.len() + 2);
+    for label in trimmed.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            bail!("invalid DNS label in '{name}'");
+        }
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    Ok(out)
+}
+
+fn parse_predefined_rr(raw: &str) -> Result<PredefinedRr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("empty predefined DNS answer RR");
+    }
+    let mut parts = trimmed.split_whitespace();
+    let _owner = parts
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("missing owner in predefined DNS RR '{raw}'"))?;
+    let mut next = parts
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("incomplete predefined DNS RR '{raw}'"))?;
+    let mut ttl = 60u32;
+    if let Ok(parsed_ttl) = next.parse::<u32>() {
+        ttl = parsed_ttl;
+        next = parts
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing type in predefined DNS RR '{raw}'"))?;
+    }
+    if next.eq_ignore_ascii_case("IN") {
+        next = parts
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing type in predefined DNS RR '{raw}'"))?;
+    }
+    let rr_type = next.to_ascii_uppercase();
+    let rdata_tokens: Vec<&str> = parts.collect();
+    if rdata_tokens.is_empty() {
+        bail!("missing rdata in predefined DNS RR '{raw}'");
+    }
+    let (qtype, rdata) = match rr_type.as_str() {
+        "A" => {
+            let ip: Ipv4Addr = rdata_tokens[0]
+                .parse()
+                .with_context(|| format!("invalid A record IP in '{raw}'"))?;
+            (QTYPE_A, ip.octets().to_vec())
+        }
+        "AAAA" => {
+            let ip: Ipv6Addr = rdata_tokens[0]
+                .parse()
+                .with_context(|| format!("invalid AAAA record IP in '{raw}'"))?;
+            (QTYPE_AAAA, ip.octets().to_vec())
+        }
+        "CNAME" => (5u16, encode_dns_wire_name(rdata_tokens[0])?),
+        "TXT" => {
+            let joined = rdata_tokens.join(" ");
+            let text = joined
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(&joined);
+            let bytes = text.as_bytes();
+            let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 255 + 1);
+            if bytes.is_empty() {
+                out.push(0);
+            } else {
+                for chunk in bytes.chunks(255) {
+                    out.push(chunk.len() as u8);
+                    out.extend_from_slice(chunk);
+                }
+            }
+            (16u16, out)
+        }
+        other => bail!("unsupported predefined DNS RR type '{other}' in '{raw}'"),
+    };
+    Ok(PredefinedRr { qtype, ttl, rdata })
 }
 
 struct CompiledDnsRule {
     domains: HashSet<String>,
     domain_suffixes: HashSet<String>,
     domain_keywords: Vec<String>,
+    domain_regexes: Vec<Regex>,
+    source_ip_cidrs: Vec<IpNet>,
     rule_sets: Vec<String>,
+    rule_set_ip_cidr_match_source: bool,
     query_types: HashSet<u16>,
     has_outbound_cond: bool,
+    never_matches: bool,
     invert: bool,
     action: DnsRuleAction,
     client_subnet: Option<EdnsClientSubnet>,
@@ -412,19 +546,69 @@ impl CompiledDnsRule {
             .map(|k| k.trim().to_ascii_lowercase())
             .filter(|k| !k.is_empty())
             .collect();
+        let mut domain_regexes = Vec::with_capacity(r.domain_regex.0.len());
+        for pat in &r.domain_regex.0 {
+            let re = RegexBuilder::new(pat)
+                .case_insensitive(true)
+                .build()
+                .with_context(|| format!("invalid DNS domain_regex '{pat}'"))?;
+            domain_regexes.push(re);
+        }
+        let mut source_ip_cidrs = Vec::with_capacity(r.source_ip_cidr.0.len());
+        for c in &r.source_ip_cidr.0 {
+            source_ip_cidrs.push(parse_cidr_net(c)?);
+        }
         let mut query_types = HashSet::new();
         for qt in &r.query_type.0 {
             let code = parse_qtype_name(qt)
                 .ok_or_else(|| anyhow::anyhow!("unsupported DNS rule query_type '{qt}'"))?;
             query_types.insert(code);
         }
+        let unknown_keys = unsupported_dns_matcher_keys(&r.extra);
+        let never_matches = if !unknown_keys.is_empty() {
+            log::warn!(
+                "DNS rule contains unsupported matcher key(s) {:?}; disabling rule to prevent catch-all widening",
+                unknown_keys
+            );
+            true
+        } else {
+            false
+        };
         let action = match r
             .action
             .as_deref()
-            .map(|s| s.to_ascii_lowercase())
+            .map(|s| s.trim().to_ascii_lowercase())
             .as_deref()
         {
-            Some("reject") => DnsRuleAction::Reject(RCODE_REFUSED),
+            Some("reject") => {
+                let drop = !r.no_drop
+                    && r.method
+                        .as_deref()
+                        .is_some_and(|m| m.trim().eq_ignore_ascii_case("drop"));
+                let rcode = r
+                    .rcode
+                    .as_deref()
+                    .map(parse_rcode_str)
+                    .unwrap_or(RCODE_REFUSED);
+                DnsRuleAction::Reject { rcode, drop }
+            }
+            Some("predefined") => {
+                let rcode = r
+                    .rcode
+                    .as_deref()
+                    .map(parse_rcode_str)
+                    .unwrap_or(RCODE_NOERROR);
+                let mut answers = Vec::with_capacity(r.answer.0.len());
+                for line in &r.answer.0 {
+                    match parse_predefined_rr(line) {
+                        Ok(rr) => answers.push(rr),
+                        Err(e) => {
+                            log::warn!("skipping invalid predefined DNS answer '{line}': {e:#}");
+                        }
+                    }
+                }
+                DnsRuleAction::Predefined { rcode, answers }
+            }
             Some("return") => DnsRuleAction::Return,
             _ => match r.server.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(srv) => DnsRuleAction::Server(srv.to_string()),
@@ -442,25 +626,36 @@ impl CompiledDnsRule {
             domains,
             domain_suffixes,
             domain_keywords,
+            domain_regexes,
+            source_ip_cidrs,
             rule_sets: r.rule_set.0.clone(),
+            rule_set_ip_cidr_match_source: r.rule_set_ip_cidr_match_source,
             query_types,
             has_outbound_cond: !r.outbound.0.is_empty(),
+            never_matches,
             invert: r.invert,
             action,
             client_subnet,
         })
     }
 
-    fn matches(&self, qname: &str, qtype: u16, rule_sets: &HashMap<String, RuleSetData>) -> bool {
+    fn matches(
+        &self,
+        qname: &str,
+        qtype: u16,
+        client_ip: Option<IpAddr>,
+        rule_sets: &HashMap<String, RuleSetData>,
+    ) -> bool {
         // sing-box rules like `{"outbound": "any", "server": "local"}` only apply to internal
         // outbound address resolution, never regular client DNS queries.
-        if self.has_outbound_cond {
+        if self.has_outbound_cond || self.never_matches {
             return false;
         }
         let mut matched = true;
         let has_domain_cond = !self.domains.is_empty()
             || !self.domain_suffixes.is_empty()
-            || !self.domain_keywords.is_empty();
+            || !self.domain_keywords.is_empty()
+            || !self.domain_regexes.is_empty();
         if has_domain_cond {
             let d_ok = self.domains.contains(qname)
                 || (!self.domain_suffixes.is_empty()
@@ -468,8 +663,18 @@ impl CompiledDnsRule {
                 || self
                     .domain_keywords
                     .iter()
-                    .any(|kw| qname.contains(kw.as_str()));
+                    .any(|kw| qname.contains(kw.as_str()))
+                || self.domain_regexes.iter().any(|re| re.is_match(qname));
             if !d_ok {
+                matched = false;
+            }
+        }
+        if matched && !self.source_ip_cidrs.is_empty() {
+            let src_ok = match client_ip.map(unwrap_v4_mapped) {
+                Some(addr) => self.source_ip_cidrs.iter().any(|net| net.contains(&addr)),
+                None => false,
+            };
+            if !src_ok {
                 matched = false;
             }
         }
@@ -477,10 +682,15 @@ impl CompiledDnsRule {
             matched = false;
         }
         if matched && !self.rule_sets.is_empty() {
+            let rs_ip = if self.rule_set_ip_cidr_match_source {
+                client_ip.map(unwrap_v4_mapped)
+            } else {
+                None
+            };
             let rs_ok = self.rule_sets.iter().any(|tag| {
                 rule_sets
                     .get(tag)
-                    .map(|rs| rs.matches(Some(qname), None, 0))
+                    .map(|rs| rs.matches(Some(qname), rs_ip, 0))
                     .unwrap_or(false)
             });
             if !rs_ok {
@@ -511,7 +721,7 @@ pub struct DnsServer {
     /// Optional server index selected by a legacy sing-box `{"outbound": "any", "server": "..."}` DNS rule.
     outbound_any_server_idx: Option<usize>,
     rules: Vec<CompiledDnsRule>,
-    rule_sets: Arc<HashMap<String, RuleSetData>>,
+    rule_sets: RuleSetMap,
     fakeip: Option<Arc<FakeIpPool>>,
     /// True only when `fakeip` is enabled and no explicit `dns.rules` or `fakeip` server exist,
     /// preserving backward compatibility with minimal configs.
@@ -531,14 +741,20 @@ impl DnsServer {
         fakeip: Option<Arc<FakeIpPool>>,
         default_mark: Option<u32>,
     ) -> Result<Self> {
-        Self::from_config_with_deps(cfg, fakeip, default_mark, Arc::new(HashMap::new()), None)
+        Self::from_config_with_deps(
+            cfg,
+            fakeip,
+            default_mark,
+            Arc::new(RwLock::new(HashMap::new())),
+            None,
+        )
     }
 
     pub fn from_config_with_deps(
         cfg: &DnsConfig,
         fakeip: Option<Arc<FakeIpPool>>,
         default_mark: Option<u32>,
-        rule_sets: Arc<HashMap<String, RuleSetData>>,
+        rule_sets: RuleSetMap,
         outbounds: Option<Weak<dyn OutboundLookup>>,
     ) -> Result<Self> {
         let listen_addr = if let Some(port) = cfg.listen_port {
@@ -575,11 +791,30 @@ impl DnsServer {
             } else {
                 trimmed_tag.to_string()
             };
+            let domain_resolver = srv_cfg
+                .domain_resolver
+                .as_ref()
+                .and_then(|r| r.server())
+                .or_else(|| {
+                    srv_cfg
+                        .address_resolver
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .map(str::to_string);
+            let domain_strategy = srv_cfg
+                .domain_resolver
+                .as_ref()
+                .and_then(|r| r.strategy())
+                .map(str::to_string);
             servers_by_tag.insert(tag.clone(), servers.len());
             servers.push(NamedDnsServer {
                 tag,
                 upstream,
                 client_subnet,
+                domain_resolver,
+                domain_strategy,
             });
         }
 
@@ -592,6 +827,8 @@ impl DnsServer {
                     detour: None,
                 },
                 client_subnet: None,
+                domain_resolver: None,
+                domain_strategy: None,
             });
         }
 
@@ -620,6 +857,8 @@ impl DnsServer {
             let has_other_predicates = !r.domain.0.is_empty()
                 || !r.domain_suffix.0.is_empty()
                 || !r.domain_keyword.0.is_empty()
+                || !r.domain_regex.0.is_empty()
+                || !r.source_ip_cidr.0.is_empty()
                 || !r.rule_set.0.is_empty()
                 || !r.query_type.0.is_empty();
             if outbound_any_server_idx.is_none()
@@ -699,12 +938,14 @@ impl DnsServer {
                     detour: None,
                 },
                 client_subnet: None,
+                domain_resolver: None,
+                domain_strategy: None,
             }],
             servers_by_tag,
             final_idx: 0,
             outbound_any_server_idx: None,
             rules: Vec::new(),
-            rule_sets: Arc::new(HashMap::new()),
+            rule_sets: Arc::new(RwLock::new(HashMap::new())),
             fakeip,
             legacy_fakeip_all,
             outbounds: None,
@@ -727,6 +968,7 @@ impl DnsServer {
     /// (preserving FakeIP mappings) after a host network/WAN change.
     pub fn on_network_change(&self) {
         self.net_epoch.fetch_add(1, AtomicOrdering::AcqRel);
+        invalidate_system_resolv_conf_cache();
         if let Some(cache) = &self.cache {
             cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -758,7 +1000,10 @@ impl DnsServer {
             let this = Arc::clone(&self);
             let s = Arc::clone(&sock);
             tokio::spawn(async move {
-                if let Some(reply) = this.handle_query(&packet).await {
+                if let Some(reply) = this
+                    .handle_query_with_client(&packet, Some(peer.ip()))
+                    .await
+                {
                     let _ = s.send_to(&reply, peer).await;
                 }
             });
@@ -766,6 +1011,14 @@ impl DnsServer {
     }
 
     pub async fn handle_query(&self, query: &[u8]) -> Option<Vec<u8>> {
+        self.handle_query_with_client(query, None).await
+    }
+
+    pub async fn handle_query_with_client(
+        &self,
+        query: &[u8],
+        client_ip: Option<IpAddr>,
+    ) -> Option<Vec<u8>> {
         if query.len() < 12 {
             return None;
         }
@@ -790,11 +1043,20 @@ impl DnsServer {
             let norm_name = normalize_host(qname);
             let mut chosen: Option<usize> = None;
             let mut chosen_ecs: Option<EdnsClientSubnet> = None;
+            let rs_guard = self.rule_sets.read().unwrap_or_else(|e| e.into_inner());
             for rule in &self.rules {
-                if rule.matches(&norm_name, qtype, &self.rule_sets) {
+                if rule.matches(&norm_name, qtype, client_ip, &rs_guard) {
                     match &rule.action {
-                        DnsRuleAction::Reject(rcode) => {
+                        DnsRuleAction::Reject { rcode, drop } => {
+                            if *drop {
+                                return None;
+                            }
                             return Some(build_empty_rcode_response(query, qend, *rcode));
+                        }
+                        DnsRuleAction::Predefined { rcode, answers } => {
+                            return Some(build_predefined_response(
+                                query, qend, qtype, *rcode, answers,
+                            ));
                         }
                         DnsRuleAction::Return => {
                             chosen_ecs = rule.client_subnet.clone();
@@ -887,7 +1149,10 @@ impl DnsServer {
             guard.pop(key);
         }
 
-        let _permit = self.forward_sem.try_acquire().ok()?;
+        let Ok(_permit) = self.forward_sem.try_acquire() else {
+            return parsed
+                .map(|(_, _, qend)| build_empty_rcode_response(query, qend, RCODE_SERVFAIL));
+        };
         let prev_stack = DNS_RESOLVE_STACK
             .try_with(Arc::clone)
             .unwrap_or_else(|_| Arc::new(Vec::new()));
@@ -907,7 +1172,12 @@ impl DnsServer {
         let reply = DNS_RESOLVE_STACK
             .scope(
                 Arc::new(next_stack),
-                self.forward_to_upstream(&srv.upstream, &wire_query),
+                self.forward_to_upstream(
+                    &srv.upstream,
+                    srv.domain_resolver.as_deref(),
+                    srv.domain_strategy.as_deref(),
+                    &wire_query,
+                ),
             )
             .await
             .ok()?;
@@ -916,6 +1186,7 @@ impl DnsServer {
         // flushed the cache while this upstream query was in flight.
         if let (Some(cache), Some(key)) = (&self.cache, cache_key)
             && reply.len() >= 12
+            && reply.len() <= DNS_CACHE_MAX_REPLY_BYTES
         {
             let tc = (reply[2] & 0x02) != 0;
             let rcode = reply[3] & 0x0F;
@@ -945,13 +1216,38 @@ impl DnsServer {
         Some(reply)
     }
 
-    async fn forward_to_upstream(&self, upstream: &DnsUpstream, query: &[u8]) -> Result<Vec<u8>> {
+    async fn resolve_upstream_target(
+        &self,
+        target: &TargetAddr,
+        dr_tag: Option<&str>,
+        dr_strat: Option<&str>,
+    ) -> Result<TargetAddr> {
+        let (Some(tag), TargetAddr::Domain(host, port)) = (dr_tag, target) else {
+            return Ok(target.clone());
+        };
+        let ips = self.resolve_host(host, Some(tag), dr_strat).await?;
+        let ip = ips.into_iter().next().ok_or_else(|| {
+            anyhow::anyhow!("domain_resolver '{tag}' returned no IPs for '{host}'")
+        })?;
+        Ok(TargetAddr::Ip(SocketAddr::new(ip, *port)))
+    }
+
+    async fn forward_to_upstream(
+        &self,
+        upstream: &DnsUpstream,
+        dr_tag: Option<&str>,
+        dr_strat: Option<&str>,
+        query: &[u8],
+    ) -> Result<Vec<u8>> {
         let ob_lookup = self.outbounds.as_ref().and_then(Weak::upgrade);
         match upstream {
             DnsUpstream::Udp { target, detour } => {
+                let resolved = self
+                    .resolve_upstream_target(target, dr_tag, dr_strat)
+                    .await?;
                 forward_udp_dns(
                     query,
-                    target,
+                    &resolved,
                     detour.as_deref(),
                     ob_lookup.as_deref(),
                     self.default_mark,
@@ -960,8 +1256,11 @@ impl DnsServer {
                 .await
             }
             DnsUpstream::Tcp { target, detour } => {
+                let resolved = self
+                    .resolve_upstream_target(target, dr_tag, dr_strat)
+                    .await?;
                 let stream = dial_dns_tcp(
-                    target,
+                    &resolved,
                     detour.as_deref(),
                     ob_lookup.as_deref(),
                     self.default_mark,
@@ -976,8 +1275,11 @@ impl DnsServer {
                 tls_cfg,
                 detour,
             } => {
+                let resolved = self
+                    .resolve_upstream_target(target, dr_tag, dr_strat)
+                    .await?;
                 let stream = dial_dns_tcp(
-                    target,
+                    &resolved,
                     detour.as_deref(),
                     ob_lookup.as_deref(),
                     self.default_mark,
@@ -1006,8 +1308,11 @@ impl DnsServer {
                 tls_cfg,
                 detour,
             } => {
+                let resolved = self
+                    .resolve_upstream_target(target, dr_tag, dr_strat)
+                    .await?;
                 let stream = dial_dns_tcp(
-                    target,
+                    &resolved,
                     detour.as_deref(),
                     ob_lookup.as_deref(),
                     self.default_mark,
@@ -1034,8 +1339,11 @@ impl DnsServer {
                 quic_cfg,
                 pool,
             } => {
+                let resolved = self
+                    .resolve_upstream_target(target, dr_tag, dr_strat)
+                    .await?;
                 forward_doq_dns(
-                    target,
+                    &resolved,
                     server_name,
                     quic_cfg,
                     pool,
@@ -1054,8 +1362,11 @@ impl DnsServer {
                 quic_cfg,
                 pool,
             } => {
+                let resolved = self
+                    .resolve_upstream_target(target, dr_tag, dr_strat)
+                    .await?;
                 forward_doh3_dns(
-                    target,
+                    &resolved,
                     host_header,
                     server_name,
                     path,
@@ -1149,10 +1460,17 @@ impl DnsServer {
         let txid = next_dns_txid();
         let query = build_dns_query_packet(txid, host, qtype)?;
 
-        let (cache_tag, upstream, srv_ecs) = match srv_idx.and_then(|i| self.servers.get(i)) {
-            Some(srv) => (srv.tag.as_str(), &srv.upstream, srv.client_subnet.clone()),
-            None => ("__local__", &DnsUpstream::Local, None),
-        };
+        let (cache_tag, upstream, srv_ecs, dr_tag, dr_strat) =
+            match srv_idx.and_then(|i| self.servers.get(i)) {
+                Some(srv) => (
+                    srv.tag.as_str(),
+                    &srv.upstream,
+                    srv.client_subnet.clone(),
+                    srv.domain_resolver.as_deref(),
+                    srv.domain_strategy.as_deref(),
+                ),
+                None => ("__local__", &DnsUpstream::Local, None, None, None),
+            };
         let effective_ecs = srv_ecs.or_else(|| self.default_client_subnet.clone());
         let cache_key = (
             cache_tag.to_string(),
@@ -1183,11 +1501,14 @@ impl DnsServer {
             None => (query, true),
         };
         let query_epoch = self.net_epoch.load(AtomicOrdering::Acquire);
-        let reply = self.forward_to_upstream(upstream, &wire_query).await?;
+        let reply = self
+            .forward_to_upstream(upstream, dr_tag, dr_strat, &wire_query)
+            .await?;
 
         if cache_ok
             && let Some(cache) = &self.cache
             && reply.len() >= 12
+            && reply.len() <= DNS_CACHE_MAX_REPLY_BYTES
         {
             let tc = (reply[2] & 0x02) != 0;
             let rcode = reply[3] & 0x0F;
@@ -1853,9 +2174,26 @@ fn is_self_dns_resolver(sa: SocketAddr, listen_addr: Option<SocketAddr>) -> bool
     }
 }
 
-fn read_system_resolv_conf_info(listen_addr: Option<SocketAddr>) -> (Vec<SocketAddr>, bool) {
-    let mut out = Vec::new();
-    let mut references_self = false;
+type ResolvCache = (Instant, Vec<SocketAddr>);
+static SYSTEM_RESOLV_CACHE: std::sync::OnceLock<Mutex<Option<ResolvCache>>> =
+    std::sync::OnceLock::new();
+
+fn invalidate_system_resolv_conf_cache() {
+    if let Some(lock) = SYSTEM_RESOLV_CACHE.get() {
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+fn read_raw_resolv_conf_servers() -> Vec<SocketAddr> {
+    const RESOLV_CACHE_TTL: Duration = Duration::from_secs(5);
+    let lock = SYSTEM_RESOLV_CACHE.get_or_init(|| Mutex::new(None));
+    let now = Instant::now();
+    if let Some((ts, cached)) = lock.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && now.saturating_duration_since(*ts) < RESOLV_CACHE_TTL
+    {
+        return cached.clone();
+    }
+    let mut raw = Vec::new();
     if let Ok(content) = std::fs::read_to_string("/etc/resolv.conf") {
         for line in content.lines() {
             let trimmed = line.trim();
@@ -1864,12 +2202,24 @@ fn read_system_resolv_conf_info(listen_addr: Option<SocketAddr>) -> (Vec<SocketA
                 && let Ok(ip) = token.parse::<IpAddr>()
             {
                 let sa = SocketAddr::new(ip, 53);
-                if is_self_dns_resolver(sa, listen_addr) {
-                    references_self = true;
-                } else if !out.contains(&sa) {
-                    out.push(sa);
+                if !raw.contains(&sa) {
+                    raw.push(sa);
                 }
             }
+        }
+    }
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, raw.clone()));
+    raw
+}
+
+fn read_system_resolv_conf_info(listen_addr: Option<SocketAddr>) -> (Vec<SocketAddr>, bool) {
+    let mut out = Vec::new();
+    let mut references_self = false;
+    for sa in read_raw_resolv_conf_servers() {
+        if is_self_dns_resolver(sa, listen_addr) {
+            references_self = true;
+        } else if !out.contains(&sa) {
+            out.push(sa);
         }
     }
     #[cfg(unix)]
@@ -3457,6 +3807,40 @@ fn build_empty_rcode_response(query: &[u8], qend: usize, rcode: u8) -> Vec<u8> {
     out
 }
 
+fn build_predefined_response(
+    query: &[u8],
+    qend: usize,
+    qtype: u16,
+    rcode: u8,
+    answers: &[PredefinedRr],
+) -> Vec<u8> {
+    let matching: Vec<&PredefinedRr> = answers
+        .iter()
+        .filter(|rr| qtype == 255 || rr.qtype == qtype || rr.qtype == 5)
+        .collect();
+    if matching.is_empty() {
+        return build_empty_rcode_response(query, qend, rcode);
+    }
+    let extra_bytes: usize = matching.iter().map(|rr| 12 + rr.rdata.len()).sum();
+    let mut out = Vec::with_capacity(qend + extra_bytes);
+    out.extend_from_slice(&query[..qend]);
+    out[2] = 0x80 | (query[2] & 0x01);
+    out[3] = 0x80 | (rcode & 0x0F);
+    out[4..6].copy_from_slice(&1u16.to_be_bytes());
+    out[6..8].copy_from_slice(&(matching.len() as u16).to_be_bytes());
+    out[8..10].copy_from_slice(&0u16.to_be_bytes());
+    out[10..12].copy_from_slice(&0u16.to_be_bytes());
+    for rr in matching {
+        out.extend_from_slice(&[0xC0, 0x0C]);
+        out.extend_from_slice(&rr.qtype.to_be_bytes());
+        out.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        out.extend_from_slice(&rr.ttl.to_be_bytes());
+        out.extend_from_slice(&(rr.rdata.len() as u16).to_be_bytes());
+        out.extend_from_slice(&rr.rdata);
+    }
+    out
+}
+
 fn build_fakeip_response(query: &[u8], qend: usize, qtype: u16, rdata: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(qend + 16 + rdata.len());
     out.extend_from_slice(&query[..qend]);
@@ -4195,7 +4579,7 @@ mod tests {
                 &cfg,
                 None,
                 None,
-                Arc::new(HashMap::new()),
+                Arc::new(RwLock::new(HashMap::new())),
                 Some(Arc::downgrade(&lookup)),
             )
             .unwrap(),
@@ -4257,7 +4641,7 @@ mod tests {
                 &cyc_cfg,
                 None,
                 None,
-                Arc::new(HashMap::new()),
+                Arc::new(RwLock::new(HashMap::new())),
                 Some(Arc::downgrade(&cyc_lookup)),
             )
             .unwrap(),
@@ -4502,5 +4886,77 @@ mod tests {
             fakeip.lookup_domain(IpAddr::V4(mapped_ip)).as_deref(),
             Some("stay.example.com")
         );
+    }
+
+    #[tokio::test]
+    async fn dns_rules_support_predefined_reject_drop_source_ip_regex_and_catchall_guard() {
+        let cfg: DnsConfig = serde_json::from_str(
+            r#"{
+                "servers": [
+                    {"tag": "rcode-nx", "address": "rcode://name_error"}
+                ],
+                "rules": [
+                    {"source_mac_address": "aa:bb:cc:dd:ee:ff", "action": "reject"},
+                    {
+                        "domain": "router.keenetic.net",
+                        "action": "predefined",
+                        "rcode": "NOERROR",
+                        "answer": ["router.keenetic.net. 120 IN A 192.168.90.1"]
+                    },
+                    {
+                        "domain_suffix": "no-aaaa.test",
+                        "query_type": ["AAAA"],
+                        "action": "predefined",
+                        "rcode": "NOERROR"
+                    },
+                    {
+                        "domain_regex": "^drop-[0-9]+\\.test$",
+                        "action": "reject",
+                        "method": "drop"
+                    },
+                    {
+                        "source_ip_cidr": "192.168.50.0/24",
+                        "action": "reject",
+                        "rcode": "REFUSED"
+                    }
+                ],
+                "final": "rcode-nx"
+            }"#,
+        )
+        .unwrap();
+        let srv = DnsServer::from_config(&cfg, None, None).unwrap();
+
+        // 1. Predefined A record returns 192.168.90.1 (and unsupported source_mac_address rule didn't catch it)
+        let q_a = make_query(0x1001, "router.keenetic.net", QTYPE_A);
+        let r_a = srv
+            .handle_query_with_client(&q_a, Some("192.168.90.10".parse().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(r_a[3] & 0x0F, RCODE_NOERROR);
+        assert_eq!(u16::from_be_bytes([r_a[6], r_a[7]]), 1);
+        assert_eq!(&r_a[r_a.len() - 4..], &[192, 168, 90, 1]);
+
+        // 2. Predefined empty answer for AAAA returns NODATA (NOERROR, ANCOUNT=0)
+        let q_aaaa = make_query(0x1002, "foo.no-aaaa.test", QTYPE_AAAA);
+        let r_aaaa = srv.handle_query(&q_aaaa).await.unwrap();
+        assert_eq!(r_aaaa[3] & 0x0F, RCODE_NOERROR);
+        assert_eq!(u16::from_be_bytes([r_aaaa[6], r_aaaa[7]]), 0);
+
+        // 3. domain_regex + reject method="drop" returns None
+        let q_drop = make_query(0x1003, "drop-42.test", QTYPE_A);
+        assert!(srv.handle_query(&q_drop).await.is_none());
+
+        // 4. source_ip_cidr matches 192.168.50.5 -> REFUSED, but 192.168.90.10 falls through to final (NXDOMAIN)
+        let q_src = make_query(0x1004, "example.org", QTYPE_A);
+        let r_refused = srv
+            .handle_query_with_client(&q_src, Some("192.168.50.5".parse().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(r_refused[3] & 0x0F, RCODE_REFUSED);
+        let r_nx = srv
+            .handle_query_with_client(&q_src, Some("192.168.90.10".parse().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(r_nx[3] & 0x0F, RCODE_NXDOMAIN);
     }
 }

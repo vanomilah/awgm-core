@@ -585,14 +585,22 @@ impl AsyncRead for ShadowsocksTcpStream {
             if this.raw_pos > 16_384 {
                 this.compact_raw_in();
             }
-            let mut tmp = [0u8; 16_384];
-            let mut rbuf = ReadBuf::new(&mut tmp);
+            let old_len = this.raw_in.len();
+            this.raw_in.resize(old_len + 16_384, 0);
+            let mut rbuf = ReadBuf::new(&mut this.raw_in[old_len..]);
             match Pin::new(&mut this.io).poll_read(cx, &mut rbuf) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {
+                    this.raw_in.truncate(old_len);
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => {
+                    this.raw_in.truncate(old_len);
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Ready(Ok(())) => {
-                    let filled = rbuf.filled();
-                    if filled.is_empty() {
+                    let n = rbuf.filled().len();
+                    this.raw_in.truncate(old_len + n);
+                    if n == 0 {
                         this.read_eof = true;
                         let truncated = this.raw_pos < this.raw_in.len()
                             || matches!(
@@ -609,7 +617,6 @@ impl AsyncRead for ShadowsocksTcpStream {
                         }
                         return Poll::Ready(Ok(()));
                     }
-                    this.raw_in.extend_from_slice(filled);
                 }
             }
         }

@@ -8,19 +8,22 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use awgm_proto::{Outbound, TargetAddr};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant as TokioInstant, MissedTickBehavior, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::acl::DestinationAcl;
+use crate::acl::{DestinationAcl, is_firc_fake_ip};
 use crate::guard::{ClientLease, ClientSpec, ConnKind, ServerClientGuard, parse_client_ip};
 use crate::util::{
-    IdleTracker, cancel_or_timeout, is_http_token, link_cancellation, parse_ascii_hex_usize,
-    parse_ascii_u64, read_bounded_line, strip_http_line_ending, wait_idle_expired,
-    write_all_vectored,
+    DomainStrategy, IdleTracker, TargetResolveOptions, cancel_or_timeout, is_http_token,
+    link_cancellation, parse_ascii_hex_usize, parse_ascii_u64, read_bounded_line,
+    resolve_host_addrs_with_config, sniff_http_host, sniff_tls_sni, strip_http_line_ending,
+    wait_idle_expired, write_all_vectored,
 };
 
 pub const VLESS_CMD_TCP: u8 = 0x01;
@@ -101,6 +104,8 @@ pub struct VlessXhttpConfig {
     /// Skip local DNS resolution for domain targets when `acl.allow_private == false`
     /// (only set `true` when dialing through a remote proxy outbound that resolves DNS remotely).
     pub skip_dns_acl: bool,
+    /// Custom DNS resolver, port-53 forwarding, and optional SNI/Host sniffing policy.
+    pub resolve_opts: TargetResolveOptions,
 }
 
 impl Default for VlessXhttpConfig {
@@ -115,6 +120,7 @@ impl Default for VlessXhttpConfig {
             ],
             trust_cf_connecting_ip: false,
             skip_dns_acl: false,
+            resolve_opts: TargetResolveOptions::default(),
         }
     }
 }
@@ -425,10 +431,11 @@ pub(crate) enum ResolveAclError {
 }
 
 /// Validate EVERY resolved address against `acl` (fail-closed if any is private/special),
-/// returning up to 4 unique IPv4 + 4 unique IPv6 pinned targets (IPv4 preferred for IPv4-only routers).
-fn select_validated_targets(
+/// returning up to 4 unique IPv4 + 4 unique IPv6 pinned targets ordered per `strategy`.
+fn select_validated_targets_ordered(
     addrs: impl IntoIterator<Item = SocketAddr>,
     acl: DestinationAcl,
+    strategy: DomainStrategy,
 ) -> Result<Vec<TargetAddr>, ResolveAclError> {
     let mut v4: Vec<SocketAddr> = Vec::new();
     let mut v6: Vec<SocketAddr> = Vec::new();
@@ -449,21 +456,98 @@ fn select_validated_targets(
             }
         }
     }
-    let mut out = Vec::with_capacity(v4.len() + v6.len());
-    for sa in v4.into_iter().chain(v6) {
-        out.push(TargetAddr::Ip(sa));
-    }
+    let ordered: Vec<SocketAddr> = match strategy {
+        DomainStrategy::Ipv4Only => v4,
+        DomainStrategy::Ipv6Only => v6,
+        DomainStrategy::PreferIpv6 => v6.into_iter().chain(v4).collect(),
+        DomainStrategy::Default | DomainStrategy::PreferIpv4 => v4.into_iter().chain(v6).collect(),
+    };
+    let out: Vec<TargetAddr> = ordered.into_iter().map(TargetAddr::Ip).collect();
     if out.is_empty() {
         return Err(ResolveAclError::ResolveFailed);
     }
     Ok(out)
 }
 
-pub(crate) async fn resolve_and_check_targets(
+#[cfg(test)]
+fn select_validated_targets(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    acl: DestinationAcl,
+) -> Result<Vec<TargetAddr>, ResolveAclError> {
+    select_validated_targets_ordered(addrs, acl, DomainStrategy::Default)
+}
+
+fn sniff_tcp_domain(initial_payload: &[u8]) -> Option<String> {
+    if initial_payload.is_empty() {
+        return None;
+    }
+    if let Some(sni) = sniff_tls_sni(initial_payload) {
+        return Some(sni);
+    }
+    sniff_http_host(initial_payload)
+}
+
+pub(crate) async fn resolve_and_check_targets_with_options(
     target: &TargetAddr,
+    initial_tcp_payload: Option<&[u8]>,
     acl: DestinationAcl,
     skip_dns_acl: bool,
+    opts: &TargetResolveOptions,
 ) -> Result<Vec<TargetAddr>, ResolveAclError> {
+    // 1. Optional port-53 forwarding directly to router/policy DNS proxy (matches c-core/xhttpd).
+    if target.port() == 53
+        && let Some(dns_sa) = opts.dns_forward_port53
+    {
+        return Ok(vec![TargetAddr::Ip(dns_sa)]);
+    }
+
+    // 2. Optional TLS SNI / HTTP Host sniffing when client dialed a non-LAN IP literal
+    //    (FakeIPs 198.18.0.0/15 & 10.255.0.0/16 are NOT classified as LAN IPs and still get sniffed).
+    if opts.sniff_override
+        && let TargetAddr::Ip(sa) = target
+        && !crate::acl::is_private_lan_ip(sa.ip())
+        && let Some(payload) = initial_tcp_payload
+        && !payload.is_empty()
+    {
+        if !acl.allow_private && !acl.check_ip(sa.ip()) {
+            return Err(ResolveAclError::Blocked);
+        }
+        let orig_is_fakeip = matches!(sa.ip(), IpAddr::V4(v4) if is_firc_fake_ip(v4));
+        if let Some(sniffed) = sniff_tcp_domain(payload) {
+            if !acl.allow_private && !acl.check_host(&sniffed) {
+                return Err(ResolveAclError::Blocked);
+            }
+            if acl.allow_private || skip_dns_acl {
+                let mut out = vec![TargetAddr::Domain(sniffed, sa.port())];
+                if !orig_is_fakeip {
+                    out.push(target.clone());
+                }
+                return Ok(out);
+            }
+            match resolve_host_addrs_with_config(
+                sniffed.as_str(),
+                sa.port(),
+                &opts.dns,
+                TokioInstant::now() + UPSTREAM_DIAL_TIMEOUT,
+            )
+            .await
+            {
+                Ok(resolved) => {
+                    match select_validated_targets_ordered(resolved, acl, opts.dns.strategy) {
+                        Ok(targets) => return Ok(targets),
+                        Err(ResolveAclError::Blocked) => return Err(ResolveAclError::Blocked),
+                        Err(ResolveAclError::ResolveFailed) if !orig_is_fakeip => {
+                            return Ok(vec![target.clone()]);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(_) if !orig_is_fakeip => return Ok(vec![target.clone()]),
+                Err(_) => return Err(ResolveAclError::ResolveFailed),
+            }
+        }
+    }
+
     if acl.allow_private {
         return Ok(vec![target.clone()]);
     }
@@ -482,16 +566,34 @@ pub(crate) async fn resolve_and_check_targets(
             if skip_dns_acl {
                 return Ok(vec![target.clone()]);
             }
-            let resolved = crate::util::resolve_host_addrs(
+            let resolved = resolve_host_addrs_with_config(
                 host.as_str(),
                 *port,
+                &opts.dns,
                 TokioInstant::now() + UPSTREAM_DIAL_TIMEOUT,
             )
             .await
             .map_err(|_| ResolveAclError::ResolveFailed)?;
-            select_validated_targets(resolved, acl)
+            select_validated_targets_ordered(resolved, acl, opts.dns.strategy)
         }
     }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) async fn resolve_and_check_targets(
+    target: &TargetAddr,
+    acl: DestinationAcl,
+    skip_dns_acl: bool,
+) -> Result<Vec<TargetAddr>, ResolveAclError> {
+    resolve_and_check_targets_with_options(
+        target,
+        None,
+        acl,
+        skip_dns_acl,
+        &TargetResolveOptions::default(),
+    )
+    .await
 }
 
 pub(crate) async fn dial_tcp_targets(
@@ -921,9 +1023,9 @@ impl VlessXhttpServer {
         matched
     }
 
-    fn live_acl_policy(&self) -> (DestinationAcl, bool) {
+    fn live_acl_policy(&self) -> (DestinationAcl, bool, TargetResolveOptions) {
         let r = self.config.read().unwrap_or_else(|e| e.into_inner());
-        (r.acl, r.skip_dns_acl)
+        (r.acl, r.skip_dns_acl, r.resolve_opts.clone())
     }
 
     fn parse_vless_live(&self, buf: &[u8]) -> Result<ParsedVlessRequest, VlessParseError> {
@@ -1279,11 +1381,13 @@ impl VlessXhttpServer {
         };
 
         // Release `init_buf` immediately after extracting leftover initial payload bytes (L1).
-        let initial_payload = init_buf[parsed.header_len..].to_vec();
+        let mut initial_payload = init_buf[parsed.header_len..].to_vec();
         drop(init_buf);
 
-        let (live_acl, live_skip_dns_acl) = self.live_acl_policy();
-        {
+        let (live_acl, live_skip_dns_acl, live_resolve_opts) = self.live_acl_policy();
+        let is_port53_forward =
+            parsed.target.port() == 53 && live_resolve_opts.dns_forward_port53.is_some();
+        if !is_port53_forward {
             let host = parsed.target.host_string();
             if !live_acl.check_host(&host) {
                 drop(host);
@@ -1342,14 +1446,54 @@ impl VlessXhttpServer {
 
         let (stop, _stop_guard) = link_cancellation(lease.cancel_token(), shutdown);
 
+        // Defer-dial SNI/Host sniffing when the client split the VLESS header and first TLS/HTTP chunk.
+        if parsed.command == VLESS_CMD_TCP
+            && initial_payload.is_empty()
+            && crate::util::should_defer_dial_for_sniff(&parsed.target, &live_resolve_opts)
+        {
+            let sniff_res = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Ok(()),
+                r = tokio::time::timeout(
+                    crate::util::SNIFF_DEFER_TIMEOUT,
+                    body_reader.read_chunk(&mut reader),
+                ) => r,
+            };
+            match sniff_res {
+                Ok(Ok(Some(c))) => {
+                    initial_payload.extend_from_slice(&c);
+                }
+                Ok(Ok(None)) | Err(_) => {
+                    // Clean client half-close or sniff timeout; proceed to dial.
+                }
+                Ok(Err(_)) => {
+                    let mut s = reader.into_inner();
+                    let _ = cancel_or_timeout(
+                        IO_HEADER_TIMEOUT,
+                        &stop,
+                        write_http_status(&mut s, 400, "Bad Request", "malformed xhttp body"),
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+        }
+
         // Post-DNS ACL validation + pinned multi-IP failover (prevents DNS rebinding & supports IPv4-only routers).
         let dial_deadline = TokioInstant::now() + UPSTREAM_DIAL_TIMEOUT;
+        let sniff_payload = (parsed.command == VLESS_CMD_TCP).then_some(initial_payload.as_slice());
         let dial_targets = match tokio::select! {
             biased;
             _ = stop.cancelled() => return Ok(()),
             res = timeout_at(
                 dial_deadline,
-                resolve_and_check_targets(&parsed.target, live_acl, live_skip_dns_acl),
+                resolve_and_check_targets_with_options(
+                    &parsed.target,
+                    sniff_payload,
+                    live_acl,
+                    live_skip_dns_acl,
+                    &live_resolve_opts,
+                ),
             ) => res,
         } {
             Ok(Ok(t)) => t,
@@ -2013,11 +2157,13 @@ impl VlessXhttpServer {
         };
 
         // Release `init_buf` immediately after extracting leftover initial payload bytes (L1).
-        let initial_payload = init_buf[parsed.header_len..].to_vec();
+        let mut initial_payload = init_buf[parsed.header_len..].to_vec();
         drop(init_buf);
 
-        let (live_acl, live_skip_dns_acl) = self.live_acl_policy();
-        if !live_acl.check_host(&parsed.target.host_string()) {
+        let (live_acl, live_skip_dns_acl, live_resolve_opts) = self.live_acl_policy();
+        let is_port53_forward =
+            parsed.target.port() == 53 && live_resolve_opts.dns_forward_port53.is_some();
+        if !is_port53_forward && !live_acl.check_host(&parsed.target.host_string()) {
             return Ok(());
         }
 
@@ -2057,14 +2203,40 @@ impl VlessXhttpServer {
 
         let (stop, _stop_guard) = link_cancellation(lease.cancel_token(), shutdown);
 
+        // Defer-dial SNI/Host sniffing when seq=0 carried only the VLESS header and seq=1 has ClientHello/HTTP.
+        if parsed.command == VLESS_CMD_TCP
+            && initial_payload.is_empty()
+            && crate::util::should_defer_dial_for_sniff(&parsed.target, &live_resolve_opts)
+        {
+            let sniff_res = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Ok(()),
+                _ = wait_downlink_close_or_unexpected_data(&mut dl_rd) => return Ok(()),
+                r = tokio::time::timeout(
+                    crate::util::SNIFF_DEFER_TIMEOUT,
+                    recv_packet_up_chunk(&self.sessions, &sid, session_gen, &notify),
+                ) => r,
+            };
+            if let Ok(Some(c)) = sniff_res {
+                initial_payload.extend_from_slice(&c);
+            }
+        }
+
         let dial_deadline = TokioInstant::now() + UPSTREAM_DIAL_TIMEOUT;
+        let sniff_payload = (parsed.command == VLESS_CMD_TCP).then_some(initial_payload.as_slice());
         let dial_targets = match tokio::select! {
             biased;
             _ = stop.cancelled() => return Ok(()),
             _ = wait_downlink_close_or_unexpected_data(&mut dl_rd) => return Ok(()),
             res = timeout_at(
                 dial_deadline,
-                resolve_and_check_targets(&parsed.target, live_acl, live_skip_dns_acl),
+                resolve_and_check_targets_with_options(
+                    &parsed.target,
+                    sniff_payload,
+                    live_acl,
+                    live_skip_dns_acl,
+                    &live_resolve_opts,
+                ),
             ) => res,
         } {
             Ok(Ok(t)) => t,
@@ -2943,7 +3115,16 @@ async fn parse_http1_request_head<R: AsyncBufRead + Unpin>(reader: &mut R) -> Re
 }
 
 enum BodyFraming {
-    Chunked { remaining: usize, need_crlf: bool },
+    Chunked {
+        remaining: usize,
+        need_crlf: bool,
+        crlf_buf: [u8; 2],
+        crlf_len: u8,
+        line_buf: Vec<u8>,
+        in_trailers: bool,
+        trailer_lines: usize,
+        trailer_bytes: usize,
+    },
     Fixed(u64),
     RawUntilEof,
 }
@@ -2953,12 +3134,51 @@ struct HttpBodyReader {
     eof: bool,
 }
 
+/// Cancel-safe bounded line reader storing partial bytes in `buf` so dropping the future
+/// on timeout never loses already-consumed input bytes.
+async fn read_bounded_line_into<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>> {
+    loop {
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(std::mem::take(buf)));
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > max_bytes {
+                bail!("line exceeds safety cap");
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            return Ok(Some(std::mem::take(buf)));
+        }
+        if buf.len() + avail.len() > max_bytes {
+            bail!("line exceeds safety cap");
+        }
+        let n = avail.len();
+        buf.extend_from_slice(avail);
+        reader.consume(n);
+    }
+}
+
 impl HttpBodyReader {
     fn new(chunked: bool, content_length: Option<u64>, allow_unframed_stream: bool) -> Self {
         let framing = if chunked {
             BodyFraming::Chunked {
                 remaining: 0,
                 need_crlf: false,
+                crlf_buf: [0u8; 2],
+                crlf_len: 0,
+                line_buf: Vec::new(),
+                in_trailers: false,
+                trailer_lines: 0,
+                trailer_bytes: 0,
             }
         } else if let Some(cl) = content_length {
             BodyFraming::Fixed(cl)
@@ -2984,17 +3204,59 @@ impl HttpBodyReader {
             BodyFraming::Chunked {
                 remaining,
                 need_crlf,
+                crlf_buf,
+                crlf_len,
+                line_buf,
+                in_trailers,
+                trailer_lines,
+                trailer_bytes,
             } => {
+                if *in_trailers {
+                    loop {
+                        let budget = MAX_TRAILER_BYTES.saturating_sub(*trailer_bytes);
+                        if budget == 0 {
+                            bail!("chunk trailers exceed byte limit");
+                        }
+                        let tr = read_bounded_line_into(reader, line_buf, budget)
+                            .await?
+                            .ok_or_else(|| anyhow!("unexpected EOF in chunk trailers"))?;
+                        *trailer_bytes += tr.len();
+                        let tr_clean = strip_http_line_ending(&tr, true)
+                            .ok_or_else(|| anyhow!("chunk trailer missing CRLF"))?;
+                        if tr_clean.is_empty() {
+                            break;
+                        }
+                        *trailer_lines += 1;
+                        if *trailer_lines > MAX_TRAILER_LINES {
+                            bail!("chunk trailers exceed line limit");
+                        }
+                    }
+                    *in_trailers = false;
+                    self.eof = true;
+                    return Ok(None);
+                }
                 if *need_crlf {
-                    let mut crlf = [0u8; 2];
-                    reader.read_exact(&mut crlf).await?;
-                    if crlf != *b"\r\n" {
+                    while (*crlf_len as usize) < 2 {
+                        let avail = reader.fill_buf().await?;
+                        if avail.is_empty() {
+                            bail!("unexpected EOF reading CRLF after chunk payload");
+                        }
+                        let need = 2 - (*crlf_len as usize);
+                        let take = need.min(avail.len());
+                        crlf_buf[*crlf_len as usize..*crlf_len as usize + take]
+                            .copy_from_slice(&avail[..take]);
+                        *crlf_len += take as u8;
+                        reader.consume(take);
+                    }
+                    let got = *crlf_buf;
+                    *crlf_len = 0;
+                    if got != *b"\r\n" {
                         bail!("missing CRLF after chunk payload");
                     }
                     *need_crlf = false;
                 }
                 if *remaining == 0 {
-                    let size_bytes = read_bounded_line(reader, MAX_CHUNK_LINE_BYTES)
+                    let size_bytes = read_bounded_line_into(reader, line_buf, MAX_CHUNK_LINE_BYTES)
                         .await?
                         .ok_or_else(|| anyhow!("unexpected EOF reading chunk size"))?;
                     let size_clean = strip_http_line_ending(&size_bytes, true)
@@ -3006,27 +3268,27 @@ impl HttpBodyReader {
                     let size = parse_ascii_hex_usize(hex_part)
                         .ok_or_else(|| anyhow!("invalid chunk size: {hex_part}"))?;
                     if size == 0 {
-                        let mut trailer_lines = 0usize;
-                        let mut trailer_bytes = 0usize;
+                        *in_trailers = true;
                         loop {
-                            let budget = MAX_TRAILER_BYTES.saturating_sub(trailer_bytes);
+                            let budget = MAX_TRAILER_BYTES.saturating_sub(*trailer_bytes);
                             if budget == 0 {
                                 bail!("chunk trailers exceed byte limit");
                             }
-                            let tr = read_bounded_line(reader, budget)
+                            let tr = read_bounded_line_into(reader, line_buf, budget)
                                 .await?
                                 .ok_or_else(|| anyhow!("unexpected EOF in chunk trailers"))?;
-                            trailer_bytes += tr.len();
+                            *trailer_bytes += tr.len();
                             let tr_clean = strip_http_line_ending(&tr, true)
                                 .ok_or_else(|| anyhow!("chunk trailer missing CRLF"))?;
                             if tr_clean.is_empty() {
                                 break;
                             }
-                            trailer_lines += 1;
-                            if trailer_lines > MAX_TRAILER_LINES {
+                            *trailer_lines += 1;
+                            if *trailer_lines > MAX_TRAILER_LINES {
                                 bail!("chunk trailers exceed line limit");
                             }
                         }
+                        *in_trailers = false;
                         self.eof = true;
                         return Ok(None);
                     }
@@ -3535,6 +3797,7 @@ mod tests {
                 trusted_proxies: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
                 trust_cf_connecting_ip: true,
                 skip_dns_acl: false,
+                resolve_opts: TargetResolveOptions::default(),
             },
         );
 
@@ -3683,6 +3946,7 @@ mod tests {
             trusted_proxies: vec![],
             trust_cf_connecting_ip: false,
             skip_dns_acl: false,
+            resolve_opts: TargetResolveOptions::default(),
         });
         let mut s_acl = TcpStream::connect(srv_addr).await.unwrap();
         let acl_req = format!(

@@ -540,7 +540,7 @@ impl Outbound for MieruOutbound {
 
             let (r, w) = tokio::io::split(stream);
             Ok(Box::new(MieruUdpPacketStream {
-                reader: Mutex::new(r),
+                reader: Mutex::new(crate::replay::ReplayReader::new(r)),
                 writer: Mutex::new(w),
             }) as Box<dyn PacketStream>)
         })
@@ -568,7 +568,7 @@ async fn read_socks5_reply<S: AsyncRead + Unpin>(stream: &mut S) -> Result<()> {
 // ---- Mieru UDP Associate PacketOverStreamTunnel (`0x00 + len:u16_be + socks5_udp_pkt + 0xff`) ----
 
 struct MieruUdpPacketStream<R = ReadHalf<ProxyStream>, W = WriteHalf<ProxyStream>> {
-    reader: Mutex<R>,
+    reader: Mutex<crate::replay::ReplayReader<R>>,
     writer: Mutex<W>,
 }
 
@@ -612,6 +612,7 @@ where
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
             let mut r = self.reader.lock().await;
+            r.begin();
             let mut hdr = [0u8; 3];
             r.read_exact(&mut hdr).await?;
             if hdr[0] != 0x00 {
@@ -640,6 +641,7 @@ where
             let payload = &body[3 + consumed..];
             let n = payload.len().min(buf.len());
             buf[..n].copy_from_slice(&payload[..n]);
+            r.commit();
             Ok((n, addr))
         })
     }
@@ -3226,11 +3228,11 @@ mod tests {
         let (ar, aw) = tokio::io::split(a);
         let (br, bw) = tokio::io::split(b);
         let client = MieruUdpPacketStream {
-            reader: Mutex::new(ar),
+            reader: Mutex::new(crate::replay::ReplayReader::new(ar)),
             writer: Mutex::new(aw),
         };
         let server = MieruUdpPacketStream {
-            reader: Mutex::new(br),
+            reader: Mutex::new(crate::replay::ReplayReader::new(br)),
             writer: Mutex::new(bw),
         };
         let target = TargetAddr::Domain("example.org".to_string(), 5353);

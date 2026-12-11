@@ -12,6 +12,7 @@ use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
 use crate::direct::{DialOptions, dial_tcp_stream};
 use crate::multiplex::{MuxOptions, MuxPool, sing_mux_target};
+use crate::replay::ReplayReader;
 use crate::transport::{StreamSecurity, StreamTransport};
 
 const TROJAN_CMD_TCP: u8 = 0x01;
@@ -177,7 +178,7 @@ impl Outbound for TrojanOutbound {
             }
             let (reader, writer) = tokio::io::split(stream);
             Ok(Box::new(TrojanUdpStream {
-                reader: Mutex::new(reader),
+                reader: Mutex::new(ReplayReader::new(reader)),
                 writer: Mutex::new(writer),
             }) as Box<dyn PacketStream>)
         })
@@ -301,7 +302,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrojanTcpStream<S> {
 }
 
 struct TrojanUdpStream<R = ReadHalf<ProxyStream>, W = WriteHalf<ProxyStream>> {
-    reader: Mutex<R>,
+    reader: Mutex<ReplayReader<R>>,
     writer: Mutex<W>,
 }
 
@@ -341,11 +342,13 @@ where
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
             let mut r = self.reader.lock().await;
+            r.begin();
             let addr = TargetAddr::decode_socks5_async(&mut *r).await?;
             let mut meta = [0u8; 4];
             r.read_exact(&mut meta).await?;
             let len = u16::from_be_bytes([meta[0], meta[1]]) as usize;
             if &meta[2..4] != b"\r\n" {
+                r.commit();
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "malformed Trojan UDP frame (missing CRLF)",
@@ -353,6 +356,7 @@ where
             }
             let mut pkt = vec![0u8; len];
             r.read_exact(&mut pkt).await?;
+            r.commit();
             let n = len.min(buf.len());
             buf[..n].copy_from_slice(&pkt[..n]);
             Ok((n, addr))
@@ -398,11 +402,11 @@ mod tests {
         let (sr, sw) = tokio::io::split(srv_u);
         let (cr, cw) = tokio::io::split(cli_u);
         let client_udp = TrojanUdpStream {
-            reader: Mutex::new(cr),
+            reader: Mutex::new(ReplayReader::new(cr)),
             writer: Mutex::new(cw),
         };
         let server_udp = TrojanUdpStream {
-            reader: Mutex::new(sr),
+            reader: Mutex::new(ReplayReader::new(sr)),
             writer: Mutex::new(sw),
         };
         let dst = TargetAddr::from_host_port("8.8.8.8", 53);

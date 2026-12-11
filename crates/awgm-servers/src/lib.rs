@@ -24,3 +24,8 @@ pub mod tg_mtproto;
 pub mod tg_web;
 pub(crate) mod util;
 pub mod vless;
+
+pub use util::{
+    DnsResolveConfig, DomainStrategy, SNIFF_DEFER_TIMEOUT, TargetResolveOptions,
+    is_local_or_keendns_host, resolve_host_addrs_with_config, should_defer_dial_for_sniff,
+};

@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail};
 use flate2::Compression;
@@ -18,6 +19,8 @@ const MAX_SRS_IP_CIDRS: usize = 500_000;
 const MAX_SRS_TRIE_LABELS: usize = 2_000_000;
 const MAX_SRS_TRIE_NODES: usize = 1_000_000;
 const MAX_SRS_DEPTH: usize = 16;
+
+pub type RuleSetMap = Arc<RwLock<HashMap<String, RuleSetData>>>;
 
 #[derive(Debug, Clone, Default)]
 pub struct DefaultRuleSet {
@@ -491,6 +494,31 @@ impl RuleSetData {
         Ok(data)
     }
 
+    /// Parses raw `.srs` binary or `.json` source rule-set bytes into a [`RuleSetData`].
+    pub fn from_bytes(
+        bytes: &[u8],
+        format: &str,
+        path_hint: Option<&str>,
+        tag: &str,
+    ) -> Result<Self> {
+        let mut data = Self::default();
+        let is_binary = format.eq_ignore_ascii_case("binary")
+            || path_hint.is_some_and(|p| p.ends_with(".srs"))
+            || bytes.starts_with(b"SRS");
+        if is_binary {
+            data.parse_srs(bytes)
+                .with_context(|| format!("failed to parse .srs rule_set '{tag}'"))?;
+        } else {
+            let parsed: SourceRuleSetFile = serde_json::from_slice(bytes)
+                .with_context(|| format!("failed to parse JSON rule_set '{tag}'"))?;
+            for entry in &parsed.rules {
+                let (r, _) = entry.to_rule(0)?;
+                data.rules.push(r);
+            }
+        }
+        Ok(data)
+    }
+
     pub fn merge_entry(&mut self, entry: &InlineRuleSetEntry) -> Result<()> {
         let mut rule = DefaultRuleSet::default();
         for d in &entry.domain.0 {
@@ -509,6 +537,17 @@ impl RuleSetData {
             let low = k.trim().to_ascii_lowercase();
             if !low.is_empty() {
                 rule.domain_keywords.push(low);
+            }
+        }
+        for pat in &entry.domain_regex.0 {
+            let trimmed = pat.trim();
+            if !trimmed.is_empty() {
+                let re = regex_lite::RegexBuilder::new(trimmed)
+                    .case_insensitive(true)
+                    .build()
+                    .with_context(|| format!("invalid inline rule_set domain_regex '{trimmed}'"))?;
+                rule.domain_regexes.push(trimmed.to_string());
+                rule.compiled_regexes.push(re);
             }
         }
         for c in &entry.ip_cidr.0 {
@@ -2464,6 +2503,7 @@ mod tests {
             path: Some(bad_remote_path.to_string_lossy().into_owned()),
             url: None,
             rules: vec![],
+            ..Default::default()
         };
         assert!(RuleSetData::from_config(&cfg_bad).is_err());
         let _ = std::fs::remove_file(&bad_remote_path);
@@ -2475,6 +2515,7 @@ mod tests {
             path: Some(bad_remote_path.to_string_lossy().into_owned()),
             url: None,
             rules: vec![],
+            ..Default::default()
         };
         assert!(RuleSetData::from_config(&cfg_missing).is_ok());
     }

@@ -54,6 +54,10 @@ pub enum FircEvent {
     Inbounds {
         count: usize,
     },
+    DesyncStats {
+        ok: bool,
+        seq: u64,
+    },
     PinsFull,
     NoNode {
         retry: u32,
@@ -119,6 +123,11 @@ mod tests {
         assert_eq!(
             FircEvent::PinsFull.to_json_line(),
             r#"{"type":"pins_full"}"#
+        );
+
+        assert_eq!(
+            FircEvent::DesyncStats { ok: true, seq: 42 }.to_json_line(),
+            r#"{"type":"desync_stats","ok":true,"seq":42}"#
         );
     }
 }

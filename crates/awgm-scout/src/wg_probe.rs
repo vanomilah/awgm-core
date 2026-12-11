@@ -487,8 +487,8 @@ async fn probe_single_wg(
     let mut ip_id = (rand_u32(&mut rng) & 0xffff) as u16;
     let timeout = Duration::from_millis(ctx.timeout_ms);
     let retx = ctx.retx_interval();
-    let mut rx_buf = [0u8; 2048];
-    let mut pt_buf = [0u8; 2048];
+    let mut rx_buf = vec![0u8; 2048];
+    let mut pt_buf = vec![0u8; 2048];
     let mut tx_buf = Vec::with_capacity(1536);
 
     // ---- Stage 1: CS_HS ----
@@ -601,6 +601,17 @@ async fn probe_single_wg(
             }
             res = sock.recv(&mut rx_buf) => {
                 match res {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        return ProbeResult::Reject {
+                            endpoint: cand.endpoint,
+                            label: cand.label,
+                            reason: "no_ping",
+                            handshake_ms,
+                            ping_ms: -1,
+                            trace: TraceFields::default(),
+                        };
+                    }
                     Ok(n) if n >= WG_DATA_OVERHEAD && rx_buf[0] == 4 => {
                         if let Ok(m) = hs.decrypt_transport(&rx_buf[..n], &mut pt_buf)
                             && let Some(pi) = parse_ipv4_packet(&pt_buf[..m])
@@ -615,7 +626,7 @@ async fn probe_single_wg(
                             break;
                         }
                     }
-                    _ => {}
+                    Ok(_) => {}
                 }
             }
         }
@@ -766,7 +777,22 @@ async fn probe_single_wg(
                     }
                 }
                 res = sock.recv(&mut rx_buf) => {
-                    let Ok(n) = res else { continue };
+                    let n = match res {
+                        Ok(n) => n,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            if ctx.probe_trace && !trace_done {
+                                if let Some(r) = reasm.as_ref()
+                                    && let Some(parsed) = parse_cf_trace_http(r.contiguous())
+                                {
+                                    trace = parsed;
+                                }
+                                trace_done = true;
+                                trace_ok = !trace.colo.is_empty();
+                            }
+                            break;
+                        }
+                    };
                     if n < WG_DATA_OVERHEAD || rx_buf[0] != 4 {
                         continue;
                     }
@@ -1049,8 +1075,21 @@ async fn probe_single_wg(
                         }
                     }
                     res = sock.recv(&mut rx_buf) => {
-                        if let Ok(n) = res
-                            && n >= WG_DATA_OVERHEAD
+                        let n = match res {
+                            Ok(n) => n,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_) => {
+                                return ProbeResult::Reject {
+                                    endpoint: cand.endpoint,
+                                    label: cand.label,
+                                    reason: "torn_down",
+                                    handshake_ms,
+                                    ping_ms,
+                                    trace,
+                                };
+                            }
+                        };
+                        if n >= WG_DATA_OVERHEAD
                             && rx_buf[0] == 4
                             && let Ok(m) = hs.decrypt_transport(&rx_buf[..n], &mut pt_buf)
                             && let Some(pi) = parse_ipv4_packet(&pt_buf[..m])

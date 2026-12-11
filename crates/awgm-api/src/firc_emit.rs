@@ -22,7 +22,7 @@ impl FircEmitter {
             return;
         }
         let line = ev.to_json_line();
-        let _g = self.lock.lock().unwrap();
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = std::io::stdout().lock();
         let _ = writeln!(out, "{line}");
         let _ = out.flush();

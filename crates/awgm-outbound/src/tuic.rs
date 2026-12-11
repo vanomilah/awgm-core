@@ -337,7 +337,11 @@ fn dispatch_tuic_packet(
     };
 
     if let Some(pkt) = complete {
-        let tx_opt = demux.read().unwrap().get(&assoc).cloned();
+        let tx_opt = demux
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&assoc)
+            .cloned();
         if let Some(tx) = tx_opt {
             let _ = tx.try_send(pkt);
         }
@@ -360,19 +364,27 @@ fn spawn_tuic_datagram_demux(conn: Connection, demux: TuicDemuxMap) -> tokio::ta
 fn spawn_tuic_uni_demux(conn: Connection, demux: TuicDemuxMap) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let rasm = Arc::new(Mutex::new(HashMap::new()));
+        let sem = Arc::new(tokio::sync::Semaphore::new(64));
         while let Ok(mut recv) = conn.accept_uni().await {
+            let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                continue;
+            };
             let demux_c = Arc::clone(&demux);
             let rasm_c = Arc::clone(&rasm);
             tokio::spawn(async move {
-                if let Ok(bytes) = recv.read_to_end(MAX_TUIC_UDP_LEN + 512).await {
+                let _permit = permit;
+                if let Ok(Ok(bytes)) = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    recv.read_to_end(MAX_TUIC_UDP_LEN + 512),
+                )
+                .await
+                {
                     let mut g = rasm_c.lock().await;
                     dispatch_tuic_packet(&bytes, &mut g, &demux_c);
                 }
             });
         }
-        if let Ok(mut map) = demux.write() {
-            map.clear();
-        }
+        demux.write().unwrap_or_else(|e| e.into_inner()).clear();
     })
 }
 
@@ -420,7 +432,10 @@ impl Outbound for TuicOutbound {
             let sess = self.get_or_connect().await?;
             let assoc_id = self.next_assoc_id.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = mpsc::channel(128);
-            sess.udp_demux.write().unwrap().insert(assoc_id, tx);
+            sess.udp_demux
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(assoc_id, tx);
             Ok(Box::new(TuicUdpStream {
                 sess,
                 assoc_id,

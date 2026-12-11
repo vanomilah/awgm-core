@@ -55,6 +55,7 @@ pub struct L3NatTable {
     fwd: HashMap<NatFlowKey, u16>,
     rev: HashMap<(u8, u16), NatEntry>,
     next_port: u16,
+    last_prune: Option<Instant>,
 }
 
 impl L3NatTable {
@@ -64,6 +65,7 @@ impl L3NatTable {
             fwd: HashMap::new(),
             rev: HashMap::new(),
             next_port: info.nat_port_min,
+            last_prune: None,
         }
     }
 
@@ -81,6 +83,7 @@ impl L3NatTable {
     }
 
     pub fn prune_expired(&mut self, now: Instant) {
+        self.last_prune = Some(now);
         let mut stale = Vec::new();
         for (&rev_key, entry) in &self.rev {
             let ttl = match entry.key.proto {
@@ -145,7 +148,12 @@ impl L3NatTable {
         }
 
         if self.rev.len() >= MAX_L3_NAT_ENTRIES {
-            self.prune_expired(now);
+            let should_prune = self
+                .last_prune
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(2));
+            if should_prune {
+                self.prune_expired(now);
+            }
             if self.rev.len() >= MAX_L3_NAT_ENTRIES {
                 // Evict oldest entry to keep router memory strictly bounded.
                 if let Some((&oldest_rev, oldest_entry)) = self
@@ -227,7 +235,9 @@ impl L3NatTable {
         let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
         let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
 
-        // Synthesize ICMPv4 Fragmentation Needed if packet exceeds tunnel MTU with DF set.
+        // Synthesize ICMPv4 Fragmentation Needed if packet exceeds tunnel MTU (even for DF=0
+        // since L3 NAT does not fragment in-flight IPv4 packets; emitting Frag Needed triggers
+        // sender PMTU reduction instead of silent blackholing).
         // Prefer `dst_ip` as sender so Linux strict `rp_filter=1` on policy-routed TUNs accepts it,
         // and never emit ICMP errors for multicast/broadcast/unspecified source addresses (RFC 1812).
         if total_len > self.info.mtu {
@@ -237,7 +247,6 @@ impl L3NatTable {
                 !dst_ip.is_multicast() && !dst_ip.is_broadcast() && !dst_ip.is_unspecified();
             if src_valid
                 && dst_valid
-                && (frag & 0x4000) != 0
                 && !(proto == IPPROTO_ICMP && total_len > ihl && pkt[ihl] != 8)
             {
                 let sender = if dst_ip != src_ip { dst_ip } else { local_v4 };
@@ -1309,6 +1318,24 @@ mod tests {
                 assert_eq!(fold_checksum(checksum_sum(&icmp[20..])), 0);
             }
             other => panic!("expected SendIcmpBack, got {other:?}"),
+        }
+
+        // 2b. Oversized IPv4 DF=0 packet (> 1280 MTU) also synthesizes ICMPv4 Frag Needed instead of blackholing
+        let mut big_nodf = vec![0u8; 1400];
+        big_nodf[0] = 0x45;
+        big_nodf[2..4].copy_from_slice(&1400u16.to_be_bytes());
+        big_nodf[6] = 0x00; // DF=0
+        big_nodf[8] = 64;
+        big_nodf[9] = IPPROTO_UDP;
+        big_nodf[12..16].copy_from_slice(&[192, 168, 90, 5]);
+        big_nodf[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        match nat.translate_outbound(&mut big_nodf, now) {
+            OutboundNatAction::SendIcmpBack(icmp) => {
+                assert_eq!(icmp[20], 3);
+                assert_eq!(icmp[21], 4);
+                assert_eq!(u16::from_be_bytes([icmp[26], icmp[27]]), 1280);
+            }
+            other => panic!("expected SendIcmpBack for DF=0 oversized IPv4, got {other:?}"),
         }
 
         // 3. IPv6 ICMPv6 Echo Request -> Reply + checksum check

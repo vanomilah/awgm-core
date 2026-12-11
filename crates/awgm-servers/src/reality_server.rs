@@ -28,12 +28,13 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::acl::DestinationAcl;
 use crate::guard::{ClientLease, ClientSpec, ConnKind, ServerClientGuard, normalize_client_id};
 use crate::util::{
-    IdleTracker, SecretKey32, cancel_or_timeout, link_cancellation, wait_idle_expired,
+    IdleTracker, SecretKey32, TargetResolveOptions, cancel_or_timeout, link_cancellation,
+    wait_idle_expired,
 };
 use crate::vless::{
     VLESS_ADDR_DOMAIN, VLESS_ADDR_IPV4, VLESS_ADDR_IPV6, VLESS_CMD_MUX, VLESS_CMD_TCP,
     VLESS_CMD_UDP, VlessClientSpec, VlessParseError, dial_tcp_targets, dial_udp_targets,
-    parse_vless_header_ex, resolve_and_check_targets,
+    parse_vless_header_ex, resolve_and_check_targets_with_options,
 };
 
 const GROUP_X25519: u16 = 0x001d;
@@ -132,6 +133,8 @@ pub struct RealityServerConfig {
     pub acl: DestinationAcl,
     /// Skip local DNS resolution ACL checks (only set `true` when dialing through a remote proxy outbound).
     pub skip_dns_acl: bool,
+    /// Optional custom DNS, port-53 forwarding, and SNI/Host sniffing resolution policy.
+    pub resolve_opts: TargetResolveOptions,
     /// Max concurrent handshaking, fallback, and active connections (default `512`).
     pub max_concurrent_conns: usize,
 }
@@ -2312,6 +2315,7 @@ impl RealityVlessServer {
                     *parsed.client_uuid.as_bytes(),
                     cfg_snapshot.acl,
                     cfg_snapshot.skip_dns_acl,
+                    &cfg_snapshot.resolve_opts,
                     &lease,
                     stop,
                 )
@@ -2335,6 +2339,7 @@ impl RealityVlessServer {
                     initial_payload,
                     cfg_snapshot.acl,
                     cfg_snapshot.skip_dns_acl,
+                    &cfg_snapshot.resolve_opts,
                     &lease,
                     stop,
                 )
@@ -2348,6 +2353,7 @@ impl RealityVlessServer {
                     *parsed.client_uuid.as_bytes(),
                     cfg_snapshot.acl,
                     cfg_snapshot.skip_dns_acl,
+                    &cfg_snapshot.resolve_opts,
                     cfg_snapshot.reject_udp_443,
                     &lease,
                     stop,
@@ -2363,19 +2369,88 @@ impl RealityVlessServer {
         &self,
         mut tls: Tls13ServerStream,
         target: TargetAddr,
-        initial_payload: Vec<u8>,
+        mut initial_payload: Vec<u8>,
         use_vision: bool,
         client_uuid_bytes: [u8; 16],
         acl: DestinationAcl,
         skip_dns_acl: bool,
+        resolve_opts: &TargetResolveOptions,
         lease: &ClientLease,
         stop: CancellationToken,
     ) -> Result<()> {
+        let mut initial_c2u_eof = false;
+        // Defer-dial SNI/Host sniffing when the VLESS header arrived without piggybacked TLS/HTTP payload.
+        if initial_payload.is_empty()
+            && crate::util::should_defer_dial_for_sniff(&target, resolve_opts)
+        {
+            let sniff_deadline = TokioInstant::now() + crate::util::SNIFF_DEFER_TIMEOUT;
+            loop {
+                let res = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Ok(()),
+                    r = timeout_at(sniff_deadline, tls.read_event()) => r,
+                };
+                match res {
+                    Ok(Ok(TlsReadEvent::Data(data))) => {
+                        if !data.is_empty() {
+                            initial_payload.extend_from_slice(&data);
+                            break;
+                        }
+                    }
+                    Ok(Ok(TlsReadEvent::KeyUpdateRequested)) => {
+                        if tls.send_key_update_reply(&stop).await.is_err() {
+                            return Ok(());
+                        }
+                    }
+                    Ok(Ok(TlsReadEvent::Eof)) => {
+                        initial_c2u_eof = true;
+                        break;
+                    }
+                    Ok(Err(_)) => return Ok(()),
+                    Err(_) => break,
+                }
+            }
+        }
+        let sniff_buf: Option<Vec<u8>> = if resolve_opts.sniff_override
+            && use_vision
+            && !initial_payload.is_empty()
+            && matches!(target, TargetAddr::Ip(_))
+        {
+            let mut probe_vision = VisionState::new(client_uuid_bytes);
+            let mut unwrapped = Vec::new();
+            if probe_vision
+                .unwrap_into(&initial_payload, &mut unwrapped)
+                .is_ok()
+                && !unwrapped.is_empty()
+            {
+                Some(unwrapped)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let sniff_slice = if let Some(ref unwrapped) = sniff_buf {
+            Some(unwrapped.as_slice())
+        } else if !use_vision && !initial_payload.is_empty() {
+            Some(initial_payload.as_slice())
+        } else {
+            None
+        };
         let deadline = TokioInstant::now() + UPSTREAM_DIAL_TIMEOUT;
         let targets = match tokio::select! {
             biased;
             _ = stop.cancelled() => return Ok(()),
-            r = timeout_at(deadline, resolve_and_check_targets(&target, acl, skip_dns_acl)) => r,
+            r = timeout_at(
+                deadline,
+                resolve_and_check_targets_with_options(
+                    &target,
+                    sniff_slice,
+                    acl,
+                    skip_dns_acl,
+                    resolve_opts,
+                ),
+            ) => r,
         } {
             Ok(Ok(t)) => t,
             _ => {
@@ -2438,8 +2513,11 @@ impl RealityVlessServer {
         let idle = IdleTracker::new();
         idle.touch();
         let mut up_buf = vec![0u8; 16_384];
-        let mut c2u_eof = false;
+        let mut c2u_eof = initial_c2u_eof;
         let mut u2c_eof = false;
+        if c2u_eof {
+            let _ = cancel_or_timeout(CLOSE_NOTIFY_TIMEOUT, &stop, up_wr.shutdown()).await;
+        }
 
         while !(c2u_eof && u2c_eof) {
             if stop.is_cancelled() {
@@ -2585,6 +2663,7 @@ impl RealityVlessServer {
         initial_payload: Vec<u8>,
         acl: DestinationAcl,
         skip_dns_acl: bool,
+        resolve_opts: &TargetResolveOptions,
         lease: &ClientLease,
         stop: CancellationToken,
     ) -> Result<()> {
@@ -2592,7 +2671,10 @@ impl RealityVlessServer {
         let targets = match tokio::select! {
             biased;
             _ = stop.cancelled() => return Ok(()),
-            r = timeout_at(deadline, resolve_and_check_targets(&target, acl, skip_dns_acl)) => r,
+            r = timeout_at(
+                deadline,
+                resolve_and_check_targets_with_options(&target, None, acl, skip_dns_acl, resolve_opts),
+            ) => r,
         } {
             Ok(Ok(t)) => t,
             _ => {
@@ -2751,6 +2833,7 @@ impl RealityVlessServer {
         client_uuid_bytes: [u8; 16],
         acl: DestinationAcl,
         skip_dns_acl: bool,
+        resolve_opts: &TargetResolveOptions,
         reject_udp_443: bool,
         lease: &ClientLease,
         stop: CancellationToken,
@@ -2861,6 +2944,12 @@ impl RealityVlessServer {
                         let sid = frame.sub_id;
                         let is_udp = net == MUX_NET_UDP;
                         let sub_stop = sub_cancel.clone();
+                        let sub_resolve_opts = resolve_opts.clone();
+                        let initial_sniff_data = if !is_udp {
+                            frame.data.as_ref().filter(|d| !d.is_empty()).cloned()
+                        } else {
+                            None
+                        };
                         if let Some(data) = frame.data
                             && !data.is_empty()
                         {
@@ -2879,8 +2968,10 @@ impl RealityVlessServer {
                                 sid,
                                 is_udp,
                                 target,
+                                initial_sniff_data,
                                 acl,
                                 skip_dns_acl,
+                                sub_resolve_opts,
                                 reject_udp_443,
                                 outbound,
                                 sub_rx,
@@ -3412,19 +3503,54 @@ async fn run_mux_subsession(
     sub_id: u16,
     is_udp: bool,
     target: TargetAddr,
+    initial_tcp_payload: Option<Vec<u8>>,
     acl: DestinationAcl,
     skip_dns_acl: bool,
+    resolve_opts: TargetResolveOptions,
     reject_udp_443: bool,
     outbound: Arc<dyn Outbound>,
     mut rx: mpsc::Receiver<MuxSubMsg>,
     down_tx: mpsc::Sender<Vec<u8>>,
     stop: CancellationToken,
 ) {
+    let mut deferred_tcp_msg: Option<MuxSubMsg> = None;
+    let mut deferred_up_closed = false;
+    if !is_udp
+        && initial_tcp_payload.is_none()
+        && crate::util::should_defer_dial_for_sniff(&target, &resolve_opts)
+    {
+        let sniff_res = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return,
+            r = timeout(crate::util::SNIFF_DEFER_TIMEOUT, rx.recv()) => r,
+        };
+        match sniff_res {
+            Ok(Some(msg)) => deferred_tcp_msg = Some(msg),
+            Ok(None) => deferred_up_closed = true,
+            Err(_) => {}
+        }
+    }
     let deadline = TokioInstant::now() + UPSTREAM_DIAL_TIMEOUT;
+    let sniff_slice = (!is_udp)
+        .then_some(
+            initial_tcp_payload
+                .as_deref()
+                .or_else(|| deferred_tcp_msg.as_ref().map(|m| m.data.as_slice())),
+        )
+        .flatten();
     let targets = match tokio::select! {
         biased;
         _ = stop.cancelled() => return,
-        r = timeout_at(deadline, resolve_and_check_targets(&target, acl, skip_dns_acl)) => r,
+        r = timeout_at(
+            deadline,
+            resolve_and_check_targets_with_options(
+                &target,
+                sniff_slice,
+                acl,
+                skip_dns_acl,
+                &resolve_opts,
+            ),
+        ) => r,
     } {
         Ok(Ok(t)) => t,
         _ => {
@@ -3449,6 +3575,9 @@ async fn run_mux_subsession(
         let mut down_failed = false;
         let mut multi_target = false;
         let mut override_cache: HashMap<TargetAddr, TargetAddr> = HashMap::new();
+        let mut dns_reply_orig: std::collections::VecDeque<(u16, TargetAddr)> =
+            std::collections::VecDeque::new();
+        let mut last_dns_orig: Option<TargetAddr> = None;
         let resolved_is_v6 = matches!(resolved, TargetAddr::Ip(SocketAddr::V6(_)));
         let idle = IdleTracker::new();
         idle.touch();
@@ -3470,7 +3599,8 @@ async fn run_mux_subsession(
                 maybe_pkt = rx.recv(), if !up_closed => match maybe_pkt {
                     Some(msg) => {
                         idle.touch();
-                        let (send_dst, is_override) = if let Some(ov_dst) = msg.target_override
+                        let (send_dst, is_override, orig_for_dns) = if let Some(ov_dst) =
+                            msg.target_override
                             && ov_dst != target
                         {
                             if !can_multiplex_targets
@@ -3479,7 +3609,7 @@ async fn run_mux_subsession(
                                 continue;
                             }
                             if let Some(cached) = override_cache.get(&ov_dst) {
-                                (cached.clone(), true)
+                                (cached.clone(), true, ov_dst)
                             } else {
                                 let ov_deadline = TokioInstant::now() + UPSTREAM_DIAL_TIMEOUT;
                                 let resolved_list = match tokio::select! {
@@ -3487,7 +3617,13 @@ async fn run_mux_subsession(
                                     _ = stop.cancelled() => break,
                                     r = timeout_at(
                                         ov_deadline,
-                                        resolve_and_check_targets(&ov_dst, acl, skip_dns_acl),
+                                        resolve_and_check_targets_with_options(
+                                            &ov_dst,
+                                            None,
+                                            acl,
+                                            skip_dns_acl,
+                                            &resolve_opts,
+                                        ),
                                     ) => r,
                                 } {
                                     Ok(Ok(list)) if !list.is_empty() => list,
@@ -3505,12 +3641,25 @@ async fn run_mux_subsession(
                                 if override_cache.len() >= MAX_UDP_OVERRIDE_CACHE {
                                     override_cache.clear();
                                 }
-                                override_cache.insert(ov_dst, chosen.clone());
-                                (chosen, true)
+                                override_cache.insert(ov_dst.clone(), chosen.clone());
+                                (chosen, true, ov_dst)
                             }
                         } else {
-                            (resolved.clone(), false)
+                            (resolved.clone(), false, target.clone())
                         };
+                        if let Some(dns_sa) = resolve_opts.dns_forward_port53
+                            && send_dst == TargetAddr::Ip(dns_sa)
+                            && orig_for_dns != send_dst
+                        {
+                            if msg.data.len() >= 2 {
+                                let txid = u16::from_be_bytes([msg.data[0], msg.data[1]]);
+                                if dns_reply_orig.len() >= 32 {
+                                    dns_reply_orig.pop_front();
+                                }
+                                dns_reply_orig.push_back((txid, orig_for_dns.clone()));
+                            }
+                            last_dns_orig = Some(orig_for_dns);
+                        }
                         match cancel_or_timeout(
                             RELAY_WRITE_TIMEOUT,
                             &stop,
@@ -3550,7 +3699,29 @@ async fn run_mux_subsession(
                 r = pkt_stream.recv_from(&mut buf) => match r {
                     Ok((n, src)) if n > 0 && n <= u16::MAX as usize => {
                         idle.touch();
-                        let reply_target = if multi_target { &src } else { &target };
+                        let translated_src = if multi_target
+                            && resolve_opts.dns_forward_port53.map(TargetAddr::Ip).as_ref()
+                                == Some(&src)
+                        {
+                            let by_txid = if n >= 2 {
+                                let txid = u16::from_be_bytes([buf[0], buf[1]]);
+                                dns_reply_orig
+                                    .iter()
+                                    .rposition(|(id, _)| *id == txid)
+                                    .and_then(|idx| dns_reply_orig.remove(idx))
+                                    .map(|(_, orig)| orig)
+                            } else {
+                                None
+                            };
+                            by_txid.or_else(|| last_dns_orig.clone())
+                        } else {
+                            None
+                        };
+                        let reply_target = if multi_target {
+                            translated_src.as_ref().unwrap_or(&src)
+                        } else {
+                            &target
+                        };
                         let frame = encode_mux_keep_udp(sub_id, reply_target, &buf[..n]);
                         if !send_mux_down(&down_tx, frame, &stop).await {
                             down_failed = true;
@@ -3577,11 +3748,29 @@ async fn run_mux_subsession(
     };
     let (mut rd, mut wr) = tokio::io::split(upstream);
     let mut buf = vec![0u8; MUX_DOWN_BUF];
-    let mut up_closed = false;
+    let mut up_closed = deferred_up_closed;
     let idle = IdleTracker::new();
     idle.touch();
     let mut ended_err = false;
     let mut down_failed = false;
+
+    if let Some(msg) = deferred_tcp_msg
+        && !msg.data.is_empty()
+        && !matches!(
+            cancel_or_timeout(RELAY_WRITE_TIMEOUT, &stop, async {
+                wr.write_all(&msg.data).await?;
+                wr.flush().await
+            })
+            .await,
+            Some(Ok(()))
+        )
+    {
+        let _ = send_mux_down(&down_tx, encode_mux_end(sub_id, true), &stop).await;
+        return;
+    }
+    if up_closed {
+        let _ = cancel_or_timeout(CLOSE_NOTIFY_TIMEOUT, &stop, wr.shutdown()).await;
+    }
 
     loop {
         if stop.is_cancelled() {
@@ -3905,6 +4094,7 @@ mod tests {
                 allow_fakeip: false,
             },
             skip_dns_acl: false,
+            resolve_opts: TargetResolveOptions::default(),
             max_concurrent_conns: 64,
         };
         let srv =
@@ -4092,6 +4282,7 @@ mod tests {
                 allow_fakeip: false,
             },
             skip_dns_acl: false,
+            resolve_opts: TargetResolveOptions::default(),
             max_concurrent_conns: 64,
         };
         let srv = RealityVlessServer::new(
@@ -4238,6 +4429,7 @@ mod tests {
                 allow_fakeip: false,
             },
             skip_dns_acl: false,
+            resolve_opts: TargetResolveOptions::default(),
             max_concurrent_conns: 64,
         };
         assert!(make_cfg(":443").normalized().is_err());
@@ -4455,6 +4647,7 @@ mod tests {
             clients: vec![],
             acl: DestinationAcl::default(),
             skip_dns_acl: false,
+            resolve_opts: TargetResolveOptions::default(),
             reject_udp_443: true,
             max_concurrent_conns: 128,
         };
@@ -4598,6 +4791,7 @@ mod tests {
                 allow_fakeip: false,
             },
             skip_dns_acl: true,
+            resolve_opts: TargetResolveOptions::default(),
             reject_udp_443: true,
             max_concurrent_conns: 64,
         };
@@ -4839,6 +5033,7 @@ mod tests {
             allow_vision: true,
             reject_udp_443: false,
             skip_dns_acl: true,
+            resolve_opts: TargetResolveOptions::default(),
             max_concurrent_conns: 64,
         };
         let srv = RealityVlessServer::new(cfg, guard, Arc::new(DirectTestOutbound)).unwrap();

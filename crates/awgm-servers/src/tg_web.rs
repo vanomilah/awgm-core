@@ -4615,7 +4615,7 @@ async fn read_req_body<R: AsyncBufRead + Unpin>(
                     bail!("chunked body too large");
                 }
                 let mut rem = sz;
-                let mut tmp = [0u8; 8192];
+                let mut tmp = vec![0u8; 8192];
                 while rem > 0 {
                     let want = rem.min(tmp.len());
                     let n = reader.read(&mut tmp[..want]).await?;
@@ -4637,7 +4637,7 @@ async fn read_req_body<R: AsyncBufRead + Unpin>(
             }
             let mut buf = Vec::with_capacity(req.content_len.min(4096));
             let mut rem = req.content_len;
-            let mut tmp = [0u8; 8192];
+            let mut tmp = vec![0u8; 8192];
             while rem > 0 {
                 let want = rem.min(tmp.len());
                 let n = reader.read(&mut tmp[..want]).await?;

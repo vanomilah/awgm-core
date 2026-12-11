@@ -124,7 +124,19 @@ impl ClashApiServer {
             Connection: close\r\n\r\n\
             {\"message\":\"too many concurrent API connections\"}";
         loop {
-            let (stream, _peer) = listener.accept().await?;
+            let (stream, _peer) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(e) => match e.kind() {
+                    std::io::ErrorKind::Interrupted
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::ConnectionReset => continue,
+                    _ => {
+                        log::warn!("Clash API accept error: {e}; retrying");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                },
+            };
             let _ = stream.set_nodelay(true);
             enable_api_keepalive(&stream);
             let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
@@ -203,6 +215,14 @@ fn log_level_rank(level: &str) -> u8 {
 
 fn extract_proxy_delay_name(path: &str) -> Option<String> {
     let inner = path.strip_prefix("/proxies/")?.strip_suffix("/delay")?;
+    if inner.is_empty() {
+        return None;
+    }
+    Some(percent_decode_path(inner))
+}
+
+fn extract_group_delay_name(path: &str) -> Option<String> {
+    let inner = path.strip_prefix("/group/")?.strip_suffix("/delay")?;
     if inner.is_empty() {
         return None;
     }
@@ -312,7 +332,7 @@ async fn read_more_chunked(
     stream: &mut TcpStream,
     raw: &mut ZeroizingBuf,
     pos: &mut usize,
-    tmp: &mut Zeroizing<[u8; 4096]>,
+    tmp: &mut [u8],
     max_raw: usize,
     total_raw: &mut usize,
     max_total_raw: usize,
@@ -351,7 +371,7 @@ async fn read_chunked_body(
         return Err(ChunkReadError::TooLarge);
     }
     let mut out = ZeroizingBuf::with_capacity(4096);
-    let mut tmp = Zeroizing::new([0u8; 4096]);
+    let mut tmp = Zeroizing::new(vec![0u8; 4096]);
     let mut pos = 0usize;
 
     loop {
@@ -800,6 +820,72 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         return Ok(());
     }
 
+    if method == "GET"
+        && let Some(name) = extract_group_delay_name(path)
+    {
+        let Some(snap) = state.outbounds.snapshot_one(&name) else {
+            write_json(
+                &mut stream,
+                404,
+                "Not Found",
+                r#"{"message":"Group not found"}"#,
+            )
+            .await?;
+            return Ok(());
+        };
+        let Some(members) = snap.all.filter(|m| !m.is_empty()) else {
+            write_json(
+                &mut stream,
+                400,
+                "Bad Request",
+                r#"{"message":"Proxy is not a group"}"#,
+            )
+            .await?;
+            return Ok(());
+        };
+        let url = query
+            .get("url")
+            .cloned()
+            .unwrap_or_else(|| "http://www.gstatic.com/generate_204".to_string());
+        let timeout_ms = query
+            .get("timeout")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(5000);
+        let sem = Arc::new(tokio::sync::Semaphore::new(8));
+        let mut join_set = tokio::task::JoinSet::new();
+        for member in members {
+            let outbounds = Arc::clone(&state.outbounds);
+            let sem_c = Arc::clone(&sem);
+            let url_c = url.clone();
+            join_set.spawn(async move {
+                let Ok(_permit) = sem_c.acquire_owned().await else {
+                    return (member, None);
+                };
+                let res = outbounds.test_delay(&member, &url_c, timeout_ms).await.ok();
+                (member, res)
+            });
+        }
+        let mut results = std::collections::BTreeMap::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((member, Some(delay))) = joined {
+                results.insert(member, delay);
+            }
+        }
+        if results.is_empty() {
+            write_json(
+                &mut stream,
+                504,
+                "Gateway Timeout",
+                r#"{"message":"all group members timed out"}"#,
+            )
+            .await?;
+        } else {
+            let payload = serde_json::to_string(&results)?;
+            write_json(&mut stream, 200, "OK", &payload).await?;
+        }
+        return Ok(());
+    }
+
     if method == "POST"
         && let Some(tag) = extract_endpoint_swap_tag(path)
     {
@@ -899,6 +985,84 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
 
     #[cfg(feature = "desync")]
     match (method, path) {
+        ("GET", "/desync") => {
+            if let Some(tag) = query
+                .get("outbound")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                match state.outbounds.desync_status(tag) {
+                    Some(snap) => {
+                        let mut map = serde_json::Map::new();
+                        map.insert(tag.to_string(), snap);
+                        let payload =
+                            serde_json::to_string(&serde_json::json!({ "outbounds": map }))?;
+                        write_json(&mut stream, 200, "OK", &payload).await?;
+                    }
+                    None => {
+                        let payload = serde_json::to_string(&serde_json::json!({
+                            "message": format!("desync outbound '{tag}' not found")
+                        }))?;
+                        write_json(&mut stream, 404, "Not Found", &payload).await?;
+                    }
+                }
+            } else {
+                let map = state.outbounds.desync_status_map();
+                let payload = serde_json::to_string(&serde_json::json!({ "outbounds": map }))?;
+                write_json(&mut stream, 200, "OK", &payload).await?;
+            }
+            return Ok(());
+        }
+        ("DELETE", "/desync") => {
+            if let Some(tag) = query
+                .get("outbound")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                if state.outbounds.desync_status(tag).is_none() {
+                    let payload = serde_json::to_string(&serde_json::json!({
+                        "message": format!("desync outbound '{tag}' not found")
+                    }))?;
+                    write_json(&mut stream, 404, "Not Found", &payload).await?;
+                    return Ok(());
+                }
+                let outbounds = Arc::clone(&state.outbounds);
+                let tag_owned = tag.to_string();
+                let clear_res = tokio::task::spawn_blocking(move || {
+                    outbounds.clear_desync_cache(Some(&tag_owned))
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("clear desync cache task join error: {e}"))?;
+                if let Err(e) = clear_res {
+                    let payload =
+                        serde_json::to_string(&serde_json::json!({ "message": e.to_string() }))?;
+                    write_json(&mut stream, 400, "Bad Request", &payload).await?;
+                    return Ok(());
+                }
+                let mut map = serde_json::Map::new();
+                if let Some(snap) = state.outbounds.desync_status(tag) {
+                    map.insert(tag.to_string(), snap);
+                }
+                let payload = serde_json::to_string(&serde_json::json!({ "outbounds": map }))?;
+                write_json(&mut stream, 200, "OK", &payload).await?;
+            } else {
+                let outbounds = Arc::clone(&state.outbounds);
+                let clear_res =
+                    tokio::task::spawn_blocking(move || outbounds.clear_desync_cache(None))
+                        .await
+                        .map_err(|e| anyhow::anyhow!("clear desync cache task join error: {e}"))?;
+                if let Err(e) = clear_res {
+                    let payload =
+                        serde_json::to_string(&serde_json::json!({ "message": e.to_string() }))?;
+                    write_json(&mut stream, 400, "Bad Request", &payload).await?;
+                    return Ok(());
+                }
+                let map = state.outbounds.desync_status_map();
+                let payload = serde_json::to_string(&serde_json::json!({ "outbounds": map }))?;
+                write_json(&mut stream, 200, "OK", &payload).await?;
+            }
+            return Ok(());
+        }
         ("GET", "/v1/desync/status") => {
             let items = state.outbounds.desync_status_all();
             let payload = serde_json::to_string(&serde_json::json!({ "outbounds": items }))?;
@@ -922,20 +1086,27 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 return Ok(());
             }
         }
-        ("DELETE", "/v1/desync/cache") => match state.outbounds.clear_desync_cache(None) {
-            Ok(cleared) => {
-                let payload =
-                    serde_json::to_string(&serde_json::json!({ "ok": true, "cleared": cleared }))?;
-                write_json(&mut stream, 200, "OK", &payload).await?;
-                return Ok(());
+        ("DELETE", "/v1/desync/cache") => {
+            let outbounds = Arc::clone(&state.outbounds);
+            let clear_res = tokio::task::spawn_blocking(move || outbounds.clear_desync_cache(None))
+                .await
+                .map_err(|e| anyhow::anyhow!("clear desync cache task join error: {e}"))?;
+            match clear_res {
+                Ok(cleared) => {
+                    let payload = serde_json::to_string(
+                        &serde_json::json!({ "ok": true, "cleared": cleared }),
+                    )?;
+                    write_json(&mut stream, 200, "OK", &payload).await?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    let payload =
+                        serde_json::to_string(&serde_json::json!({ "message": e.to_string() }))?;
+                    write_json(&mut stream, 400, "Bad Request", &payload).await?;
+                    return Ok(());
+                }
             }
-            Err(e) => {
-                let payload =
-                    serde_json::to_string(&serde_json::json!({ "message": e.to_string() }))?;
-                write_json(&mut stream, 400, "Bad Request", &payload).await?;
-                return Ok(());
-            }
-        },
+        }
         ("DELETE", p) if p.starts_with("/v1/desync/") && p.ends_with("/cache") => {
             if let Some(tag) = extract_desync_cache_tag(p) {
                 if state.outbounds.get(&tag).is_none() {
@@ -945,7 +1116,14 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                     write_json(&mut stream, 404, "Not Found", &payload).await?;
                     return Ok(());
                 }
-                match state.outbounds.clear_desync_cache(Some(&tag)) {
+                let outbounds = Arc::clone(&state.outbounds);
+                let tag_owned = tag.clone();
+                let clear_res = tokio::task::spawn_blocking(move || {
+                    outbounds.clear_desync_cache(Some(&tag_owned))
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("clear desync cache task join error: {e}"))?;
+                match clear_res {
                     Ok(cleared) => {
                         let payload = serde_json::to_string(
                             &serde_json::json!({ "ok": true, "tag": tag, "cleared": cleared }),
@@ -1845,6 +2023,12 @@ mod tests {
             extract_proxy_delay_name("/proxies/VLESS+REALITY/delay").as_deref(),
             Some("VLESS+REALITY")
         );
+        assert_eq!(extract_group_delay_name("/group/delay"), None);
+        assert_eq!(extract_group_delay_name("/group//delay"), None);
+        assert_eq!(
+            extract_group_delay_name("/group/Auto%20Select/delay").as_deref(),
+            Some("Auto Select")
+        );
     }
 
     #[test]
@@ -2741,6 +2925,66 @@ mod tests {
         )
         .await;
         assert!(clear_all.starts_with("HTTP/1.1 200"));
+
+        // Clash-compatible GET/DELETE /desync?outbound=<tag> used by awg-manager Sing-box UI
+        let clash_get = http_roundtrip(
+            addr,
+            "GET /desync?outbound=dpi-auto HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer desync-tok\r\n\r\n",
+        )
+        .await;
+        assert!(
+            clash_get.starts_with("HTTP/1.1 200"),
+            "clash_get: {clash_get}"
+        );
+        let body_idx = clash_get.find("\r\n\r\n").unwrap() + 4;
+        let cv: serde_json::Value = serde_json::from_str(&clash_get[body_idx..]).unwrap();
+        assert_eq!(cv["outbounds"]["dpi-auto"]["partition"], "dpi-auto");
+        assert!(cv["outbounds"]["dpi-auto"]["entries"].is_object());
+
+        let clash_missing = http_roundtrip(
+            addr,
+            "GET /desync?outbound=nonexistent HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer desync-tok\r\n\r\n",
+        )
+        .await;
+        assert!(clash_missing.starts_with("HTTP/1.1 404"));
+
+        let clash_del = http_roundtrip(
+            addr,
+            "DELETE /desync?outbound=dpi-auto HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer desync-tok\r\n\r\n",
+        )
+        .await;
+        assert!(
+            clash_del.starts_with("HTTP/1.1 200"),
+            "clash_del: {clash_del}"
+        );
+        let del_idx = clash_del.find("\r\n\r\n").unwrap() + 4;
+        let dv: serde_json::Value = serde_json::from_str(&clash_del[del_idx..]).unwrap();
+        assert_eq!(dv["outbounds"]["dpi-auto"]["entry_count"], 0);
+
+        let clash_del_direct = http_roundtrip(
+            addr,
+            "DELETE /desync?outbound=direct HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer desync-tok\r\n\r\n",
+        )
+        .await;
+        assert!(clash_del_direct.starts_with("HTTP/1.1 404"));
+
+        let clash_get_all = http_roundtrip(
+            addr,
+            "GET /desync HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer desync-tok\r\n\r\n",
+        )
+        .await;
+        assert!(clash_get_all.starts_with("HTTP/1.1 200"));
+        let all_idx = clash_get_all.find("\r\n\r\n").unwrap() + 4;
+        let av: serde_json::Value = serde_json::from_str(&clash_get_all[all_idx..]).unwrap();
+        assert!(av["outbounds"]["dpi-auto"].is_object());
+        assert!(av["outbounds"]["direct"].is_null());
+
+        let clash_del_all = http_roundtrip(
+            addr,
+            "DELETE /desync HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer desync-tok\r\n\r\n",
+        )
+        .await;
+        assert!(clash_del_all.starts_with("HTTP/1.1 200"));
 
         srv_task.abort();
     }

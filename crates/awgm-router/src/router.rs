@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use ipnet::IpNet;
@@ -13,8 +14,8 @@ use awgm_proto::{Network, TargetAddr};
 use crate::autolist::{AutolistEngine, AutolistRouteCheck, unwrap_v4_mapped};
 use crate::fakeip::FakeIpPool;
 use crate::ruleset::{
-    RuleSetData, matches_suffix_set, normalize_host, normalize_suffix, parse_ip_or_cidr,
-    parse_port_range,
+    RuleSetData, RuleSetMap, matches_suffix_set, normalize_host, normalize_suffix,
+    parse_ip_or_cidr, parse_port_range,
 };
 
 #[derive(Debug, Clone)]
@@ -92,10 +93,100 @@ struct SimplePredicate {
 struct CompiledRule {
     predicate: RulePredicate,
     invert: bool,
+    never_matches: bool,
     action: RouteAction,
     outbound: String,
     summary_type: String,
     summary_payload: String,
+}
+
+struct CompiledSniffRule {
+    inbounds: HashSet<String>,
+    networks: HashSet<String>,
+    invert: bool,
+    timeout: Duration,
+    override_destination: Option<bool>,
+}
+
+impl CompiledSniffRule {
+    fn matches(&self, inbound: &str, network: Network) -> bool {
+        let mut ok = true;
+        if !self.inbounds.is_empty() && !self.inbounds.contains(inbound) {
+            ok = false;
+        }
+        if ok && !self.networks.is_empty() && !self.networks.contains(network.as_str()) {
+            ok = false;
+        }
+        if self.invert { !ok } else { ok }
+    }
+}
+
+const DEFAULT_SNIFF_TIMEOUT: Duration = Duration::from_secs(3);
+const MIN_SNIFF_TIMEOUT: Duration = Duration::from_millis(50);
+const MAX_SNIFF_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Non-matcher metadata/action keys that sing-box configs may attach to route rules
+/// without narrowing which connections match.
+const KNOWN_ROUTE_NON_MATCHER_KEYS: &[&str] = &[
+    "tag",
+    "strategy",
+    "server",
+    "disable_cache",
+    "rewrite_ttl",
+    "client_subnet",
+    "override_address",
+    "override_port",
+    "network_strategy",
+    "network_type",
+    "fallback_network_type",
+    "fallback_delay",
+    "udp_disable_domain_unmapping",
+    "method",
+    "no_drop",
+    "tls_fragment",
+    "tls_fragment_fallback_delay",
+    "tls_record_fragment",
+];
+
+fn unsupported_route_matcher_keys(extra: &HashMap<String, serde_json::Value>) -> Vec<&str> {
+    let mut keys: Vec<&str> = extra
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !KNOWN_ROUTE_NON_MATCHER_KEYS.contains(k))
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+fn parse_sniff_timeout(raw: Option<&str>) -> Duration {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_SNIFF_TIMEOUT;
+    };
+    let parsed = if let Some(v) = s.strip_suffix("ms") {
+        v.trim().parse::<u64>().ok().map(Duration::from_millis)
+    } else if let Some(v) = s.strip_suffix('s') {
+        v.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(Duration::from_secs_f64)
+    } else if let Some(v) = s.strip_suffix('m') {
+        v.trim()
+            .parse::<u64>()
+            .ok()
+            .map(|m| Duration::from_secs(m.saturating_mul(60)))
+    } else {
+        s.parse::<u64>().ok().map(Duration::from_millis)
+    };
+    parsed
+        .unwrap_or(DEFAULT_SNIFF_TIMEOUT)
+        .clamp(MIN_SNIFF_TIMEOUT, MAX_SNIFF_TIMEOUT)
+}
+
+fn is_sniff_action(action: Option<&str>) -> bool {
+    action
+        .map(|s| s.trim().eq_ignore_ascii_case("sniff"))
+        .unwrap_or(false)
 }
 
 fn is_non_terminating_action(action: Option<&str>) -> bool {
@@ -207,6 +298,9 @@ impl SimplePredicate {
 
 impl CompiledRule {
     fn depends_on_sniff(&self, rule_sets: &HashMap<String, RuleSetData>) -> bool {
+        if self.never_matches {
+            return false;
+        }
         match &self.predicate {
             RulePredicate::Simple(sp) => sp.depends_on_sniff(rule_sets),
             RulePredicate::Logical { rules, .. } => {
@@ -242,6 +336,9 @@ impl CompiledRule {
         socket_ip: Option<IpAddr>,
         rule_sets: &HashMap<String, RuleSetData>,
     ) -> bool {
+        if self.never_matches {
+            return false;
+        }
         match &self.predicate {
             RulePredicate::Simple(p) => {
                 if !p.depends_on_sniff(rule_sets) {
@@ -443,16 +540,45 @@ impl CompiledRule {
             .clone()
             .unwrap_or_else(|| default_outbound.to_string());
 
+        let unknown_keys = unsupported_route_matcher_keys(&r.extra);
+        let child_disabled = match &predicate {
+            RulePredicate::Logical { rules, .. } => rules.iter().any(Self::has_disabled_rule),
+            RulePredicate::Simple(_) => false,
+        };
+        let never_matches = if !unknown_keys.is_empty() {
+            log::warn!(
+                "route rule contains unsupported matcher key(s) {:?}; disabling rule to prevent catch-all widening",
+                unknown_keys
+            );
+            true
+        } else if r.invert && child_disabled {
+            log::warn!(
+                "inverted logical route rule contains a disabled sub-rule; disabling parent to prevent catch-all widening"
+            );
+            true
+        } else {
+            false
+        };
+
         let (summary_type, summary_payload) = build_rule_summary(r);
 
         Ok(Some(Self {
             predicate,
             invert: r.invert,
+            never_matches,
             action,
             outbound,
             summary_type,
             summary_payload,
         }))
+    }
+
+    fn has_disabled_rule(&self) -> bool {
+        self.never_matches
+            || match &self.predicate {
+                RulePredicate::Simple(_) => false,
+                RulePredicate::Logical { rules, .. } => rules.iter().any(Self::has_disabled_rule),
+            }
     }
 
     fn matches(
@@ -463,6 +589,9 @@ impl CompiledRule {
         socket_ip: Option<IpAddr>,
         rule_sets: &HashMap<String, RuleSetData>,
     ) -> bool {
+        if self.never_matches {
+            return false;
+        }
         let matched = match &self.predicate {
             RulePredicate::Logical { mode, rules } => match mode {
                 LogicalMode::And => rules
@@ -646,10 +775,12 @@ fn infer_autolist_outbound(cfg: &Config, fallback_outbound: &str) -> String {
 
 pub struct Router {
     rules: Vec<CompiledRule>,
-    rule_sets: Arc<HashMap<String, RuleSetData>>,
+    sniff_rules: Vec<CompiledSniffRule>,
+    rule_sets: RuleSetMap,
     block_outbounds: HashSet<String>,
     final_outbound: String,
     default_mark: Option<u32>,
+    default_interface: Option<String>,
     fakeip: Option<Arc<FakeIpPool>>,
     autolist: RwLock<Arc<AutolistEngine>>,
 }
@@ -672,7 +803,43 @@ impl Router {
         }
 
         let mut rules = Vec::with_capacity(route_cfg.rules.len());
+        let mut sniff_rules = Vec::new();
         for r in &route_cfg.rules {
+            if is_sniff_action(r.action.as_deref()) {
+                let unknown = unsupported_route_matcher_keys(&r.extra);
+                let has_unsupported_known = r
+                    .rule_type
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("logical"))
+                    || !r.rules.is_empty()
+                    || !r.protocol.0.is_empty()
+                    || !r.domain.0.is_empty()
+                    || !r.domain_suffix.0.is_empty()
+                    || !r.domain_keyword.0.is_empty()
+                    || !r.domain_regex.0.is_empty()
+                    || !r.ip_cidr.0.is_empty()
+                    || !r.source_ip_cidr.0.is_empty()
+                    || r.ip_is_private
+                    || r.ip_version.is_some()
+                    || !r.port.0.is_empty()
+                    || !r.port_range.0.is_empty()
+                    || !r.rule_set.0.is_empty();
+                if !unknown.is_empty() || has_unsupported_known {
+                    log::warn!(
+                        "sniff route rule contains unsupported matcher(s) (extra={:?}); skipping rule to avoid catch-all widening",
+                        unknown
+                    );
+                } else {
+                    sniff_rules.push(CompiledSniffRule {
+                        inbounds: r.inbound.0.iter().cloned().collect(),
+                        networks: r.network.0.iter().map(|s| s.to_ascii_lowercase()).collect(),
+                        invert: r.invert,
+                        timeout: parse_sniff_timeout(r.timeout.as_deref()),
+                        override_destination: r.override_destination,
+                    });
+                }
+                continue;
+            }
             if let Some(compiled) = CompiledRule::compile(r, &fallback_outbound, 0)? {
                 rules.push(compiled);
             }
@@ -690,10 +857,17 @@ impl Router {
 
         Ok(Self {
             rules,
-            rule_sets: Arc::new(rule_sets),
+            sniff_rules,
+            rule_sets: Arc::new(RwLock::new(rule_sets)),
             block_outbounds,
             final_outbound: fallback_outbound,
             default_mark: route_cfg.default_mark,
+            default_interface: route_cfg
+                .default_interface
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             fakeip,
             autolist: RwLock::new(autolist),
         })
@@ -719,8 +893,33 @@ impl Router {
         self.default_mark
     }
 
-    pub fn rule_sets(&self) -> Arc<HashMap<String, RuleSetData>> {
+    pub fn default_interface(&self) -> Option<&str> {
+        self.default_interface.as_deref()
+    }
+
+    /// Returns `(timeout, override_destination)` if a top-level `action: "sniff"` route rule
+    /// matches this inbound and network.
+    pub fn sniff_config(
+        &self,
+        inbound: &str,
+        network: Network,
+    ) -> Option<(Duration, Option<bool>)> {
+        self.sniff_rules
+            .iter()
+            .find(|r| r.matches(inbound, network))
+            .map(|r| (r.timeout, r.override_destination))
+    }
+
+    pub fn rule_sets(&self) -> RuleSetMap {
         Arc::clone(&self.rule_sets)
+    }
+
+    /// Hot-swaps a compiled rule-set live (used by background remote `rule_set` fetchers).
+    pub fn update_rule_set(&self, tag: String, data: RuleSetData) {
+        self.rule_sets
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tag, data);
     }
 
     pub fn fakeip(&self) -> Option<&Arc<FakeIpPool>> {
@@ -769,6 +968,7 @@ impl Router {
         };
         let route_ip = if is_fakeip { None } else { socket_ip };
 
+        let rs_guard = self.rule_sets.read().unwrap_or_else(|e| e.into_inner());
         let mut skipped_sniff_rule = false;
         let mut static_decision: Option<RouteDecision> = None;
         for rule in &self.rules {
@@ -777,17 +977,11 @@ impl Router {
                 domain_owned.as_deref(),
                 route_ip,
                 socket_ip,
-                &self.rule_sets,
+                &rs_guard,
             );
-            if rule.matches(
-                ctx,
-                domain_owned.as_deref(),
-                route_ip,
-                socket_ip,
-                &self.rule_sets,
-            ) {
+            if rule.matches(ctx, domain_owned.as_deref(), route_ip, socket_ip, &rs_guard) {
                 let needs_sniff = skipped_sniff_rule
-                    || (could_flip && rule.has_inverted_sniff_predicate(&self.rule_sets));
+                    || (could_flip && rule.has_inverted_sniff_predicate(&rs_guard));
                 if matches!(rule.action, RouteAction::HijackDns | RouteAction::Reject)
                     || self.block_outbounds.contains(&rule.outbound)
                 {
@@ -814,6 +1008,7 @@ impl Router {
                 skipped_sniff_rule = true;
             }
         }
+        drop(rs_guard);
 
         // Dynamic runtime Autolist check (takes effect immediately without restarting the process).
         let fallback_outbound = static_decision
@@ -1496,5 +1691,55 @@ mod tests {
         assert_eq!(peek_dom.outbound, "vpn-alt");
         assert_eq!(peek_dom.rule_name, "Autolist");
         assert_eq!(r_vpn.autolist().snapshot().stats.total_route_hits, 0);
+    }
+
+    #[test]
+    fn sniff_action_rules_and_unknown_matcher_catchall_guard() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+                "outbounds": [
+                    {"type": "direct", "tag": "direct"},
+                    {"type": "block", "tag": "block"}
+                ],
+                "route": {
+                    "default_interface": "eth2.2",
+                    "rules": [
+                        {"inbound": "tproxy-in", "action": "sniff", "timeout": "1500ms", "override_destination": true},
+                        {"action": "sniff", "port": [443], "override_destination": true},
+                        {"source_mac_address": ["aa:bb:cc:dd:ee:ff"], "outbound": "block"},
+                        {"type": "logical", "mode": "or", "invert": true, "rules": [{"source_mac_address": ["aa:bb:cc:dd:ee:ff"]}], "outbound": "block"},
+                        {"type": "logical", "mode": "or", "invert": true, "rules": [{"type": "logical", "mode": "and", "rules": [{"source_mac_address": ["aa:bb:cc:dd:ee:ff"]}, {"port": [443]}]}], "outbound": "block"},
+                        {"domain_suffix": "blocked.test", "outbound": "block"}
+                    ],
+                    "final": "direct"
+                }
+            }"#,
+        )
+        .unwrap();
+        let router = Router::from_config(&cfg, None).unwrap();
+        assert_eq!(router.default_interface(), Some("eth2.2"));
+        assert_eq!(
+            router.sniff_config("tproxy-in", Network::Tcp),
+            Some((Duration::from_millis(1500), Some(true)))
+        );
+        assert_eq!(router.sniff_config("other-in", Network::Tcp), None);
+
+        // Rule with unsupported `source_mac_address` must NOT widen into a catch-all!
+        let normal_ctx = MatchContext {
+            inbound: "tproxy-in".to_string(),
+            network: Network::Tcp,
+            source_ip: Some("192.168.1.50".parse().unwrap()),
+            target: TargetAddr::Domain("allowed.test".to_string(), 443),
+            protocol: None,
+            sniffed_domain: None,
+        };
+        assert_eq!(router.route(&normal_ctx).outbound, "direct");
+
+        // Subsequent supported rule still works normally.
+        let blocked_ctx = MatchContext {
+            target: TargetAddr::Domain("sub.blocked.test".to_string(), 443),
+            ..normal_ctx
+        };
+        assert_eq!(router.route(&blocked_ctx).outbound, "block");
     }
 }

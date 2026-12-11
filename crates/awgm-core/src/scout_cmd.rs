@@ -107,7 +107,7 @@ async fn read_bounded_stdin(cancel: &CancellationToken) -> StdinReadOutcome {
     let handle = tokio::task::spawn_blocking(move || {
         let mut stdin = std::io::stdin().lock();
         let mut buf = ZeroizingVec::with_capacity(8192);
-        let mut chunk = [0u8; 8192];
+        let mut chunk = vec![0u8; 8192];
 
         loop {
             if cancel_bg.is_cancelled() {

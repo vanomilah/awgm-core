@@ -24,8 +24,10 @@ use crate::parser::{
     HostAnchors, SplitMarker, fragment_tls_record, parse_split_markers, parse_tls_client_hello,
     resolve_split_positions,
 };
+#[cfg(target_os = "linux")]
+use crate::sock::LinuxRawTcpSession;
 use crate::sock::{
-    DEFAULT_FALLBACK_TTL, TcpRawContext, TtlGuard, send_oob_byte, send_raw_ip_packet,
+    DEFAULT_FALLBACK_TTL, SynAckObs, TcpRawContext, TtlGuard, send_oob_byte, send_raw_ip_packet,
     set_tcp_nodelay,
 };
 #[cfg(unix)]
@@ -280,6 +282,9 @@ pub struct TcpDesyncConfig {
     /// Fake packet TTL (`1..=255`); `None` keeps socket default TTL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fake_ttl: Option<u8>,
+    /// Infer fake packet TTL dynamically from peer SYN-ACK TTL (`hops - 1`, `autottl`).
+    #[serde(default)]
+    pub autottl: bool,
     /// Number of fake packets sent per placement point (`1..=16`).
     #[serde(default = "default_one")]
     pub repeats: u8,
@@ -336,6 +341,7 @@ impl Default for TcpDesyncConfig {
             tlsrec_markers: Vec::new(),
             segment_order: SegmentOrder::Forward,
             fake_ttl: None,
+            autottl: false,
             repeats: 1,
             fake_placement: FakePlacement::Before,
             fake_sni: DEFAULT_FAKE_SNI.to_string(),
@@ -428,6 +434,8 @@ pub struct TcpDesyncPlan {
     pub transformed_payload: Vec<u8>,
     /// True if raw IP/TCP injection is required to preserve exact segment order or inject fakes.
     pub requires_raw: bool,
+    /// True if fake segments should adopt observed SYN-ACK `autottl` when available.
+    pub autottl: bool,
     pub actions: Vec<TcpPlanAction>,
 }
 
@@ -439,6 +447,7 @@ pub fn plan_tcp_desync(payload: &[u8], cfg: &TcpDesyncConfig) -> Result<TcpDesyn
             mode: cfg.mode,
             transformed_payload: Vec::new(),
             requires_raw: false,
+            autottl: false,
             actions: Vec::new(),
         });
     }
@@ -448,6 +457,7 @@ pub fn plan_tcp_desync(payload: &[u8], cfg: &TcpDesyncConfig) -> Result<TcpDesyn
             mode: TcpDesyncMode::None,
             transformed_payload: payload.to_vec(),
             requires_raw: false,
+            autottl: false,
             actions: vec![TcpPlanAction::RealSegment {
                 seq_offset: 0,
                 data: payload.to_vec(),
@@ -551,6 +561,7 @@ pub fn plan_tcp_desync(payload: &[u8], cfg: &TcpDesyncConfig) -> Result<TcpDesyn
             mode: cfg.mode,
             transformed_payload: working,
             requires_raw: is_out_of_order || cfg.seqovl > 0 || real_ipfrag.is_some(),
+            autottl: cfg.autottl,
             actions,
         });
     }
@@ -655,7 +666,11 @@ pub fn plan_tcp_desync(payload: &[u8], cfg: &TcpDesyncConfig) -> Result<TcpDesyn
         }
         TcpDesyncMode::Oob | TcpDesyncMode::DisOob => {
             let mut oob_fooling = cfg.fooling.clone();
-            if needs_raw && cfg.fake_ttl.is_none() && !oob_fooling.has_drop_fooling() {
+            if needs_raw
+                && !cfg.autottl
+                && cfg.fake_ttl.is_none()
+                && !oob_fooling.has_drop_fooling()
+            {
                 // Raw OOB/DisOob MUST NOT collide with RealSegment { seq_offset: 0 }.
                 oob_fooling.badseq = true;
                 if oob_fooling.seq_offset == Some(0) {
@@ -718,7 +733,7 @@ pub fn plan_tcp_desync(payload: &[u8], cfg: &TcpDesyncConfig) -> Result<TcpDesyn
             // `tlsrec_first` fragmented `working` into multiple TLS records.
             let fake_payload = build_fake_payload_for_mode(payload, cfg)?;
             let mut fake_fooling = cfg.fooling.clone();
-            if cfg.fake_ttl.is_none() && !fake_fooling.has_drop_fooling() {
+            if !cfg.autottl && cfg.fake_ttl.is_none() && !fake_fooling.has_drop_fooling() {
                 // Guarantee a fake packet never silently corrupts the real server stream.
                 fake_fooling.badseq = true;
                 if fake_fooling.seq_offset == Some(0) {
@@ -827,6 +842,7 @@ pub fn plan_tcp_desync(payload: &[u8], cfg: &TcpDesyncConfig) -> Result<TcpDesyn
         mode: cfg.mode,
         transformed_payload: working,
         requires_raw: needs_raw,
+        autottl: cfg.autottl,
         actions,
     })
 }
@@ -1442,4 +1458,288 @@ pub fn execute_tcp_raw_plan<S: RawPacketSink>(
         }
     }
     Ok(packets_sent)
+}
+
+/// Maximum flight size queued into kernel `TCP_SEND_QUEUE` while `TCP_REPAIR` is active
+/// (matching `DESYNC_MAX_QUEUED_FLIGHT` in `hoaxisr/firc`).
+pub const MAX_QUEUED_RAW_FLIGHT: usize = 65_536;
+
+/// Returns `true` when `plan` must transmit its `RealSegment`s over raw IP sockets while holding
+/// `TCP_REPAIR` (out-of-order segments, `seqovl`, IP fragmentation, interleaved fakes after real
+/// segments, or raw-fooled OOB). Otherwise only leading `FakeSegment`s need raw injection and the
+/// real segments can be written directly over the kernel TCP stream.
+pub fn plan_needs_raw_real_segments(plan: &TcpDesyncPlan) -> bool {
+    let mut saw_real = false;
+    let mut expected_off = 0usize;
+    for action in &plan.actions {
+        match action {
+            TcpPlanAction::RealSegment {
+                seq_offset,
+                data,
+                seqovl_prefix_len,
+                ipfrag_size,
+                ..
+            } => {
+                saw_real = true;
+                if *seq_offset != expected_off
+                    || *seqovl_prefix_len > 0
+                    || ipfrag_size.is_some_and(|n| n > 0)
+                {
+                    return true;
+                }
+                expected_off = expected_off.saturating_add(data.len());
+            }
+            TcpPlanAction::FakeSegment { .. } => {
+                if saw_real {
+                    return true;
+                }
+            }
+            TcpPlanAction::OobByte { fooling, .. } => {
+                saw_real = true;
+                if fooling.has_any() || plan.mode == TcpDesyncMode::DisOob {
+                    return true;
+                }
+            }
+            TcpPlanAction::Delay(_) => {}
+        }
+    }
+    expected_off != plan.transformed_payload.len()
+}
+
+/// Returns a plan with observed SYN-ACK `autottl` substituted into `FakeSegment` and `OobByte`
+/// TTL overrides when `plan.autottl` is enabled and `obs` carries a positive `fake_ttl`.
+pub fn apply_observed_ttl<'a>(
+    plan: &'a TcpDesyncPlan,
+    obs: Option<&SynAckObs>,
+) -> std::borrow::Cow<'a, TcpDesyncPlan> {
+    let Some(ft) = obs.map(|o| o.fake_ttl).filter(|&t| t > 0) else {
+        return std::borrow::Cow::Borrowed(plan);
+    };
+    if !plan.autottl {
+        return std::borrow::Cow::Borrowed(plan);
+    }
+    let mut cloned = plan.clone();
+    for action in &mut cloned.actions {
+        match action {
+            TcpPlanAction::FakeSegment { ttl, .. } => {
+                *ttl = Some(ft);
+            }
+            TcpPlanAction::OobByte { ttl_override, .. } => {
+                *ttl_override = Some(ft);
+            }
+            TcpPlanAction::RealSegment { .. } | TcpPlanAction::Delay(_) => {}
+        }
+    }
+    std::borrow::Cow::Owned(cloned)
+}
+
+#[cfg(unix)]
+async fn write_all_with_deadline(
+    stream: &mut tokio::net::TcpStream,
+    data: &[u8],
+    deadline: std::time::Instant,
+) -> Result<usize> {
+    use tokio::io::AsyncWriteExt;
+
+    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+    if rem.is_zero() {
+        return Err(DesyncError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "TCP desync stream write timed out",
+        )));
+    }
+    match tokio::time::timeout(rem, stream.write_all(data)).await {
+        Ok(Ok(())) => Ok(data.len()),
+        Ok(Err(e)) => Err(DesyncError::Io(e)),
+        Err(_) => Err(DesyncError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "TCP desync stream write timed out",
+        ))),
+    }
+}
+
+#[cfg(unix)]
+async fn execute_stream_with_deadline(
+    stream: &mut tokio::net::TcpStream,
+    plan: &TcpDesyncPlan,
+    deadline: std::time::Instant,
+) -> Result<usize> {
+    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+    if rem.is_zero() {
+        return Err(DesyncError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "TCP desync stream plan timed out",
+        )));
+    }
+    match tokio::time::timeout(rem, execute_tcp_stream_plan_tokio(stream, plan)).await {
+        Ok(res) => res,
+        Err(_) => Err(DesyncError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "TCP desync stream plan timed out",
+        ))),
+    }
+}
+
+/// Async Linux `TCP_REPAIR` + `SOCK_RAW`/`IP_HDRINCL` executor for raw TCP desync plans
+/// (`disorder`, `fake`, `fake_split`, `fake_disorder`, `hostfakesplit`, `disoob`, `zapret-1..481`).
+#[cfg(unix)]
+pub async fn execute_tcp_raw_plan_tokio(
+    stream: &mut tokio::net::TcpStream,
+    plan: &TcpDesyncPlan,
+    obs: Option<&SynAckObs>,
+    send_timeout: Duration,
+) -> Result<usize> {
+    let send_deadline = std::time::Instant::now()
+        .checked_add(send_timeout)
+        .unwrap_or_else(|| std::time::Instant::now() + Duration::from_secs(3600));
+    if !plan.requires_raw {
+        let eff_plan = apply_observed_ttl(plan, obs);
+        return execute_stream_with_deadline(stream, &eff_plan, send_deadline).await;
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (stream, obs, send_deadline);
+        return Err(DesyncError::Unsupported(format!(
+            "TCP desync mode {:?} requires Linux raw packet injection",
+            plan.mode
+        )));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsFd;
+        use std::time::Instant;
+
+        let eff_plan = apply_observed_ttl(plan, obs);
+        let send_real_raw = plan_needs_raw_real_segments(&eff_plan);
+        if send_real_raw && eff_plan.transformed_payload.len() > MAX_QUEUED_RAW_FLIGHT {
+            // Flight exceeds safe TCP_REPAIR queue bound: fall back cleanly to normal stream write
+            // without injecting duplicate raw segments.
+            return write_all_with_deadline(stream, &eff_plan.transformed_payload, send_deadline)
+                .await;
+        }
+
+        let mut session = LinuxRawTcpSession::open(stream.as_fd(), send_real_raw, obs)?;
+        if session.carried_data() {
+            drop(session);
+            return write_all_with_deadline(stream, &eff_plan.transformed_payload, send_deadline)
+                .await;
+        }
+
+        if send_real_raw {
+            // Materialize raw wire operations BEFORE mutating kernel TCP_SEND_QUEUE via queue_sent
+            // so pure failures (e.g. peer did not negotiate TCP timestamps for a `ts` preset) never
+            // leave unsplit bytes queued in TCP_SEND_QUEUE on exit from TCP_REPAIR.
+            let ops = materialize_tcp_raw_ops(&eff_plan, session.raw_ctx())?;
+            session.queue_sent(&eff_plan.transformed_payload)?;
+            for op in ops {
+                match op {
+                    RawWireOp::Packet { bytes, dst } => {
+                        let rem = send_deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return Err(DesyncError::Io(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "raw TCP desync send timed out",
+                            )));
+                        }
+                        session.send_raw_packet_async(&bytes, dst, rem).await?;
+                    }
+                    RawWireOp::Delay(d) => {
+                        if !d.is_zero() {
+                            let rem = send_deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() || d > rem {
+                                return Err(DesyncError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "raw TCP desync send timed out",
+                                )));
+                            }
+                            tokio::time::sleep(d).await;
+                        }
+                    }
+                }
+            }
+            session.leave_repair()?;
+            drop(session);
+            return Ok(eff_plan.transformed_payload.len());
+        }
+
+        // Fake-only raw mode (e.g. `fake` or forward `fake_split` without seqovl/ipfrag):
+        // emit leading fakes via raw IP socket, then transmit real segments over kernel TCP stream.
+        let first_real_idx = eff_plan
+            .actions
+            .iter()
+            .position(|a| {
+                matches!(
+                    a,
+                    TcpPlanAction::RealSegment { .. } | TcpPlanAction::OobByte { .. }
+                )
+            })
+            .unwrap_or(eff_plan.actions.len());
+
+        let fake_prefix_plan = TcpDesyncPlan {
+            mode: eff_plan.mode,
+            transformed_payload: Vec::new(),
+            requires_raw: true,
+            autottl: false,
+            actions: eff_plan.actions[..first_real_idx].to_vec(),
+        };
+        let fake_ops = materialize_tcp_raw_ops(&fake_prefix_plan, session.raw_ctx())?;
+        for op in fake_ops {
+            match op {
+                RawWireOp::Packet { bytes, dst } => {
+                    let rem = send_deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(DesyncError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "raw TCP fake send timed out",
+                        )));
+                    }
+                    session.send_raw_packet_async(&bytes, dst, rem).await?;
+                }
+                RawWireOp::Delay(d) => {
+                    if !d.is_zero() {
+                        let rem = send_deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() || d > rem {
+                            return Err(DesyncError::Io(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "raw TCP fake send timed out",
+                            )));
+                        }
+                        tokio::time::sleep(d).await;
+                    }
+                }
+            }
+        }
+        drop(session);
+
+        let real_suffix_plan = TcpDesyncPlan {
+            mode: eff_plan.mode,
+            transformed_payload: eff_plan.transformed_payload.clone(),
+            requires_raw: false,
+            autottl: false,
+            actions: eff_plan.actions[first_real_idx..].to_vec(),
+        };
+        execute_stream_with_deadline(stream, &real_suffix_plan, send_deadline).await
+    }
+}
+
+/// Unified async TCP desync executor dispatching to the stream executor for socket-safe plans
+/// and the Linux `TCP_REPAIR` + `SOCK_RAW` executor for raw plans.
+#[cfg(unix)]
+pub async fn execute_tcp_plan_tokio(
+    stream: &mut tokio::net::TcpStream,
+    plan: &TcpDesyncPlan,
+    obs: Option<&SynAckObs>,
+    send_timeout: Duration,
+) -> Result<usize> {
+    if plan.requires_raw {
+        execute_tcp_raw_plan_tokio(stream, plan, obs, send_timeout).await
+    } else {
+        let send_deadline = std::time::Instant::now()
+            .checked_add(send_timeout)
+            .unwrap_or_else(|| std::time::Instant::now() + Duration::from_secs(3600));
+        let eff_plan = apply_observed_ttl(plan, obs);
+        execute_stream_with_deadline(stream, &eff_plan, send_deadline).await
+    }
 }

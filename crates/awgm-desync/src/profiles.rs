@@ -239,6 +239,13 @@ pub fn preset_by_name(name: &str) -> Result<DesyncProfile> {
         return golden_quic_profile(id);
     }
 
+    if let Some(rest) = lower.strip_prefix("zapret-")
+        && let Ok(num) = rest.parse::<u16>()
+        && let Some(profile) = golden_zapret_profile(num)
+    {
+        return Ok(profile);
+    }
+
     match lower.as_str() {
         "none" | "passthrough" => Ok(preset_tcp_none()),
         "split" => Ok(preset_tcp_split()),
@@ -257,14 +264,6 @@ pub fn preset_by_name(name: &str) -> Result<DesyncProfile> {
         "gt2" => Ok(preset_gt2()),
         "gt3" => Ok(preset_gt3()),
         "gt4" => Ok(preset_gt4()),
-        "zapret-1" => Ok(preset_zapret_1()),
-        "zapret-2" => Ok(preset_zapret_2()),
-        "zapret-12" => Ok(preset_zapret_12()),
-        "zapret-15" => Ok(preset_zapret_15()),
-        "zapret-21" => Ok(preset_zapret_21()),
-        "zapret-22" => Ok(preset_zapret_22()),
-        "zapret-23" => Ok(preset_zapret_23()),
-        "zapret-33" => Ok(preset_zapret_33()),
         "zapret-48" => Ok(preset_zapret_48()),
         "zapret-57" => Ok(preset_zapret_57()),
         "zapret-63" => Ok(preset_zapret_63()),
@@ -370,6 +369,9 @@ pub fn apply_tcp_strategy_spec(mut cfg: TcpDesyncConfig, spec: &str) -> Result<T
                     .parse()
                     .map_err(|_| DesyncError::InvalidProfile(format!("invalid ttl '{v}'")))?;
                 cfg.fake_ttl = if ttl == 0 { None } else { Some(ttl) };
+            }
+            "autottl" => {
+                cfg.autottl = parse_bool_flag(v)?;
             }
             "repeats" => {
                 cfg.repeats = v
@@ -1197,11 +1199,12 @@ fn preset_zapret_57() -> DesyncProfile {
 fn preset_zapret_63() -> DesyncProfile {
     DesyncProfile::tcp(
         "zapret-63",
-        "Zapret2 Silver F6: fake(ttl=5) + multisplit(sniext+1)",
+        "Zapret2 Silver F6: fake(autottl, ttl=5) + multisplit(sniext+1)",
         TcpDesyncConfig {
             mode: TcpDesyncMode::FakeSplit,
             split_markers: markers("sniext+1"),
             fake_ttl: Some(5),
+            autottl: true,
             ..TcpDesyncConfig::default()
         },
     )
@@ -1286,4 +1289,353 @@ fn preset_zapret_481() -> DesyncProfile {
             ..TcpDesyncConfig::default()
         },
     )
+}
+
+/// Resolves all 45 Zapret2 Golden profiles (`zapret-1`..`zapret-45`) matching `hoaxisr/firc`
+/// `desync_zapret.c` Families 1..5 so both Quick and Golden scans resolve every profile natively.
+fn golden_zapret_profile(num: u16) -> Option<DesyncProfile> {
+    const DEEP_POS: &str = "1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1";
+    let mk_fake_split = |n: u16,
+                         desc: &str,
+                         pos: &str,
+                         sni: Option<&str>,
+                         ts: bool,
+                         seq: Option<i32>,
+                         placement: FakePlacement| {
+        let mut cfg = TcpDesyncConfig {
+            mode: TcpDesyncMode::FakeSplit,
+            split_markers: markers(pos),
+            fake_placement: placement,
+            fooling: TcpFooling {
+                ts_offset: ts.then_some(-1000),
+                seq_offset: seq,
+                ..TcpFooling::default()
+            },
+            ..TcpDesyncConfig::default()
+        };
+        if let Some(host) = sni {
+            cfg.fake_sni = host.into();
+        }
+        DesyncProfile::tcp(format!("zapret-{n}"), desc, cfg)
+    };
+    let mk_hostfake = |n: u16, desc: &str, host: &str, pos: &str, use_md5: bool| {
+        DesyncProfile::tcp(
+            format!("zapret-{n}"),
+            desc,
+            TcpDesyncConfig {
+                mode: TcpDesyncMode::HostFakeSplit,
+                split_markers: markers(pos),
+                fake_sni: host.into(),
+                fooling: TcpFooling {
+                    ts_offset: (!use_md5).then_some(-1000),
+                    md5: use_md5,
+                    ..TcpFooling::default()
+                },
+                ..TcpDesyncConfig::default()
+            },
+        )
+    };
+
+    match num {
+        1 => Some(preset_zapret_1()),
+        2 => Some(preset_zapret_2()),
+        3 => Some(mk_fake_split(
+            3,
+            "Zapret2 Golden F1: fake(ts=-1000) + multisplit(deep)",
+            DEEP_POS,
+            None,
+            true,
+            None,
+            FakePlacement::Before,
+        )),
+        4 => Some(mk_fake_split(
+            4,
+            "Zapret2 Golden F1: fake(dl.google.com, ts=-1000) + multisplit(1,midsld)",
+            "1,midsld",
+            Some("dl.google.com"),
+            true,
+            None,
+            FakePlacement::Before,
+        )),
+        5 => Some(mk_fake_split(
+            5,
+            "Zapret2 Golden F1: fake(dl.google.com, ts=-1000) + multisplit(deep)",
+            DEEP_POS,
+            Some("dl.google.com"),
+            true,
+            None,
+            FakePlacement::Before,
+        )),
+        6 => Some(mk_fake_split(
+            6,
+            "Zapret2 Golden F1: fake(dl.google.com, seq=+1M) + multisplit(1,midsld)",
+            "1,midsld",
+            Some("dl.google.com"),
+            false,
+            Some(1_000_000),
+            FakePlacement::Before,
+        )),
+        7 => Some(mk_fake_split(
+            7,
+            "Zapret2 Golden F1: fake(open.spotify.com, ts=-1000) + multisplit(1,midsld)",
+            "1,midsld",
+            Some("open.spotify.com"),
+            true,
+            None,
+            FakePlacement::Before,
+        )),
+        8 => Some(mk_fake_split(
+            8,
+            "Zapret2 Golden F1: fake(open.spotify.com, ts=-1000) + multisplit(deep)",
+            DEEP_POS,
+            Some("open.spotify.com"),
+            true,
+            None,
+            FakePlacement::Before,
+        )),
+        9 => Some(mk_fake_split(
+            9,
+            "Zapret2 Golden F1: fake(open.spotify.com, seq=+1M) + multisplit(1,midsld)",
+            "1,midsld",
+            Some("open.spotify.com"),
+            false,
+            Some(1_000_000),
+            FakePlacement::Before,
+        )),
+        10 => Some(mk_fake_split(
+            10,
+            "Zapret2 Golden F1: fake(open.spotify.com, seq=+1M) + multisplit(deep)",
+            DEEP_POS,
+            Some("open.spotify.com"),
+            false,
+            Some(1_000_000),
+            FakePlacement::Before,
+        )),
+        11 => Some(mk_fake_split(
+            11,
+            "Zapret2 Golden F1: fake(dl.google.com, seq=+1M) + multisplit(deep)",
+            DEEP_POS,
+            Some("dl.google.com"),
+            false,
+            Some(1_000_000),
+            FakePlacement::Before,
+        )),
+        12 => Some(preset_zapret_12()),
+        13 => Some(mk_fake_split(
+            13,
+            "Zapret2 Golden F1: fake(seq=+1M, ts=-1000) + multisplit(deep)",
+            DEEP_POS,
+            None,
+            true,
+            Some(1_000_000),
+            FakePlacement::Before,
+        )),
+        14 => Some(mk_fake_split(
+            14,
+            "Zapret2 Golden F2: multisplit(fake, ts=-1000) + multisplit(1,midsld)",
+            "1,midsld",
+            None,
+            true,
+            None,
+            FakePlacement::BeforeBetween,
+        )),
+        15 => Some(preset_zapret_15()),
+        16 => Some(mk_fake_split(
+            16,
+            "Zapret2 Golden F2: multisplit(fake, ts=-1000) + multisplit(deep)",
+            DEEP_POS,
+            None,
+            true,
+            None,
+            FakePlacement::BeforeBetween,
+        )),
+        17 => Some(mk_fake_split(
+            17,
+            "Zapret2 Golden F2: multisplit(fake dl.google.com, ts=-1000) + multisplit(deep)",
+            DEEP_POS,
+            Some("dl.google.com"),
+            true,
+            None,
+            FakePlacement::BeforeBetween,
+        )),
+        18 => Some(mk_fake_split(
+            18,
+            "Zapret2 Golden F2: multisplit(fake open.spotify.com, ts=-1000) + multisplit(1,midsld)",
+            "1,midsld",
+            Some("open.spotify.com"),
+            true,
+            None,
+            FakePlacement::BeforeBetween,
+        )),
+        19 => Some(mk_fake_split(
+            19,
+            "Zapret2 Golden F2: multisplit(fake open.spotify.com, ts=-1000) + multisplit(deep)",
+            DEEP_POS,
+            Some("open.spotify.com"),
+            true,
+            None,
+            FakePlacement::BeforeBetween,
+        )),
+        20 => Some(mk_fake_split(
+            20,
+            "Zapret2 Golden F2: multisplit(fake dl.google.com, ts=-1000) + multisplit(1,midsld)",
+            "1,midsld",
+            Some("dl.google.com"),
+            true,
+            None,
+            FakePlacement::BeforeBetween,
+        )),
+        21 => Some(preset_zapret_21()),
+        22 => Some(preset_zapret_22()),
+        23 => Some(preset_zapret_23()),
+        24 => Some(mk_hostfake(
+            24,
+            "Zapret2 Golden F4: hostfakesplit(4pda.to, ts=-1000)",
+            "4pda.to",
+            "midsld",
+            false,
+        )),
+        25 => Some(mk_hostfake(
+            25,
+            "Zapret2 Golden F4: hostfakesplit(vk.com, ts=-1000)",
+            "vk.com",
+            "midsld",
+            false,
+        )),
+        26 => Some(mk_hostfake(
+            26,
+            "Zapret2 Golden F4: hostfakesplit(vk.com, tcp_md5)",
+            "vk.com",
+            "midsld",
+            true,
+        )),
+        27 => Some(mk_hostfake(
+            27,
+            "Zapret2 Golden F4: hostfakesplit(w3.org, tcp_md5)",
+            "w3.org",
+            "midsld",
+            true,
+        )),
+        28 => Some(mk_hostfake(
+            28,
+            "Zapret2 Golden F4: hostfakesplit(icloud.com, ts=-1000)",
+            "icloud.com",
+            "midsld",
+            false,
+        )),
+        29 => Some(mk_hostfake(
+            29,
+            "Zapret2 Golden F4: hostfakesplit(yandex.ru, ts=-1000)",
+            "yandex.ru",
+            "midsld",
+            false,
+        )),
+        30 => Some(mk_hostfake(
+            30,
+            "Zapret2 Golden F4: hostfakesplit(yandex.ru, tcp_md5)",
+            "yandex.ru",
+            "midsld",
+            true,
+        )),
+        31 => Some(mk_hostfake(
+            31,
+            "Zapret2 Golden F4: hostfakesplit(w3.org, ts=-1000)",
+            "w3.org",
+            "midsld",
+            false,
+        )),
+        32 => Some(mk_hostfake(
+            32,
+            "Zapret2 Golden F4: hostfakesplit(icloud.com, tcp_md5)",
+            "icloud.com",
+            "midsld",
+            true,
+        )),
+        33 => Some(preset_zapret_33()),
+        34 => Some(mk_hostfake(
+            34,
+            "Zapret2 Golden F5: fake(reasm, google.com, ts=-1000) + multisplit(deep)",
+            "google.com",
+            DEEP_POS,
+            false,
+        )),
+        35 => Some(mk_hostfake(
+            35,
+            "Zapret2 Golden F5: fake(reasm, 4pda.to, ts=-1000) + multisplit(1,midsld)",
+            "4pda.to",
+            "1,midsld",
+            false,
+        )),
+        36 => Some(mk_hostfake(
+            36,
+            "Zapret2 Golden F5: fake(reasm, 4pda.to, ts=-1000) + multisplit(deep)",
+            "4pda.to",
+            DEEP_POS,
+            false,
+        )),
+        37 => Some(mk_hostfake(
+            37,
+            "Zapret2 Golden F5: fake(reasm, vk.com, ts=-1000) + multisplit(1,midsld)",
+            "vk.com",
+            "1,midsld",
+            false,
+        )),
+        38 => Some(mk_hostfake(
+            38,
+            "Zapret2 Golden F5: fake(reasm, vk.com, ts=-1000) + multisplit(deep)",
+            "vk.com",
+            DEEP_POS,
+            false,
+        )),
+        39 => Some(mk_hostfake(
+            39,
+            "Zapret2 Golden F5: fake(reasm, w3.org, ts=-1000) + multisplit(1,midsld)",
+            "w3.org",
+            "1,midsld",
+            false,
+        )),
+        40 => Some(mk_hostfake(
+            40,
+            "Zapret2 Golden F5: fake(reasm, w3.org, ts=-1000) + multisplit(deep)",
+            "w3.org",
+            DEEP_POS,
+            false,
+        )),
+        41 => Some(mk_hostfake(
+            41,
+            "Zapret2 Golden F5: fake(reasm, yandex.ru, ts=-1000) + multisplit(deep)",
+            "yandex.ru",
+            DEEP_POS,
+            false,
+        )),
+        42 => Some(mk_hostfake(
+            42,
+            "Zapret2 Golden F5: fake(reasm, www.microsoft.com, ts=-1000) + multisplit(1,midsld)",
+            "www.microsoft.com",
+            "1,midsld",
+            false,
+        )),
+        43 => Some(mk_hostfake(
+            43,
+            "Zapret2 Golden F5: fake(reasm, yandex.ru, ts=-1000) + multisplit(1,midsld)",
+            "yandex.ru",
+            "1,midsld",
+            false,
+        )),
+        44 => Some(mk_hostfake(
+            44,
+            "Zapret2 Golden F5: fake(reasm, icloud.com, ts=-1000) + multisplit(deep)",
+            "icloud.com",
+            DEEP_POS,
+            false,
+        )),
+        45 => Some(mk_hostfake(
+            45,
+            "Zapret2 Golden F5: fake(reasm, www.microsoft.com, ts=-1000) + multisplit(deep)",
+            "www.microsoft.com",
+            DEEP_POS,
+            false,
+        )),
+        _ => None,
+    }
 }

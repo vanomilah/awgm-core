@@ -15,6 +15,7 @@ use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
 use crate::direct::{DialOptions, dial_tcp_stream};
 use crate::multiplex::{MuxOptions, MuxPool, sing_mux_target};
+use crate::replay::ReplayReader;
 use crate::transport::{StreamSecurity, StreamTransport};
 use crate::vmess::VmessXudpStream;
 
@@ -255,7 +256,7 @@ impl Outbound for VlessOutbound {
             // C3: split stream into independent read/write halves so concurrent send_to & recv_from never deadlock.
             let (reader, writer) = tokio::io::split(stream);
             Ok(Box::new(VlessUdpStream {
-                reader: Mutex::new(reader),
+                reader: Mutex::new(ReplayReader::new(reader)),
                 writer: Mutex::new(writer),
                 default_target: target.clone(),
             }) as Box<dyn PacketStream>)
@@ -319,8 +320,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for VlessPlainStream<S> {
             return Pin::new(&mut this.inner).poll_read(cx, buf);
         }
 
+        let mut tmp = vec![0u8; 4096];
         loop {
-            let mut tmp = [0u8; 4096];
             let mut rbuf = ReadBuf::new(&mut tmp);
             match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
                 Poll::Pending => return Poll::Pending,
@@ -452,7 +453,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessPlainStream<S> {
 }
 
 struct VlessUdpStream {
-    reader: Mutex<ReadHalf<ProxyStream>>,
+    reader: Mutex<ReplayReader<ReadHalf<ProxyStream>>>,
     writer: Mutex<WriteHalf<ProxyStream>>,
     default_target: TargetAddr,
 }
@@ -485,11 +486,13 @@ impl PacketStream for VlessUdpStream {
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
             let mut r = self.reader.lock().await;
+            r.begin();
             let mut len_b = [0u8; 2];
             r.read_exact(&mut len_b).await?;
             let len = u16::from_be_bytes(len_b) as usize;
             let mut pkt = vec![0u8; len];
             r.read_exact(&mut pkt).await?;
+            r.commit();
             let n = len.min(buf.len());
             buf[..n].copy_from_slice(&pkt[..n]);
             Ok((n, self.default_target.clone()))

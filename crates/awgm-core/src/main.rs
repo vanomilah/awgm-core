@@ -1,6 +1,8 @@
+mod autolist_cmd;
 #[cfg(feature = "desync")]
 mod desync_cmd;
 mod firc_worker;
+mod ipset_nl;
 mod netlink;
 #[cfg(feature = "scout")]
 mod scout_cmd;
@@ -99,7 +101,9 @@ fn print_usage() {
          \tawgm-core firc-worker --control [tunvless options]  (or invoke via 'tunvless' symlink)\n\
          \tawgm-core servers [check] -c <servers.json>\n\
          \tawgm-core scout [--version|--selftest] < config.json  (or invoke via 'awgm-warpscout' symlink)\n\
-         \tawgm-core desync <profiles|check|probe> [options]\n"
+         \tawgm-core desync <profiles|check|probe> [options]\n\
+         \tawgm-core autolist <serve|probe|check> [options]\n\
+         \tawgm-core ipset <probe|list|replace|del|flush|destroy> [options]\n"
     );
 }
 
@@ -496,6 +500,12 @@ fn cmd_version(args: &[String]) {
             "srs",
             "firc-events",
             "firc-control",
+            "multi-url-probe",
+            "finiteproto-client",
+            "wg-parallel-crypto",
+            "autolist-daemon",
+            "autolist-probe",
+            "ipset-netlink",
         ];
         if cfg!(feature = "servers") {
             features.push("native-servers");
@@ -519,6 +529,7 @@ fn cmd_version(args: &[String]) {
             "naive",
             "mieru",
             "trusttunnel",
+            "finiteproto",
             "wireguard",
             "awg",
             "masque",
@@ -965,6 +976,11 @@ async fn cmd_run(cfg: Config) -> Result<()> {
 
     // Start background health probes for urltest/fallback groups after DNS resolver is wired
     bg_tasks.extend(outbounds.start_background_tasks());
+    bg_tasks.extend(spawn_remote_ruleset_updaters(
+        &cfg,
+        Arc::clone(&outbounds),
+        Arc::clone(&router),
+    ));
 
     // Start Clash REST API if configured
     if let Some(exp) = &cfg.experimental
@@ -1055,6 +1071,7 @@ async fn cmd_run(cfg: Config) -> Result<()> {
 
     wait_for_shutdown_signal().await;
     log::info!("shutdown signal received, stopping awgm-core...");
+    outbounds.flush_desync_caches();
     for h in inbound_handles {
         h.abort();
     }
@@ -1062,6 +1079,152 @@ async fn cmd_run(cfg: Config) -> Result<()> {
         h.abort();
     }
     Ok(())
+}
+
+fn parse_ruleset_update_interval(raw: Option<&str>) -> std::time::Duration {
+    use std::time::Duration;
+    const DEFAULT_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_INTERVAL;
+    };
+    let parsed = if let Some(v) = s.strip_suffix('d') {
+        v.trim()
+            .parse::<u64>()
+            .ok()
+            .map(|d| Duration::from_secs(d.saturating_mul(86_400)))
+    } else if let Some(v) = s.strip_suffix('h') {
+        v.trim()
+            .parse::<u64>()
+            .ok()
+            .map(|h| Duration::from_secs(h.saturating_mul(3600)))
+    } else if let Some(v) = s.strip_suffix('m') {
+        v.trim()
+            .parse::<u64>()
+            .ok()
+            .map(|m| Duration::from_secs(m.saturating_mul(60)))
+    } else if let Some(v) = s.strip_suffix('s') {
+        v.trim().parse::<u64>().ok().map(Duration::from_secs)
+    } else {
+        s.parse::<u64>().ok().map(Duration::from_secs)
+    };
+    parsed
+        .unwrap_or(DEFAULT_INTERVAL)
+        .clamp(Duration::from_secs(300), Duration::from_secs(7 * 86_400))
+}
+
+fn spawn_remote_ruleset_updaters(
+    cfg: &Config,
+    outbounds: Arc<OutboundRegistry>,
+    router: Arc<Router>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    use std::time::Duration;
+    let Some(route) = &cfg.route else {
+        return Vec::new();
+    };
+    let mut handles = Vec::new();
+    for rs in &route.rule_set {
+        if !rs.source_type.eq_ignore_ascii_case("remote") {
+            continue;
+        }
+        let Some(url) = rs
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let tag = rs.tag.clone();
+        let format = rs.format.clone();
+        let cache_path = rs
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let detour_tag = rs
+            .download_detour
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let interval = parse_ruleset_update_interval(rs.update_interval.as_deref());
+        let had_cache = cache_path
+            .as_deref()
+            .is_some_and(|p| std::path::Path::new(p).exists());
+        let outbounds_c = Arc::clone(&outbounds);
+        let router_c = Arc::clone(&router);
+        handles.push(tokio::spawn(async move {
+            let initial_delay = if had_cache {
+                Duration::from_secs(15)
+            } else {
+                Duration::from_secs(1)
+            };
+            tokio::time::sleep(initial_delay).await;
+            loop {
+                let ob = detour_tag
+                    .as_deref()
+                    .and_then(|t| outbounds_c.get(t))
+                    .or_else(|| outbounds_c.get("direct"))
+                    .or_else(|| outbounds_c.get(router_c.final_outbound()));
+                let Some(ob) = ob else {
+                    log::warn!(
+                        "remote rule_set '{tag}': no outbound available for download; retrying later"
+                    );
+                    tokio::time::sleep(Duration::from_secs(300)).await;
+                    continue;
+                };
+                match awgm_outbound::fetch_http_bytes_via_outbound(
+                    ob,
+                    &url,
+                    16 * 1024 * 1024,
+                    Duration::from_secs(20),
+                )
+                .await
+                {
+                    Ok(bytes) => {
+                        match awgm_router::ruleset::RuleSetData::from_bytes(
+                            &bytes,
+                            &format,
+                            cache_path.as_deref(),
+                            &tag,
+                        ) {
+                            Ok(parsed) => {
+                                if let Some(ref p) = cache_path {
+                                    let path = std::path::Path::new(p);
+                                    if let Some(parent) = path.parent()
+                                        && !parent.as_os_str().is_empty()
+                                    {
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                    let tmp = format!("{p}.tmp");
+                                    if std::fs::write(&tmp, &bytes).is_ok() {
+                                        let _ = std::fs::rename(&tmp, path);
+                                    }
+                                }
+                                router_c.update_rule_set(tag.clone(), parsed);
+                                log::info!(
+                                    "remote rule_set '{tag}' updated ({} bytes from {url})",
+                                    bytes.len()
+                                );
+                                tokio::time::sleep(interval).await;
+                            }
+                            Err(e) => {
+                                log::warn!("remote rule_set '{tag}' parse failed: {e:#}");
+                                tokio::time::sleep(Duration::from_secs(300)).await;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("remote rule_set '{tag}' download from {url} failed: {e:#}");
+                        tokio::time::sleep(Duration::from_secs(300)).await;
+                    }
+                }
+            }
+        }));
+    }
+    handles
 }
 
 async fn wait_for_shutdown_signal() {
@@ -1148,6 +1311,14 @@ fn main() -> Result<()> {
     }
 
     match args[0].as_str() {
+        "autolist" => {
+            init_logger("info", false);
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(autolist_cmd::run_autolist_cmd(&args[1..], VERSION))
+        }
+        "ipset" => ipset_nl::cmd_ipset_sync(&args[1..]),
         "firc-worker" => {
             init_logger("warn", false);
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1178,6 +1349,57 @@ fn main() -> Result<()> {
                     Some(Arc::downgrade(&ob_lookup)),
                 )?);
                 outbounds.set_domain_resolver(srv as Arc<dyn DomainResolver>);
+            }
+            for ib in &cfg.inbounds {
+                let kind = ib.inbound_type.trim().to_ascii_lowercase();
+                match kind.as_str() {
+                    "socks" | "http" | "mixed" | "tproxy" | "redirect" => {
+                        let port = ib.listen_port.ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "inbound '{}' (type '{kind}') missing listen_port",
+                                ib.tag
+                            )
+                        })?;
+                        if port == 0 {
+                            anyhow::bail!(
+                                "inbound '{}' (type '{kind}') listen_port cannot be 0",
+                                ib.tag
+                            );
+                        }
+                        if let Some(host) = ib
+                            .listen
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let clean = host.trim_start_matches('[').trim_end_matches(']');
+                            clean.parse::<std::net::IpAddr>().with_context(|| {
+                                format!("inbound '{}' invalid listen address '{host}'", ib.tag)
+                            })?;
+                        }
+                    }
+                    "tun" | "direct" => {}
+                    other => {
+                        anyhow::bail!("inbound '{}' has unsupported type '{other}'", ib.tag);
+                    }
+                }
+            }
+            if let Some(exp) = &cfg.experimental
+                && let Some(clash_cfg) = &exp.clash_api
+                && let Some(ctrl) = clash_cfg
+                    .external_controller
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let addr_str = if ctrl.starts_with(':') {
+                    format!("127.0.0.1{ctrl}")
+                } else {
+                    ctrl.to_string()
+                };
+                addr_str.parse::<std::net::SocketAddr>().with_context(|| {
+                    format!("invalid experimental.clash_api.external_controller '{ctrl}'")
+                })?;
             }
             let rules_n = cfg.route.as_ref().map(|r| r.rules.len()).unwrap_or(0);
             println!(

@@ -282,6 +282,8 @@ pub struct DnsServerConfig {
     #[serde(default)]
     pub address_resolver: Option<String>,
     #[serde(default)]
+    pub domain_resolver: Option<DomainResolverField>,
+    #[serde(default)]
     pub client_subnet: Option<String>,
     #[serde(default)]
     pub inet4_range: Option<String>,
@@ -372,7 +374,13 @@ pub struct DnsRuleConfig {
     #[serde(default)]
     pub domain_keyword: StringOrVec,
     #[serde(default)]
+    pub domain_regex: StringOrVec,
+    #[serde(default)]
+    pub source_ip_cidr: StringOrVec,
+    #[serde(default)]
     pub rule_set: StringOrVec,
+    #[serde(default)]
+    pub rule_set_ip_cidr_match_source: bool,
     #[serde(default)]
     pub query_type: QueryTypeOrVec,
     #[serde(default)]
@@ -384,7 +392,17 @@ pub struct DnsRuleConfig {
     #[serde(default)]
     pub action: Option<String>,
     #[serde(default)]
+    pub rcode: Option<String>,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub answer: StringOrVec,
+    #[serde(default)]
+    pub no_drop: bool,
+    #[serde(default)]
     pub client_subnet: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -461,6 +479,8 @@ pub struct InboundConfig {
     #[serde(default)]
     pub routing_mark: Option<u32>,
     #[serde(default)]
+    pub udp_timeout: Option<String>,
+    #[serde(default)]
     pub external_configuration: bool,
 }
 
@@ -515,13 +535,21 @@ pub struct OutboundConfig {
     #[serde(default)]
     pub tcp_fast_open: bool,
 
-    // Shadowsocks / Naive / Mieru credentials
+    // Shadowsocks / Naive / Mieru / FiniteProto credentials
     #[serde(default)]
     pub method: Option<String>,
     #[serde(default)]
     pub username: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
+    #[serde(default, alias = "fp_id", alias = "fp_client_id")]
+    pub client_id: Option<String>,
+    #[serde(default, alias = "fp_secret", alias = "fp_secret_hex")]
+    pub secret: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
     #[serde(default)]
     pub udp_over_tcp: Option<serde_json::Value>,
 
@@ -803,6 +831,8 @@ pub struct DesyncAdaptiveConfig {
     pub fallback_while_learning: Option<bool>,
     #[serde(default)]
     pub fallback_target: Option<String>,
+    #[serde(default)]
+    pub cache_file: Option<String>,
 }
 
 impl OutboundConfig {
@@ -1317,6 +1347,8 @@ pub struct RouteConfig {
     #[serde(default)]
     pub default_mark: Option<u32>,
     #[serde(default)]
+    pub default_interface: Option<String>,
+    #[serde(default)]
     pub default_domain_resolver: Option<DomainResolverField>,
 }
 
@@ -1362,6 +1394,16 @@ pub struct RouteRuleConfig {
     pub action: Option<String>,
     #[serde(default)]
     pub outbound: Option<String>,
+    #[serde(default)]
+    pub timeout: Option<String>,
+    #[serde(default)]
+    pub udp_timeout: Option<String>,
+    #[serde(default)]
+    pub sniffer: StringOrVec,
+    #[serde(default)]
+    pub override_destination: Option<bool>,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1376,6 +1418,10 @@ pub struct RuleSetConfig {
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
+    pub download_detour: Option<String>,
+    #[serde(default)]
+    pub update_interval: Option<String>,
+    #[serde(default)]
     pub rules: Vec<InlineRuleSetEntry>,
 }
 
@@ -1387,6 +1433,8 @@ pub struct InlineRuleSetEntry {
     pub domain_suffix: StringOrVec,
     #[serde(default)]
     pub domain_keyword: StringOrVec,
+    #[serde(default)]
+    pub domain_regex: StringOrVec,
     #[serde(default)]
     pub ip_cidr: StringOrVec,
     #[serde(default)]
@@ -1401,6 +1449,18 @@ pub struct InlineRuleSetEntry {
 pub struct ExperimentalConfig {
     #[serde(default)]
     pub clash_api: Option<ClashApiConfig>,
+    #[serde(default)]
+    pub cache_file: Option<CacheFileConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CacheFileConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub store_fakeip: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2258,6 +2318,39 @@ impl Config {
                         );
                     }
                 }
+                "finiteproto" => {
+                    if ob.server.as_deref().unwrap_or("").is_empty() {
+                        bail!("finiteproto outbound '{}' missing server", ob.tag);
+                    }
+                    if ob.server_port.unwrap_or(0) == 0 {
+                        bail!("finiteproto outbound '{}' missing server_port", ob.tag);
+                    }
+                    let cid = ob
+                        .client_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            ob.username
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or("");
+                    let sec = ob
+                        .secret
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            ob.password
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or("");
+                    validate_finiteproto_v2_fields(&ob.tag, cid, sec, ob.method.as_deref())?;
+                }
                 "selector" | "urltest" | "fallback" => {
                     if ob.outbounds.is_empty() {
                         bail!(
@@ -2780,6 +2873,74 @@ impl Config {
 
         Ok(())
     }
+}
+
+/// Validates FiniteProto v2 outbound credentials and optional HTTP method mode.
+pub fn validate_finiteproto_v2_fields(
+    tag: &str,
+    client_id: &str,
+    secret_hex: &str,
+    method: Option<&str>,
+) -> Result<()> {
+    let cid = client_id.trim();
+    if cid.is_empty() || cid.len() > 63 {
+        bail!(
+            "finiteproto outbound '{}' requires non-empty client_id (1..=63 bytes)",
+            tag
+        );
+    }
+    if cid.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b':') {
+        bail!(
+            "finiteproto outbound '{}' client_id contains forbidden whitespace, control, or ':' character",
+            tag
+        );
+    }
+    let sec = secret_hex.trim();
+    if sec.len() != 64 {
+        bail!(
+            "finiteproto outbound '{}' requires 64-hex secret (v2 credentials)",
+            tag
+        );
+    }
+    let mut nonzero = 0u8;
+    let bytes = sec.as_bytes();
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for pair in pairs {
+        let hi = match pair[0] {
+            b'0'..=b'9' => pair[0] - b'0',
+            b'a'..=b'f' => pair[0] - b'a' + 10,
+            b'A'..=b'F' => pair[0] - b'A' + 10,
+            _ => bail!(
+                "finiteproto outbound '{}' secret contains non-hex character",
+                tag
+            ),
+        };
+        let lo = match pair[1] {
+            b'0'..=b'9' => pair[1] - b'0',
+            b'a'..=b'f' => pair[1] - b'a' + 10,
+            b'A'..=b'F' => pair[1] - b'A' + 10,
+            _ => bail!(
+                "finiteproto outbound '{}' secret contains non-hex character",
+                tag
+            ),
+        };
+        nonzero |= (hi << 4) | lo;
+    }
+    if nonzero == 0 {
+        bail!("finiteproto outbound '{}' secret must not be all-zero", tag);
+    }
+    if let Some(m) = method.map(str::trim).filter(|s| !s.is_empty()) {
+        match m.to_ascii_lowercase().as_str() {
+            "auto" | "post" | "get" | "head_get" | "head+get" | "head-get" | "head" | "options"
+            | "delete" | "put" => {}
+            other => bail!(
+                "finiteproto outbound '{}' unsupported method '{}' (expected auto|post|get|head_get|head|options|delete|put)",
+                tag,
+                other
+            ),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

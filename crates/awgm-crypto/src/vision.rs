@@ -489,8 +489,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionTls13Stream<S> {
             return Pin::new(&mut this.inner).poll_read(cx, buf);
         }
 
+        let mut tmp = vec![0u8; 16_384];
         loop {
-            let mut tmp = [0u8; 16_384];
             let mut rbuf = ReadBuf::new(&mut tmp);
             match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
                 Poll::Pending => return Poll::Pending,

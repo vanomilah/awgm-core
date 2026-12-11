@@ -20,6 +20,7 @@ use crate::desync::DesyncOutbound;
 use crate::direct::{
     DetourTarget, DialOptions, DirectOutbound, DomainResolverSlot, parse_duration_opt,
 };
+use crate::finiteproto::FiniteProtoOutbound;
 use crate::group::{
     AutoGroupMode, AutoGroupOutbound, DEFAULT_PROBE_INTERVAL, DEFAULT_PROBE_TIMEOUT_MS,
     DEFAULT_TOLERANCE_MS, SelectorOutbound,
@@ -69,6 +70,8 @@ pub struct OutboundRegistry {
     #[cfg(feature = "desync")]
     desync_outbounds: Vec<Arc<DesyncOutbound>>,
     domain_resolver: DomainResolverSlot,
+    cache_state_path: Option<std::path::PathBuf>,
+    cache_save_lock: std::sync::Mutex<()>,
 }
 
 impl OutboundLookup for OutboundRegistry {
@@ -95,11 +98,20 @@ impl OutboundRegistry {
             #[cfg(feature = "desync")]
             desync_outbounds: Vec::new(),
             domain_resolver: Arc::new(RwLock::new(None)),
+            cache_state_path: None,
+            cache_save_lock: std::sync::Mutex::new(()),
         })
     }
 
     pub fn from_config(cfg: &Config) -> Result<Arc<Self>> {
         let default_mark = cfg.route.as_ref().and_then(|r| r.default_mark);
+        let default_interface = cfg
+            .route
+            .as_ref()
+            .and_then(|r| r.default_interface.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let default_resolver_ref = cfg
             .route
             .as_ref()
@@ -147,7 +159,13 @@ impl OutboundRegistry {
                 .or_else(|| dns_default_strategy.clone());
             let dial_opts = DialOptions {
                 routing_mark: ep.routing_mark.or(default_mark),
-                bind_interface: ep.bind_interface.clone(),
+                bind_interface: ep
+                    .bind_interface
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| default_interface.clone()),
                 connect_timeout: parse_duration_opt(
                     ep.connect_timeout.as_deref(),
                     Duration::from_secs(10),
@@ -190,7 +208,13 @@ impl OutboundRegistry {
                 .or_else(|| dns_default_strategy.clone());
             let dial_opts = DialOptions {
                 routing_mark: ob.routing_mark.or(default_mark),
-                bind_interface: ob.bind_interface.clone(),
+                bind_interface: ob
+                    .bind_interface
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| default_interface.clone()),
                 connect_timeout: parse_duration_opt(
                     ob.connect_timeout.as_deref(),
                     Duration::from_secs(10),
@@ -273,6 +297,37 @@ impl OutboundRegistry {
             }
         }
 
+        let cache_state_path = cfg
+            .experimental
+            .as_ref()
+            .and_then(|e| e.cache_file.as_ref())
+            .filter(|c| c.enabled)
+            .map(|c| {
+                let base = c
+                    .path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("cache.db");
+                std::path::PathBuf::from(format!("{base}.awgm-state.json"))
+            });
+
+        // Restore persisted selector group choices from sidecar JSON without touching sing-box cache.db.
+        if let Some(ref state_path) = cache_state_path
+            && let Ok(raw) = std::fs::read_to_string(state_path)
+            && let Ok(saved) =
+                serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw)
+        {
+            let guard = map.read().unwrap_or_else(|e| e.into_inner());
+            for (group_tag, member) in saved {
+                if let Some(ob) = guard.get(&group_tag)
+                    && ob.kind().eq_ignore_ascii_case("Selector")
+                {
+                    let _ = ob.select(&member);
+                }
+            }
+        }
+
         Ok(Arc::new(Self {
             map,
             order,
@@ -281,6 +336,8 @@ impl OutboundRegistry {
             #[cfg(feature = "desync")]
             desync_outbounds,
             domain_resolver,
+            cache_state_path,
+            cache_save_lock: std::sync::Mutex::new(()),
         }))
     }
 
@@ -356,7 +413,43 @@ impl OutboundRegistry {
         let ob = self
             .get(group_tag)
             .ok_or_else(|| anyhow::anyhow!("proxy '{group_tag}' not found"))?;
-        ob.select(member)
+        ob.select(member)?;
+        self.persist_selector_state();
+        Ok(())
+    }
+
+    fn persist_selector_state(&self) {
+        let Some(ref path) = self.cache_state_path else {
+            return;
+        };
+        let _save_guard = self
+            .cache_save_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut selections = std::collections::BTreeMap::new();
+        {
+            let guard = self.map.read().unwrap_or_else(|e| e.into_inner());
+            for tag in &self.order {
+                if let Some(ob) = guard.get(tag)
+                    && ob.kind().eq_ignore_ascii_case("Selector")
+                    && let Some(sel) = ob.selected()
+                {
+                    selections.insert(tag.clone(), sel);
+                }
+            }
+        }
+        let Ok(json) = serde_json::to_string_pretty(&selections) else {
+            return;
+        };
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp_path = std::path::PathBuf::from(format!("{}.tmp", path.display()));
+        if std::fs::write(&tmp_path, json).is_ok() {
+            let _ = std::fs::rename(&tmp_path, path);
+        }
     }
 
     /// Hot-swaps the upstream endpoint on a running tunnel outbound (`wireguard`, `awg`, `masque`)
@@ -408,6 +501,29 @@ impl OutboundRegistry {
             }
         }
         out
+    }
+
+    /// Returns a map `tag -> diagnostics` for all registered `type: "desync"` outbounds
+    /// (matching Clash API `GET/DELETE /desync` contract).
+    pub fn desync_status_map(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut out = serde_json::Map::new();
+        for tag in &self.order {
+            if let Some(ob) = self.get(tag)
+                && let Some(st) = ob.desync_status()
+            {
+                out.insert(tag.clone(), st);
+            }
+        }
+        out
+    }
+
+    /// Best-effort flush of all `type: "desync"` persistence snapshots to disk (called on shutdown).
+    pub fn flush_desync_caches(&self) {
+        for tag in &self.order {
+            if let Some(ob) = self.get(tag) {
+                ob.flush_desync_cache();
+            }
+        }
     }
 
     /// Returns a live diagnostics snapshot for a specific `type: "desync"` outbound.
@@ -491,6 +607,9 @@ pub fn build_leaf_outbound(
         "naive" => Ok(Some(Arc::new(NaiveOutbound::from_config(ob, dial_opts)?))),
         "mieru" => Ok(Some(Arc::new(MieruOutbound::from_config(ob, dial_opts)?))),
         "trusttunnel" => Ok(Some(Arc::new(TrustTunnelOutbound::from_config(
+            ob, dial_opts,
+        )?))),
+        "finiteproto" => Ok(Some(Arc::new(FiniteProtoOutbound::from_config(
             ob, dial_opts,
         )?))),
         "wireguard" | "awg" | "masque" => Ok(Some(build_endpoint_outbound(
@@ -587,10 +706,177 @@ pub async fn probe_outbound_delay_timed(
         .context("delay test timed out")?
 }
 
+/// Validates an HTTP/HTTPS probe URL using the exact parser used by runtime health probes.
+pub fn validate_probe_url(url: &str) -> Result<()> {
+    parse_probe_url(url)?;
+    Ok(())
+}
+
 pub async fn probe_outbound_delay(ob: OutboundRef, url: &str, timeout_ms: u64) -> Result<u32> {
     probe_outbound_delay_timed(ob, url, timeout_ms)
         .await
         .map(|(_, ttfb_ms)| ttfb_ms)
+}
+
+/// Downloads an HTTP/HTTPS URL through `ob` (supporting up to 3 redirects, `Content-Length`,
+/// chunked transfer-encoding, and a strict `max_bytes` cap) for remote `rule_set` updates.
+pub async fn fetch_http_bytes_via_outbound(
+    ob: OutboundRef,
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut current_url = url.to_string();
+    for _redirect in 0..=3 {
+        let (is_https, host, port, path) = parse_probe_url(&current_url)?;
+        let default_port = if is_https { 443 } else { 80 };
+        let target = TargetAddr::from_host_port(&host, port);
+        let base_host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
+        let host_hdr = if port == default_port {
+            base_host
+        } else {
+            format!("{base_host}:{port}")
+        };
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: awgm-core\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+        );
+
+        let rem = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .ok_or_else(|| anyhow::anyhow!("remote fetch timeout for {current_url}"))?;
+        let mut raw_stream: awgm_proto::ProxyStream = tokio::time::timeout(rem, async {
+            let tcp = ob.dial_tcp(&target).await?;
+            if is_https {
+                let tls_cfg =
+                    awgm_crypto::tls::build_tls_client_config(&["http/1.1".to_string()], false)?;
+                let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+                let sni = rustls::pki_types::ServerName::try_from(host.clone())
+                    .map_err(|_| anyhow::anyhow!("invalid TLS SNI '{host}'"))?;
+                let tls = connector.connect(sni, tcp).await?;
+                Ok::<awgm_proto::ProxyStream, anyhow::Error>(Box::new(tls))
+            } else {
+                Ok(tcp)
+            }
+        })
+        .await
+        .with_context(|| format!("remote fetch connect timeout for {current_url}"))??;
+
+        let rem = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .ok_or_else(|| anyhow::anyhow!("remote fetch timeout for {current_url}"))?;
+        let raw_resp = tokio::time::timeout(rem, async {
+            raw_stream.write_all(req.as_bytes()).await?;
+            raw_stream.flush().await?;
+            let mut out = Vec::with_capacity(8192);
+            let mut buf = vec![0u8; 8192];
+            let hard_cap = max_bytes.saturating_add(16_384);
+            loop {
+                let n = raw_stream.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                if out.len().saturating_add(n) > hard_cap {
+                    bail!("remote response exceeds {max_bytes} byte limit");
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Ok::<Vec<u8>, anyhow::Error>(out)
+        })
+        .await
+        .with_context(|| format!("remote fetch read timeout for {current_url}"))??;
+
+        let head_end = raw_resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| anyhow::anyhow!("malformed HTTP response from {current_url}"))?;
+        let head_str = std::str::from_utf8(&raw_resp[..head_end])
+            .context("non-UTF-8 HTTP response headers")?;
+        let mut lines = head_str.split("\r\n");
+        let status_line = lines.next().unwrap_or("");
+        let status_code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mut location: Option<String> = None;
+        let mut is_chunked = false;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("location") {
+                    location = Some(v.trim().to_string());
+                } else if k.eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                }
+            }
+        }
+        if matches!(status_code, 301 | 302 | 303 | 307 | 308)
+            && let Some(loc) = location
+        {
+            let scheme = if is_https { "https" } else { "http" };
+            current_url = if loc.starts_with("http://") || loc.starts_with("https://") {
+                loc
+            } else if loc.starts_with("//") {
+                format!("{scheme}:{loc}")
+            } else if loc.starts_with('/') {
+                format!("{scheme}://{host_hdr}{loc}")
+            } else {
+                bail!("unsupported relative redirect '{loc}' from {current_url}");
+            };
+            continue;
+        }
+        if !(200..300).contains(&status_code) {
+            bail!("HTTP {status_code} fetching {current_url}");
+        }
+        let body_slice = &raw_resp[head_end + 4..];
+        let body = if is_chunked {
+            decode_http_chunked_body(body_slice, max_bytes)?
+        } else {
+            if body_slice.len() > max_bytes {
+                bail!("remote body exceeds {max_bytes} byte limit");
+            }
+            body_slice.to_vec()
+        };
+        return Ok(body);
+    }
+    bail!("too many HTTP redirects fetching {url}")
+}
+
+fn decode_http_chunked_body(mut data: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let Some(crlf) = data.windows(2).position(|w| w == b"\r\n") else {
+            bail!("truncated chunked HTTP body");
+        };
+        let size_str = std::str::from_utf8(&data[..crlf])
+            .context("invalid UTF-8 chunk size")?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let sz = usize::from_str_radix(size_str, 16)
+            .with_context(|| format!("invalid hex chunk size '{size_str}'"))?;
+        data = &data[crlf + 2..];
+        if sz == 0 {
+            return Ok(out);
+        }
+        if out.len().saturating_add(sz) > max_bytes {
+            bail!("chunked remote body exceeds {max_bytes} byte limit");
+        }
+        if data.len() < sz + 2 {
+            bail!("truncated chunk payload in HTTP body");
+        }
+        out.extend_from_slice(&data[..sz]);
+        data = &data[sz + 2..];
+    }
 }
 
 pub(crate) fn format_rfc3339_utc_now() -> String {
@@ -849,5 +1135,46 @@ mod tests {
         ]);
         reg.notify_network_change();
         assert_eq!(hits.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn cache_file_persists_and_restores_selector_choices() {
+        let dir = std::env::temp_dir().join(format!("awgm-cache-file-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let base_db = dir.join("cache.db");
+        let sidecar = dir.join("cache.db.awgm-state.json");
+        let _ = std::fs::remove_file(&sidecar);
+
+        let cfg_json = serde_json::json!({
+            "outbounds": [
+                {"type": "direct", "tag": "node-a"},
+                {"type": "block", "tag": "node-b"},
+                {"type": "selector", "tag": "proxy", "outbounds": ["node-a", "node-b"], "default": "node-a"}
+            ],
+            "experimental": {
+                "cache_file": {
+                    "enabled": true,
+                    "path": base_db.to_string_lossy()
+                }
+            }
+        });
+        let cfg: Config = serde_json::from_value(cfg_json).unwrap();
+
+        let reg1 = OutboundRegistry::from_config(&cfg).unwrap();
+        assert_eq!(
+            reg1.snapshot_one("proxy").unwrap().now.as_deref(),
+            Some("node-a")
+        );
+        reg1.select("proxy", "node-b").unwrap();
+        assert!(sidecar.exists());
+
+        // Fresh registry restores "node-b" automatically!
+        let reg2 = OutboundRegistry::from_config(&cfg).unwrap();
+        assert_eq!(
+            reg2.snapshot_one("proxy").unwrap().now.as_deref(),
+            Some("node-b")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
