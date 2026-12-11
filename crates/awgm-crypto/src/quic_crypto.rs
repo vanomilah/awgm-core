@@ -1060,11 +1060,37 @@ fn derive_utls_quic_keys(
 /// (Hysteria2, TUIC, Naive H3, MASQUE H3) on all Keenetic architectures.
 pub struct UtlsQuicClientConfig {
     cfg: UtlsClientConfig,
+    /// Captures server-supplied RFC 9849 §6.1.6 `retry_configs` when an ECH handshake is rejected.
+    retry_slot: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
 }
 
 impl UtlsQuicClientConfig {
     pub fn new(cfg: UtlsClientConfig) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            retry_slot: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    /// Creates a fresh per-attempt config with an isolated `retry_slot` so concurrent dials never
+    /// race on captured ECH `retry_configs`.
+    pub fn clone_fresh(&self) -> Self {
+        Self::new(self.cfg.clone())
+    }
+
+    /// Returns a cloned config with `ech_config_list` replaced by server-provided `retry_configs`.
+    pub fn with_ech_retry_configs(&self, retry_configs: Vec<u8>) -> Self {
+        let mut cfg = self.cfg.clone();
+        cfg.ech_config_list = Some(retry_configs);
+        Self::new(cfg)
+    }
+
+    /// Takes any `retry_configs` captured during an ECH-rejected handshake on this config.
+    pub fn take_ech_retry_configs(&self) -> Option<Vec<u8>> {
+        self.retry_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 }
 
@@ -1096,6 +1122,7 @@ impl crypto::ClientConfig for UtlsQuicClientConfig {
             app_suite: None,
             client_app_secret: Vec::new(),
             server_app_secret: Vec::new(),
+            retry_slot: Arc::clone(&self.retry_slot),
         }))
     }
 }
@@ -1108,6 +1135,33 @@ struct UtlsQuicSession {
     app_suite: Option<Tls13CipherSuite>,
     client_app_secret: Vec<u8>,
     server_app_secret: Vec<u8>,
+    retry_slot: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+}
+
+fn map_utls_handshake_error(
+    e: anyhow::Error,
+    retry_slot: &std::sync::Mutex<Option<Vec<u8>>>,
+) -> TransportError {
+    let msg_s = e.to_string();
+    let code = if let Some(ech_err) = e.downcast_ref::<crate::utls::EchRejectedError>() {
+        if let Some(rc) = ech_err
+            .retry_configs
+            .as_ref()
+            .filter(|b| crate::ech::select_ech_config(b).is_ok())
+        {
+            *retry_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(rc.clone());
+        }
+        TransportErrorCode::crypto(0x79) // ech_required (RFC 9849 §6.1.6)
+    } else if msg_s.contains("KeyUpdate") || msg_s.contains("expected ") {
+        TransportErrorCode::crypto(0x0a) // unexpected_message
+    } else {
+        TransportErrorCode::crypto(0x28) // handshake_failure
+    };
+    TransportError {
+        code,
+        frame: None,
+        reason: msg_s,
+    }
 }
 
 impl Session for UtlsQuicSession {
@@ -1214,21 +1268,9 @@ impl Session for UtlsQuicSession {
                 break;
             }
             let msg: Vec<u8> = self.hs_rx_buf.drain(..4 + msg_len).collect();
-            self.engine.process_handshake_message(&msg).map_err(|e| {
-                let msg_s = e.to_string();
-                let code = if e.downcast_ref::<crate::utls::EchRejectedError>().is_some() {
-                    TransportErrorCode::crypto(0x79) // ech_required (RFC 9849 §6.1.6)
-                } else if msg_s.contains("KeyUpdate") || msg_s.contains("expected ") {
-                    TransportErrorCode::crypto(0x0a) // unexpected_message
-                } else {
-                    TransportErrorCode::crypto(0x28) // handshake_failure
-                };
-                TransportError {
-                    code,
-                    frame: None,
-                    reason: msg_s,
-                }
-            })?;
+            self.engine
+                .process_handshake_message(&msg)
+                .map_err(|e| map_utls_handshake_error(e, &self.retry_slot))?;
             // RFC 9001 §4.1.4: a CRYPTO frame MUST NOT pack messages across an encryption level
             // or flight boundary (e.g. ServerHello + EE in Initial, or HRR + ServerHello before CH2).
             if self.engine.has_pending_handshake_keys()
@@ -1702,5 +1744,91 @@ mod tests {
             init.suite.common.suite,
             CipherSuite::TLS13_AES_128_GCM_SHA256
         );
+    }
+
+    fn sample_valid_ech_config_list() -> Vec<u8> {
+        let mut body = Vec::new();
+        body.push(0x42); // config_id
+        body.extend_from_slice(&crate::ech::HPKE_KEM_X25519_SHA256.to_be_bytes());
+        body.extend_from_slice(&32u16.to_be_bytes());
+        body.extend_from_slice(&[0x11u8; 32]); // X25519 pubkey
+        body.extend_from_slice(&4u16.to_be_bytes()); // cipher_suites len
+        body.extend_from_slice(&crate::ech::HPKE_KDF_SHA256.to_be_bytes());
+        body.extend_from_slice(&crate::ech::HPKE_AEAD_AES_128_GCM.to_be_bytes());
+        body.push(64); // maximum_name_length
+        let pub_name = b"cloudflare-ech.com";
+        body.push(pub_name.len() as u8);
+        body.extend_from_slice(pub_name);
+        body.extend_from_slice(&0u16.to_be_bytes()); // extensions len
+
+        let mut cfg = Vec::new();
+        cfg.extend_from_slice(&crate::ech::ECH_VERSION.to_be_bytes());
+        cfg.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        cfg.extend_from_slice(&body);
+
+        let mut list = Vec::new();
+        list.extend_from_slice(&(cfg.len() as u16).to_be_bytes());
+        list.extend_from_slice(&cfg);
+        list
+    }
+
+    #[test]
+    fn utls_quic_client_config_isolates_ech_retry_slots_and_validates_retry_configs() {
+        let verifier = crate::tls::build_server_cert_verifier(true, &[], None).unwrap();
+        let base = UtlsQuicClientConfig::new(UtlsClientConfig {
+            fingerprint: crate::utls::UtlsFingerprint::Chrome,
+            server_name: "example.com".to_string(),
+            disable_sni: false,
+            alpn: vec!["h3".to_string()],
+            verifier,
+            client_cert: None,
+            ech_config_list: None,
+            pq_enabled: true,
+            record_fragment: false,
+        });
+        let attempt = base.clone_fresh();
+
+        // Empty [0x00, 0x00] or unsupported ECH version must return alert 0x79 (ech_required)
+        // WITHOUT storing unusable retry_configs into retry_slot.
+        let te_empty = map_utls_handshake_error(
+            anyhow::Error::new(crate::utls::EchRejectedError {
+                retry_configs: Some(vec![0x00, 0x00]),
+            }),
+            &attempt.retry_slot,
+        );
+        assert_eq!(te_empty.code, TransportErrorCode::crypto(0x79));
+        assert!(attempt.take_ech_retry_configs().is_none());
+
+        let te_bad = map_utls_handshake_error(
+            anyhow::Error::new(crate::utls::EchRejectedError {
+                retry_configs: Some(vec![0x00, 0x04, 0xfe, 0x0a, 0x00, 0x00]),
+            }),
+            &attempt.retry_slot,
+        );
+        assert_eq!(te_bad.code, TransportErrorCode::crypto(0x79));
+        assert!(attempt.take_ech_retry_configs().is_none());
+
+        // Valid ECHConfigList must be captured into the isolated attempt slot and emit alert 0x79.
+        let valid_ech = sample_valid_ech_config_list();
+        let te_ok = map_utls_handshake_error(
+            anyhow::Error::new(crate::utls::EchRejectedError {
+                retry_configs: Some(valid_ech.clone()),
+            }),
+            &attempt.retry_slot,
+        );
+        assert_eq!(te_ok.code, TransportErrorCode::crypto(0x79));
+        assert!(base.take_ech_retry_configs().is_none());
+        let taken = attempt
+            .take_ech_retry_configs()
+            .expect("captured valid retry_configs");
+        assert_eq!(taken, valid_ech);
+        assert!(attempt.take_ech_retry_configs().is_none());
+
+        let retried = attempt.with_ech_retry_configs(taken.clone());
+        assert_eq!(
+            retried.cfg.ech_config_list.as_deref(),
+            Some(taken.as_slice())
+        );
+        assert!(retried.take_ech_retry_configs().is_none());
     }
 }

@@ -19,7 +19,7 @@ use tokio::task::JoinHandle;
 use awgm_proto::config::OutboundConfig;
 use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
-use crate::direct::{DialOptions, dial_tcp_stream};
+use crate::direct::DialOptions;
 use crate::transport::StreamSecurity;
 
 #[cfg(target_pointer_width = "64")]
@@ -309,15 +309,12 @@ impl TrustTunnelOutbound {
         }
 
         // Dial outside the pool lock so slow TLS/DNS or cyclic `domain_resolver` cannot deadlock.
-        let tcp = dial_tcp_stream(&self.server, &self.dial_opts)
-            .await
-            .with_context(|| format!("trusttunnel '{}' dial server {}", self.tag, self.server))?;
         let label = format!("trusttunnel '{}'", self.tag);
         let tls = self
             .security
-            .wrap_stream_with_resolver(
-                tcp,
-                Some(&self.dial_opts),
+            .dial_and_wrap_with_resolver(
+                &self.server,
+                &self.dial_opts,
                 self.dial_opts.connect_timeout,
                 &label,
             )

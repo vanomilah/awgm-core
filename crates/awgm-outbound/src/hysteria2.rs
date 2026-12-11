@@ -14,8 +14,7 @@ use blake2::{Blake2b, Digest};
 use bytes::Bytes;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{
-    AsyncUdpSocket, ClientConfig, Connection, Endpoint, RecvStream, SendStream, TransportConfig,
-    UdpPoller,
+    AsyncUdpSocket, Connection, Endpoint, RecvStream, SendStream, TransportConfig, UdpPoller,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex, mpsc};
@@ -27,7 +26,10 @@ use awgm_proto::config::OutboundConfig;
 use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
 use crate::direct::{DialOptions, bind_udp_with_opts, resolve_target_with_opts};
-use crate::transport::{build_outbound_quic_crypto, resolve_dynamic_quic_crypto};
+use crate::transport::{
+    ResolvedQuicCrypto, build_outbound_quic_crypto, connect_quic_with_ech_retry,
+    resolve_dynamic_quic_crypto,
+};
 
 const HY2_FRAME_TCP: u64 = 0x401;
 const HY2_AUTH_OK_STATUS: u16 = 233;
@@ -41,7 +43,7 @@ pub struct Hysteria2Outbound {
     server: TargetAddr,
     sni: String,
     password: String,
-    quic_crypto: Arc<dyn quinn::crypto::ClientConfig>,
+    quic_crypto: ResolvedQuicCrypto,
     dynamic_ech: Option<(UtlsClientConfig, String)>,
     down_bps: u64,
     salamander_psk: Option<Vec<u8>>,
@@ -159,16 +161,16 @@ impl Hysteria2Outbound {
     async fn connect_fresh_addrs(
         &self,
         addrs: &[SocketAddr],
-        quic_crypto: Arc<dyn quinn::crypto::ClientConfig>,
+        quic_crypto: ResolvedQuicCrypto,
         epoch: u32,
     ) -> Result<Hy2Session> {
-        let mut client_cfg = ClientConfig::new(quic_crypto);
         let mut transport = TransportConfig::default();
         transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
         transport.keep_alive_interval(Some(Duration::from_secs(10)));
         transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
         transport.datagram_send_buffer_size(2 * 1024 * 1024);
-        client_cfg.transport_config(Arc::new(transport));
+        let transport = Arc::new(transport);
+        let label = format!("hysteria2 '{}'", self.tag);
 
         let mut last_err = None;
         let mut connected = None;
@@ -188,15 +190,16 @@ impl Hysteria2Outbound {
                 } else {
                     Endpoint::new(ep_cfg, None, std_udp, Arc::new(quinn::TokioRuntime))?
                 };
-                let connecting = endpoint
-                    .connect_with(client_cfg.clone(), server_sa, &self.sni)
-                    .with_context(|| {
-                        format!("hysteria2 '{}' QUIC connect init failed", self.tag)
-                    })?;
-                let conn = tokio::time::timeout(self.dial_opts.connect_timeout, connecting)
-                    .await
-                    .context("hysteria2 QUIC handshake timeout")?
-                    .context("hysteria2 QUIC handshake failed")?;
+                let conn = connect_quic_with_ech_retry(
+                    &endpoint,
+                    &quic_crypto,
+                    Arc::clone(&transport),
+                    server_sa,
+                    &self.sni,
+                    self.dial_opts.connect_timeout,
+                    &label,
+                )
+                .await?;
                 Ok::<(Endpoint, Connection), anyhow::Error>((endpoint, conn))
             }
             .await;

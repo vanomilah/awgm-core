@@ -12,7 +12,7 @@ use h2::SendStream as H2SendStream;
 use http::{HeaderName, HeaderValue, Method, Request, Uri};
 use p256::ecdsa::SigningKey as P256SigningKey;
 use quinn::{
-    ClientConfig, Connection, Endpoint, RecvStream as QuicRecvStream, SendStream as QuicSendStream,
+    Connection, Endpoint, RecvStream as QuicRecvStream, SendStream as QuicSendStream,
     TransportConfig,
 };
 use tokio::sync::{Mutex, Notify, mpsc};
@@ -30,12 +30,15 @@ use awgm_proto::{
 };
 
 use crate::direct::{
-    DialOptions, bind_udp_with_opts, dial_tcp_stream, parse_duration_opt, resolve_target_with_opts,
+    DialOptions, bind_udp_with_opts, parse_duration_opt, resolve_target_with_opts,
 };
 use crate::ip_stack::{
     L3Dispatcher, L3Hub, VirtualIpConfig, VirtualIpStack, decrement_ip_ttl_in_place,
 };
-use crate::transport::{StreamSecurity, build_outbound_quic_crypto, resolve_dynamic_quic_crypto};
+use crate::transport::{
+    ResolvedQuicCrypto, StreamSecurity, build_outbound_quic_crypto, connect_quic_with_ech_retry,
+    resolve_dynamic_quic_crypto,
+};
 
 const DEFAULT_CF_MASQUE_URI: &str = "https://cloudflareaccess.com";
 const DEFAULT_CF_MASQUE_SNI: &str = "consumer-masque.cloudflareclient.com";
@@ -62,7 +65,7 @@ struct MasqueTargetState {
     sni: String,
     use_h2: bool,
     h2_security: StreamSecurity,
-    h3_quic_crypto: Arc<dyn quinn::crypto::ClientConfig>,
+    h3_quic_crypto: ResolvedQuicCrypto,
     h3_dynamic_ech: Option<(UtlsClientConfig, String)>,
 }
 
@@ -477,7 +480,7 @@ impl Outbound for MasqueOutbound {
         let (h2_security, h3_quic_crypto, h3_dynamic_ech) = if new_sni == prev.sni {
             (
                 prev.h2_security.clone(),
-                Arc::clone(&prev.h3_quic_crypto),
+                prev.h3_quic_crypto.clone(),
                 prev.h3_dynamic_ech.clone(),
             )
         } else {
@@ -832,7 +835,6 @@ async fn connect_masque_h3_once(
         &cfg.dial_opts,
     )
     .await?;
-    let mut client_cfg = ClientConfig::new(quic_crypto);
     let mut transport = TransportConfig::default();
     let idle = (cfg.keepalive * 3).max(Duration::from_secs(60));
     transport.max_idle_timeout(Some(idle.try_into()?));
@@ -849,20 +851,24 @@ async fn connect_masque_h3_once(
         // so full-MTU IP packets are not dropped as `TooLarge` before PMTUD finishes probing.
         transport.initial_mtu((cfg.mtu.saturating_add(80)).clamp(1200, 1452) as u16);
     }
-    client_cfg.transport_config(Arc::new(transport));
+    let transport = Arc::new(transport);
 
     let tokio_udp = bind_udp_with_opts(server_sa.is_ipv6(), &cfg.dial_opts)?;
     let std_udp = tokio_udp.into_std()?;
     let ep_cfg = new_pure_endpoint_config_with_cid_len(CF_QUIC_CID_LEN)?;
     let endpoint = Endpoint::new(ep_cfg, None, std_udp, Arc::new(quinn::TokioRuntime))?;
 
-    let connecting = endpoint
-        .connect_with(client_cfg, server_sa, &target.sni)
-        .with_context(|| format!("masque '{}' QUIC connect init failed", cfg.tag))?;
-    let conn = tokio::time::timeout(cfg.dial_opts.connect_timeout, connecting)
-        .await
-        .context("masque QUIC handshake timeout")?
-        .context("masque QUIC handshake failed")?;
+    let label = format!("masque '{}'", cfg.tag);
+    let conn = connect_quic_with_ech_retry(
+        &endpoint,
+        &quic_crypto,
+        transport,
+        server_sa,
+        &target.sni,
+        cfg.dial_opts.connect_timeout,
+        &label,
+    )
+    .await?;
 
     // Guard closes `conn` and aborts background drain tasks immediately on any error during H3 setup.
     let mut cleanup = H3CleanupGuard {
@@ -1191,13 +1197,12 @@ async fn connect_masque_h2(
     Option<h2::PingPong>,
     AbortOnDrop,
 )> {
-    let tcp = dial_tcp_stream(&target.server, &cfg.dial_opts).await?;
     let label = format!("masque '{}' H2", cfg.tag);
     let tls_stream = target
         .h2_security
-        .wrap_stream_with_resolver(
-            tcp,
-            Some(&cfg.dial_opts),
+        .dial_and_wrap_with_resolver(
+            &target.server,
+            &cfg.dial_opts,
             cfg.dial_opts.connect_timeout,
             &label,
         )

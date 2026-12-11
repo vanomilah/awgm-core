@@ -458,8 +458,22 @@ pub fn build_utls_client_config_from_tls(
     ))
 }
 
+/// QUIC crypto client configuration paired with an optional native `UtlsQuicClientConfig` handle
+/// so QUIC dialers can perform RFC 9849 §6.1.6 single-shot ECH `retry_configs` retries cleanly.
+#[derive(Clone)]
+pub struct ResolvedQuicCrypto {
+    crypto: Arc<dyn quinn::crypto::ClientConfig>,
+    utls: Option<Arc<awgm_crypto::quic_crypto::UtlsQuicClientConfig>>,
+}
+
+impl ResolvedQuicCrypto {
+    pub fn as_client_config(&self) -> Arc<dyn quinn::crypto::ClientConfig> {
+        Arc::clone(&self.crypto)
+    }
+}
+
 pub type DynamicQuicEch = Option<(UtlsClientConfig, String)>;
-pub type OutboundQuicCrypto = (Arc<dyn quinn::crypto::ClientConfig>, DynamicQuicEch);
+pub type OutboundQuicCrypto = (ResolvedQuicCrypto, DynamicQuicEch);
 
 /// Builds a QUIC `quinn_proto::crypto::ClientConfig` for Hysteria2 / TUIC / Naive H3 / MASQUE H3,
 /// automatically engaging native `uTLS` + `ECH` + `X25519MLKEM768` whenever `tls.utls.enabled` or
@@ -478,8 +492,13 @@ pub fn build_outbound_quic_crypto(
         let (ucfg, ech_query) =
             build_utls_client_config_from_tls(t, sni, alpn.to_vec(), client_key, pinned_spki)?;
         let dynamic_ech = ech_query.map(|dom| (ucfg.clone(), dom));
+        let utls = build_utls_quic_client_config(ucfg);
+        let crypto = Arc::clone(&utls) as Arc<dyn quinn::crypto::ClientConfig>;
         return Ok((
-            build_utls_quic_client_config(ucfg) as Arc<dyn quinn::crypto::ClientConfig>,
+            ResolvedQuicCrypto {
+                crypto,
+                utls: Some(utls),
+            },
             dynamic_ech,
         ));
     }
@@ -488,24 +507,24 @@ pub fn build_outbound_quic_crypto(
         Some(t) => load_tls_ca_pems(t)?,
         None => Vec::new(),
     };
-    let quic_cfg: Arc<dyn quinn::crypto::ClientConfig> =
+    let crypto: Arc<dyn quinn::crypto::ClientConfig> =
         if client_key.is_some() || pinned_spki.is_some() {
             build_masque_quic_client_config(alpn, client_key, pinned_spki, insecure, &ca_pems)?
         } else {
             build_quic_client_config_with_ca(alpn, insecure, &ca_pems)?
         };
-    Ok((quic_cfg, None))
+    Ok((ResolvedQuicCrypto { crypto, utls: None }, None))
 }
 
 /// Resolves dynamic DNS `HTTPS` RR ECH config for QUIC outbounds when `ech.enabled = true`
-/// without a static `ech.config`, returning a refreshed `UtlsQuicClientConfig`.
+/// without a static `ech.config`, returning a refreshed `ResolvedQuicCrypto`.
 pub async fn resolve_dynamic_quic_crypto(
-    base: &Arc<dyn quinn::crypto::ClientConfig>,
+    base: &ResolvedQuicCrypto,
     dynamic_ech: Option<&(UtlsClientConfig, String)>,
     dial_opts: &crate::direct::DialOptions,
-) -> Result<Arc<dyn quinn::crypto::ClientConfig>> {
+) -> Result<ResolvedQuicCrypto> {
     let Some((ucfg, query_dom)) = dynamic_ech else {
-        return Ok(Arc::clone(base));
+        return Ok(base.clone());
     };
     let Some(res) = dial_opts.attached_resolver() else {
         bail!(
@@ -525,7 +544,81 @@ pub async fn resolve_dynamic_quic_crypto(
     };
     let mut cfg = ucfg.clone();
     cfg.ech_config_list = Some(ech_wire);
-    Ok(build_utls_quic_client_config(cfg) as Arc<dyn quinn::crypto::ClientConfig>)
+    let utls = build_utls_quic_client_config(cfg);
+    let crypto = Arc::clone(&utls) as Arc<dyn quinn::crypto::ClientConfig>;
+    Ok(ResolvedQuicCrypto {
+        crypto,
+        utls: Some(utls),
+    })
+}
+
+/// Extracts and validates server-supplied RFC 9849 §6.1.6 `retry_configs` from an `anyhow::Error`
+/// chain, returning `None` if absent, empty, malformed, or unsupported by `select_ech_config`.
+fn extract_valid_ech_retry_configs(err: &anyhow::Error) -> Option<Vec<u8>> {
+    err.chain()
+        .find_map(|c| c.downcast_ref::<awgm_crypto::utls::EchRejectedError>())
+        .and_then(|e| e.retry_configs.as_ref())
+        .filter(|b| awgm_crypto::ech::select_ech_config(b).is_ok())
+        .cloned()
+}
+
+/// Establishes a QUIC connection with RFC 9849 §6.1.6 single-shot ECH `retry_configs` recovery
+/// when using `UtlsQuicClientConfig`.
+pub async fn connect_quic_with_ech_retry(
+    endpoint: &quinn::Endpoint,
+    quic_crypto: &ResolvedQuicCrypto,
+    transport: Arc<quinn::TransportConfig>,
+    server_sa: std::net::SocketAddr,
+    sni: &str,
+    timeout: Duration,
+    label: &str,
+) -> Result<quinn::Connection> {
+    let attempt_utls = quic_crypto.utls.as_ref().map(|u| Arc::new(u.clone_fresh()));
+    let first_crypto: Arc<dyn quinn::crypto::ClientConfig> = match &attempt_utls {
+        Some(u) => Arc::clone(u) as Arc<dyn quinn::crypto::ClientConfig>,
+        None => quic_crypto.as_client_config(),
+    };
+    let mut client_cfg = quinn::ClientConfig::new(first_crypto);
+    client_cfg.transport_config(Arc::clone(&transport));
+
+    let connecting = endpoint
+        .connect_with(client_cfg, server_sa, sni)
+        .with_context(|| format!("{label} QUIC connect init failed"))?;
+    let first_res = tokio::time::timeout(timeout, connecting)
+        .await
+        .with_context(|| format!("{label} QUIC handshake timeout"))?;
+
+    match first_res {
+        Ok(conn) => Ok(conn),
+        Err(first_conn_err) => {
+            let first_err = anyhow::Error::new(first_conn_err)
+                .context(format!("{label} QUIC handshake failed"));
+            let Some(attempt_u) = attempt_utls.as_ref() else {
+                return Err(first_err);
+            };
+            let Some(retry_cfgs) = attempt_u
+                .take_ech_retry_configs()
+                .filter(|b| awgm_crypto::ech::select_ech_config(b).is_ok())
+            else {
+                return Err(first_err);
+            };
+            log::debug!(
+                "{label}: QUIC ECH rejected by {server_sa}; retrying once with {}B retry_configs",
+                retry_cfgs.len()
+            );
+            let retry_utls = Arc::new(attempt_u.with_ech_retry_configs(retry_cfgs));
+            let mut retry_cfg =
+                quinn::ClientConfig::new(retry_utls as Arc<dyn quinn::crypto::ClientConfig>);
+            retry_cfg.transport_config(transport);
+            let retry_conn = endpoint
+                .connect_with(retry_cfg, server_sa, sni)
+                .with_context(|| format!("{label} QUIC ECH retry connect init failed"))?;
+            tokio::time::timeout(timeout, retry_conn)
+                .await
+                .with_context(|| format!("{label} QUIC ECH retry handshake timeout"))?
+                .with_context(|| format!("{label} QUIC ECH retry handshake failed"))
+        }
+    }
 }
 
 /// Loads inline `tls.certificate` PEM entries (supporting both multi-block arrays and sing-box
@@ -684,12 +777,65 @@ impl StreamSecurity {
             .await
     }
 
+    /// Dials TCP to `server` and wraps the connection with TLS/uTLS/REALITY, automatically
+    /// performing an RFC 9849 §6.1.6 single-shot re-dial if the server rejects ECH with
+    /// updated `retry_configs`.
+    pub async fn dial_and_wrap_with_resolver(
+        &self,
+        server: &awgm_proto::TargetAddr,
+        dial_opts: &crate::direct::DialOptions,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<ProxyStream> {
+        let tcp = crate::direct::dial_tcp_stream(server, dial_opts)
+            .await
+            .with_context(|| format!("{label} dial server {server}"))?;
+        match self
+            .wrap_stream_with_resolver_inner(tcp, Some(dial_opts), timeout, label, None)
+            .await
+        {
+            Ok(s) => Ok(s),
+            Err(first_err) => {
+                let Some(retry_cfgs) = extract_valid_ech_retry_configs(&first_err) else {
+                    return Err(first_err);
+                };
+                log::debug!(
+                    "{label}: ECH rejected by {server}; retrying once with {}B retry_configs",
+                    retry_cfgs.len()
+                );
+                let tcp2 = crate::direct::dial_tcp_stream(server, dial_opts)
+                    .await
+                    .with_context(|| format!("{label} ECH retry dial server {server}"))?;
+                self.wrap_stream_with_resolver_inner(
+                    tcp2,
+                    Some(dial_opts),
+                    timeout,
+                    label,
+                    Some(retry_cfgs),
+                )
+                .await
+            }
+        }
+    }
+
     pub async fn wrap_stream_with_resolver(
         &self,
         tcp: ProxyStream,
         dial_opts: Option<&crate::direct::DialOptions>,
         timeout: Duration,
         label: &str,
+    ) -> Result<ProxyStream> {
+        self.wrap_stream_with_resolver_inner(tcp, dial_opts, timeout, label, None)
+            .await
+    }
+
+    async fn wrap_stream_with_resolver_inner(
+        &self,
+        tcp: ProxyStream,
+        dial_opts: Option<&crate::direct::DialOptions>,
+        timeout: Duration,
+        label: &str,
+        ech_override: Option<Vec<u8>>,
     ) -> Result<ProxyStream> {
         match self {
             StreamSecurity::None => Ok(tcp),
@@ -711,7 +857,9 @@ impl StreamSecurity {
                 ech_query_domain,
             } => {
                 let mut ucfg = cfg.clone();
-                if ucfg.ech_config_list.is_none()
+                if let Some(override_ech) = ech_override {
+                    ucfg.ech_config_list = Some(override_ech);
+                } else if ucfg.ech_config_list.is_none()
                     && let Some(dom) = ech_query_domain
                 {
                     let Some(res) = dial_opts.and_then(|o| o.attached_resolver()) else {
@@ -2614,5 +2762,55 @@ mod tests {
         let mut out = [0u8; 8];
         let n = ws2.read(&mut out).await.unwrap();
         assert_eq!(&out[..n], b"OK");
+    }
+
+    #[test]
+    fn extract_valid_ech_retry_configs_validates_rfc9849_list_through_anyhow_context() {
+        let mut body = Vec::new();
+        body.push(0x07);
+        body.extend_from_slice(&awgm_crypto::ech::HPKE_KEM_X25519_SHA256.to_be_bytes());
+        body.extend_from_slice(&32u16.to_be_bytes());
+        body.extend_from_slice(&[0x22u8; 32]);
+        body.extend_from_slice(&4u16.to_be_bytes());
+        body.extend_from_slice(&awgm_crypto::ech::HPKE_KDF_SHA256.to_be_bytes());
+        body.extend_from_slice(&awgm_crypto::ech::HPKE_AEAD_AES_128_GCM.to_be_bytes());
+        body.push(64);
+        let pub_name = b"cloudflare-ech.com";
+        body.push(pub_name.len() as u8);
+        body.extend_from_slice(pub_name);
+        body.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut cfg = Vec::new();
+        cfg.extend_from_slice(&awgm_crypto::ech::ECH_VERSION.to_be_bytes());
+        cfg.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        cfg.extend_from_slice(&body);
+        let mut valid_list = Vec::new();
+        valid_list.extend_from_slice(&(cfg.len() as u16).to_be_bytes());
+        valid_list.extend_from_slice(&cfg);
+
+        // Wrapped in anyhow::Context: valid ECHConfigList is extracted.
+        let wrapped = anyhow::Error::new(awgm_crypto::utls::EchRejectedError {
+            retry_configs: Some(valid_list.clone()),
+        })
+        .context("uTLS handshake failed");
+        assert_eq!(extract_valid_ech_retry_configs(&wrapped), Some(valid_list));
+
+        // Empty [0x00, 0x00] ECHConfigList must NOT trigger retry.
+        let empty_list = anyhow::Error::new(awgm_crypto::utls::EchRejectedError {
+            retry_configs: Some(vec![0x00, 0x00]),
+        })
+        .context("uTLS handshake failed");
+        assert!(extract_valid_ech_retry_configs(&empty_list).is_none());
+
+        // Unsupported ECH version must NOT trigger retry.
+        let bad_ver = anyhow::Error::new(awgm_crypto::utls::EchRejectedError {
+            retry_configs: Some(vec![0x00, 0x04, 0xfe, 0x0a, 0x00, 0x00]),
+        })
+        .context("uTLS handshake failed");
+        assert!(extract_valid_ech_retry_configs(&bad_ver).is_none());
+
+        // Unrelated timeout error must NOT trigger retry.
+        let unrelated = anyhow::anyhow!("uTLS handshake timeout");
+        assert!(extract_valid_ech_retry_configs(&unrelated).is_none());
     }
 }

@@ -15,7 +15,7 @@ use h2::{RecvStream as H2RecvStream, SendStream as H2SendStream};
 use http::{HeaderName, HeaderValue, Method, Request, Uri};
 use portable_atomic::AtomicU64;
 use quinn::{
-    ClientConfig, Connection, Endpoint, RecvStream as QuicRecvStream, SendStream as QuicSendStream,
+    Connection, Endpoint, RecvStream as QuicRecvStream, SendStream as QuicSendStream,
     TransportConfig,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
@@ -27,8 +27,11 @@ use awgm_crypto::utls::UtlsClientConfig;
 use awgm_proto::config::{OutboundConfig, validate_http_extra_headers};
 use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
-use crate::direct::{DialOptions, bind_udp_with_opts, dial_tcp_stream, resolve_target_with_opts};
-use crate::transport::{StreamSecurity, build_outbound_quic_crypto, resolve_dynamic_quic_crypto};
+use crate::direct::{DialOptions, bind_udp_with_opts, resolve_target_with_opts};
+use crate::transport::{
+    ResolvedQuicCrypto, StreamSecurity, build_outbound_quic_crypto, connect_quic_with_ech_retry,
+    resolve_dynamic_quic_crypto,
+};
 
 const NUM_FIRST_PADDINGS: usize = 8;
 const MAX_NAIVE_PAD_CHUNK: usize = 16_384;
@@ -47,7 +50,7 @@ pub struct NaiveOutbound {
     server: TargetAddr,
     sni: String,
     h2_security: StreamSecurity,
-    h3_quic_crypto: Arc<dyn quinn::crypto::ClientConfig>,
+    h3_quic_crypto: ResolvedQuicCrypto,
     h3_dynamic_ech: Option<(UtlsClientConfig, String)>,
     quic: bool,
     quic_congestion_control: Option<String>,
@@ -187,13 +190,12 @@ impl NaiveOutbound {
             }
         }
         // Dial + TLS/ECH outside pool mutex so DNS domain_resolver detours cannot self-deadlock `h2_pool`.
-        let tcp = dial_tcp_stream(&self.server, &self.dial_opts).await?;
         let label = format!("naive '{}'", self.tag);
         let tls_stream = self
             .h2_security
-            .wrap_stream_with_resolver(
-                tcp,
-                Some(&self.dial_opts),
+            .dial_and_wrap_with_resolver(
+                &self.server,
+                &self.dial_opts,
                 self.dial_opts.connect_timeout,
                 &label,
             )
@@ -409,7 +411,6 @@ impl NaiveOutbound {
             }
             *guard = None;
         }
-        let mut client_cfg = ClientConfig::new(quic_crypto);
         let mut transport = TransportConfig::default();
         transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
         transport.keep_alive_interval(Some(Duration::from_secs(10)));
@@ -432,7 +433,8 @@ impl NaiveOutbound {
                 }
             }
         }
-        client_cfg.transport_config(Arc::new(transport));
+        let transport = Arc::new(transport);
+        let label = format!("naive '{}'", self.tag);
 
         let sni_clean = self.sni.trim_start_matches('[').trim_end_matches(']');
         let mut last_err = None;
@@ -443,13 +445,16 @@ impl NaiveOutbound {
                 let std_udp = tokio_udp.into_std()?;
                 let ep_cfg = new_pure_endpoint_config()?;
                 let endpoint = Endpoint::new(ep_cfg, None, std_udp, Arc::new(quinn::TokioRuntime))?;
-                let connecting = endpoint
-                    .connect_with(client_cfg.clone(), server_sa, sni_clean)
-                    .with_context(|| format!("naive '{}' QUIC connect init failed", self.tag))?;
-                let conn = tokio::time::timeout(self.dial_opts.connect_timeout, connecting)
-                    .await
-                    .context("naive QUIC handshake timeout")?
-                    .context("naive QUIC handshake failed")?;
+                let conn = connect_quic_with_ech_retry(
+                    &endpoint,
+                    &quic_crypto,
+                    Arc::clone(&transport),
+                    server_sa,
+                    sni_clean,
+                    self.dial_opts.connect_timeout,
+                    &label,
+                )
+                .await?;
                 Ok::<(Endpoint, Connection), anyhow::Error>((endpoint, conn))
             }
             .await;

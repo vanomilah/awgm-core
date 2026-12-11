@@ -145,15 +145,14 @@ impl VlessOutbound {
     }
 
     async fn dial_transport_stream(&self, target: &TargetAddr, cmd: u8) -> Result<ProxyStream> {
-        let tcp = dial_tcp_stream(&self.server, &self.dial_opts)
-            .await
-            .with_context(|| format!("vless '{}' dial server {}", self.tag, self.server))?;
-
         let use_vision = self.vision && (cmd == VLESS_CMD_TCP || cmd == VLESS_CMD_MUX);
         let req_hdr = self.build_request_header(cmd, target, use_vision)?;
         let hs_timeout = self.dial_opts.connect_timeout;
 
         if use_vision && let StreamSecurity::Reality { cfg: rc, fragment } = &self.security {
+            let tcp = dial_tcp_stream(&self.server, &self.dial_opts)
+                .await
+                .with_context(|| format!("vless '{}' dial server {}", self.tag, self.server))?;
             let wire: ProxyStream = if *fragment {
                 Box::new(FragmentedTlsStream::new(tcp))
             } else {
@@ -174,7 +173,7 @@ impl VlessOutbound {
         let label = format!("vless '{}'", self.tag);
         let secured = self
             .security
-            .wrap_stream_with_resolver(tcp, Some(&self.dial_opts), hs_timeout, &label)
+            .dial_and_wrap_with_resolver(&self.server, &self.dial_opts, hs_timeout, &label)
             .await?;
         let (stream, consumed) = self
             .transport

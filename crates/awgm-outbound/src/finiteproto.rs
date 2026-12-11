@@ -30,7 +30,7 @@ use awgm_crypto::random_bytes;
 use awgm_proto::config::{OutboundConfig, TlsConfig, validate_finiteproto_v2_fields};
 use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
-use crate::direct::{DialOptions, dial_tcp_stream};
+use crate::direct::DialOptions;
 use crate::transport::{StreamSecurity, StreamTransport};
 
 const FP_PROTO_MAGIC: &[u8; 4] = b"FP01";
@@ -425,13 +425,10 @@ impl FpClientShared {
     }
     async fn dial_fresh_conn(&self) -> Result<BufferedConn> {
         let hs_timeout = self.dial_opts.connect_timeout;
-        let tcp = dial_tcp_stream(&self.server, &self.dial_opts)
-            .await
-            .with_context(|| format!("finiteproto '{}' dial server {}", self.tag, self.server))?;
         let label = format!("finiteproto '{}'", self.tag);
         let secured = self
             .security
-            .wrap_stream_with_resolver(tcp, Some(&self.dial_opts), hs_timeout, &label)
+            .dial_and_wrap_with_resolver(&self.server, &self.dial_opts, hs_timeout, &label)
             .await?;
         Ok(BufferedConn::new(secured))
     }

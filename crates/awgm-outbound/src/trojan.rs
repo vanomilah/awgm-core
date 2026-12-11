@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 use awgm_proto::config::OutboundConfig;
 use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
-use crate::direct::{DialOptions, dial_tcp_stream};
+use crate::direct::DialOptions;
 use crate::multiplex::{MuxOptions, MuxPool, sing_mux_target};
 use crate::replay::ReplayReader;
 use crate::transport::{StreamSecurity, StreamTransport};
@@ -89,14 +89,11 @@ impl TrojanOutbound {
     }
 
     async fn dial_underlay(&self, early_hdr: &[u8]) -> Result<(ProxyStream, usize)> {
-        let tcp = dial_tcp_stream(&self.server, &self.dial_opts)
-            .await
-            .with_context(|| format!("trojan '{}' dial server {}", self.tag, self.server))?;
         let hs_timeout = self.dial_opts.connect_timeout;
         let label = format!("trojan '{}'", self.tag);
         let secured = self
             .security
-            .wrap_stream_with_resolver(tcp, Some(&self.dial_opts), hs_timeout, &label)
+            .dial_and_wrap_with_resolver(&self.server, &self.dial_opts, hs_timeout, &label)
             .await?;
         self.transport
             .wrap(

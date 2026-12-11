@@ -19,7 +19,7 @@ use awgm_crypto::random_bytes;
 use awgm_proto::config::{OutboundConfig, TlsConfig};
 use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
-use crate::direct::{DialOptions, dial_tcp_stream, parse_duration_opt};
+use crate::direct::{DialOptions, parse_duration_opt};
 use crate::transport::{StreamSecurity, StreamTransport};
 use crate::uot::{UOT_V2_MAGIC_HOST, UotV2PacketStream, encode_uot_v2_request_header};
 
@@ -284,15 +284,12 @@ impl AnytlsOutbound {
 
         // Dial outside the pool lock so a cyclic `domain_resolver` detour or slow TLS handshake
         // cannot self-deadlock or block sibling callers waiting for an active session.
-        let tcp = dial_tcp_stream(&self.server, &self.dial_opts)
-            .await
-            .with_context(|| format!("anytls '{}' dial server {}", self.tag, self.server))?;
         let label = format!("anytls '{}'", self.tag);
         let tls_stream = self
             .security
-            .wrap_stream_with_resolver(
-                tcp,
-                Some(&self.dial_opts),
+            .dial_and_wrap_with_resolver(
+                &self.server,
+                &self.dial_opts,
                 self.dial_opts.connect_timeout,
                 &label,
             )

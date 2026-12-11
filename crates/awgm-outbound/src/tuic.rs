@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use portable_atomic::AtomicU64;
-use quinn::{ClientConfig, Connection, Endpoint, TransportConfig};
+use quinn::{Connection, Endpoint, TransportConfig};
 use tokio::sync::{Mutex, mpsc};
 
 use awgm_crypto::quic_crypto::new_pure_endpoint_config;
@@ -19,7 +19,10 @@ use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
 use crate::direct::{DialOptions, bind_udp_with_opts, resolve_target_with_opts};
 use crate::hysteria2::QuinnBiStream;
-use crate::transport::{build_outbound_quic_crypto, resolve_dynamic_quic_crypto};
+use crate::transport::{
+    ResolvedQuicCrypto, build_outbound_quic_crypto, connect_quic_with_ech_retry,
+    resolve_dynamic_quic_crypto,
+};
 
 const TUIC_VERSION: u8 = 0x05;
 const TUIC_CMD_AUTH: u8 = 0x00;
@@ -35,7 +38,7 @@ pub struct TuicOutbound {
     tag: String,
     server: TargetAddr,
     sni: String,
-    quic_crypto: Arc<dyn quinn::crypto::ClientConfig>,
+    quic_crypto: ResolvedQuicCrypto,
     dynamic_ech: Option<(UtlsClientConfig, String)>,
     uuid: [u8; 16],
     password: String,
@@ -175,16 +178,16 @@ impl TuicOutbound {
     async fn connect_fresh_addrs(
         &self,
         addrs: &[SocketAddr],
-        quic_crypto: Arc<dyn quinn::crypto::ClientConfig>,
+        quic_crypto: ResolvedQuicCrypto,
         epoch: u32,
     ) -> Result<TuicSession> {
-        let mut client_cfg = ClientConfig::new(quic_crypto);
         let mut transport = TransportConfig::default();
         transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
         transport.keep_alive_interval(Some(Duration::from_secs(10)));
         transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
         transport.datagram_send_buffer_size(2 * 1024 * 1024);
-        client_cfg.transport_config(Arc::new(transport));
+        let transport = Arc::new(transport);
+        let label = format!("tuic '{}'", self.tag);
 
         let mut last_err = None;
         let mut connected = None;
@@ -197,13 +200,16 @@ impl TuicOutbound {
                     tokio_udp.into_std()?,
                     Arc::new(quinn::TokioRuntime),
                 )?;
-                let connecting = endpoint
-                    .connect_with(client_cfg.clone(), server_sa, &self.sni)
-                    .with_context(|| format!("tuic '{}' QUIC connect init failed", self.tag))?;
-                let conn = tokio::time::timeout(self.dial_opts.connect_timeout, connecting)
-                    .await
-                    .context("tuic QUIC handshake timeout")?
-                    .context("tuic QUIC handshake failed")?;
+                let conn = connect_quic_with_ech_retry(
+                    &endpoint,
+                    &quic_crypto,
+                    Arc::clone(&transport),
+                    server_sa,
+                    &self.sni,
+                    self.dial_opts.connect_timeout,
+                    &label,
+                )
+                .await?;
                 Ok::<(Endpoint, Connection), anyhow::Error>((endpoint, conn))
             }
             .await;
