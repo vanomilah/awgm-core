@@ -1105,6 +1105,69 @@ impl RuntimeConfig {
     }
 }
 
+#[cfg(target_pointer_width = "32")]
+const FP_REPLAY_CACHE_MAX: usize = 4096;
+#[cfg(not(target_pointer_width = "32"))]
+const FP_REPLAY_CACHE_MAX: usize = 16_384;
+const FP_REPLAY_TTL_MS: i64 = (FP_AUTH_SKEW_MS as i64) * 2 + 1_000;
+
+struct FpReplayCache {
+    entries: HashMap<[u8; 32], i64>,
+    order: VecDeque<([u8; 32], i64)>,
+}
+
+impl FpReplayCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn prune(&mut self, now_ms: i64) {
+        while let Some(&(k, exp)) = self.order.front() {
+            if exp > now_ms && self.entries.len() <= FP_REPLAY_CACHE_MAX {
+                break;
+            }
+            self.order.pop_front();
+            if self.entries.get(&k).copied() == Some(exp) {
+                self.entries.remove(&k);
+            }
+        }
+        if self.entries.len() > FP_REPLAY_CACHE_MAX {
+            self.entries.retain(|_, &mut exp| exp > now_ms);
+            while self.entries.len() > FP_REPLAY_CACHE_MAX {
+                if let Some((k, exp)) = self.order.pop_front() {
+                    if self.entries.get(&k).copied() == Some(exp) {
+                        self.entries.remove(&k);
+                    }
+                } else {
+                    self.entries.clear();
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if `key` is fresh and was inserted; `false` if it was already seen
+    /// within its replay window.
+    fn check_and_insert(&mut self, key: [u8; 32], now_ms: i64) -> bool {
+        self.prune(now_ms);
+        if let Some(&exp) = self.entries.get(&key)
+            && exp > now_ms
+        {
+            return false;
+        }
+        let exp = now_ms.saturating_add(FP_REPLAY_TTL_MS);
+        self.entries.insert(key, exp);
+        self.order.push_back((key, exp));
+        if self.entries.len() > FP_REPLAY_CACHE_MAX {
+            self.prune(now_ms);
+        }
+        true
+    }
+}
+
 /// Native FiniteProto (`FP01` / `fp/1`) server.
 pub struct FpServer {
     config: RwLock<Arc<RuntimeConfig>>,
@@ -1112,6 +1175,7 @@ pub struct FpServer {
     guard: Arc<ServerClientGuard>,
     outbound: Arc<dyn Outbound>,
     table: Mutex<FpTable>,
+    replay_cache: Mutex<FpReplayCache>,
     budget: Arc<GlobalBufBudget>,
     conn_sem: Arc<Semaphore>,
     preauth_body_sem: Arc<Semaphore>,
@@ -1149,6 +1213,7 @@ impl FpServer {
             guard,
             outbound,
             table: Mutex::new(FpTable::new()),
+            replay_cache: Mutex::new(FpReplayCache::new()),
             budget: Arc::new(GlobalBufBudget::new(max_global)),
             conn_sem: Arc::new(Semaphore::new(FP_MAX_CONCURRENT_CONNS)),
             preauth_body_sem: Arc::new(Semaphore::new(FP_MAX_CONCURRENT_PREAUTH_BODIES)),
@@ -1172,6 +1237,7 @@ impl FpServer {
             guard,
             outbound,
             table: Mutex::new(FpTable::new()),
+            replay_cache: Mutex::new(FpReplayCache::new()),
             budget: Arc::new(GlobalBufBudget::new(max_global)),
             conn_sem: Arc::new(Semaphore::new(FP_MAX_CONCURRENT_CONNS)),
             preauth_body_sem: Arc::new(Semaphore::new(FP_MAX_CONCURRENT_PREAUTH_BODIES)),
@@ -1688,7 +1754,8 @@ impl FpServer {
         };
 
         // 4. Full X-FP-Auth HMAC verification -> 401 UNAUTHORIZED on any failure.
-        let Some(matched_cred) = verify_fp_auth(&req, &cfg.credentials, &raw_fp_bytes, now_ms)
+        let Some((matched_cred, replay_key)) =
+            verify_fp_auth(&req, &cfg.credentials, &raw_fp_bytes, now_ms)
         else {
             // Free the unauthenticated body buffer BEFORE releasing `preauth_body_permit` and
             // awaiting the 401 write so slow/stalled writers cannot accumulate 256 KiB per conn.
@@ -1730,6 +1797,52 @@ impl FpServer {
                     && keep_alive;
             }
         };
+
+        // 5b. Nonce replay protection within the ±5 min auth skew window.
+        // Exact replays are rejected with 401, except idempotent HTTP retries of an `FP_OP_OPEN`
+        // whose `OpenIdKey` still maps to an active session — served directly via
+        // `wait_idempotent_open` without re-entering `handle_open`, DNS, or `ServerClientGuard`.
+        let is_fresh_nonce = {
+            let mut rc = self.replay_cache.lock().unwrap_or_else(|e| e.into_inner());
+            rc.check_and_insert(replay_key, now_ms)
+        };
+        if !is_fresh_nonce {
+            if fpreq.op == FP_OP_OPEN
+                && let Some(existing) = self.find_idempotent_session(&OpenIdKey::new(
+                    &matched_cred.client_id,
+                    &matched_cred.secret,
+                    fpreq.sid,
+                ))
+            {
+                let (http_code, http_reason, resp_env) =
+                    wait_idempotent_open(&existing, fpreq.sid, stop).await;
+                return write_fp_response(
+                    writer,
+                    http_code,
+                    http_reason,
+                    &resp_env,
+                    is_head,
+                    keep_alive,
+                    stop,
+                )
+                .await
+                .is_ok()
+                    && keep_alive;
+            }
+            let eresp = FpResponseEnvelope::error(FP_STATUS_UNAUTHORIZED, 0, [0u8; 16], 0);
+            return write_fp_response(
+                writer,
+                401,
+                "Unauthorized",
+                &eresp,
+                is_head,
+                keep_alive,
+                stop,
+            )
+            .await
+            .is_ok()
+                && keep_alive;
+        }
 
         if is_head && fpreq.max_down_bytes as usize > FP_HEAD_MAX_DOWN_BYTES {
             fpreq.max_down_bytes = FP_HEAD_MAX_DOWN_BYTES as u32;
@@ -3514,7 +3627,7 @@ fn verify_fp_auth(
     creds: &[FpCredential],
     raw_fp_bytes: &[u8],
     now_ms: i64,
-) -> Option<FpCredential> {
+) -> Option<(FpCredential, [u8; 32])> {
     let auth = req.fp_auth.as_deref()?;
     let mut parts = auth.split(':');
     let client_id = parts.next()?;
@@ -3578,7 +3691,17 @@ fn verify_fp_auth(
             matched = Some(cred.clone());
         }
     }
-    matched
+    let cred = matched?;
+    let mut rk = Sha256::new();
+    rk.update(cred.client_id.to_ascii_lowercase().as_bytes());
+    rk.update([0u8]);
+    rk.update(ts_str.as_bytes());
+    rk.update([0u8]);
+    rk.update(nonce_hex.as_bytes());
+    rk.update([0u8]);
+    rk.update(got_sig);
+    let replay_key: [u8; 32] = rk.finalize().into();
+    Some((cred, replay_key))
 }
 
 fn is_trusted_proxy_ip(ip: IpAddr, trusted: &[IpAddr]) -> bool {
@@ -3749,6 +3872,7 @@ async fn read_http_head<R: AsyncBufRead + Unpin>(
     let mut fp_data_raw = String::new();
     let mut xff_parts: Vec<String> = Vec::new();
     let mut cf_ip: Option<String> = None;
+    let mut cf_ip_count = 0usize;
 
     loop {
         let rem_hdr = FP_MAX_HEADER_BYTES.saturating_sub(header_bytes);
@@ -3830,8 +3954,13 @@ async fn read_http_head<R: AsyncBufRead + Unpin>(
             if !val.is_empty() {
                 xff_parts.push(val.to_string());
             }
-        } else if name.eq_ignore_ascii_case("cf-connecting-ip") && !val.is_empty() {
-            cf_ip = Some(val.to_string());
+        } else if name.eq_ignore_ascii_case("cf-connecting-ip") {
+            cf_ip_count += 1;
+            if cf_ip_count == 1 && !val.is_empty() && !val.contains(',') {
+                cf_ip = Some(val.to_string());
+            } else {
+                cf_ip = None;
+            }
         }
     }
 
@@ -5857,5 +5986,14 @@ mod tests {
         stop.cancel();
         udp_task.abort();
         let _ = srv_task.await;
+    }
+
+    #[test]
+    fn fp_replay_cache_rejects_duplicate_and_expires_after_ttl() {
+        let mut rc = FpReplayCache::new();
+        let key = [0x42u8; 32];
+        assert!(rc.check_and_insert(key, 1_000));
+        assert!(!rc.check_and_insert(key, 1_000 + FP_REPLAY_TTL_MS - 1));
+        assert!(rc.check_and_insert(key, 1_000 + FP_REPLAY_TTL_MS));
     }
 }

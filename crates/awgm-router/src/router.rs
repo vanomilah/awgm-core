@@ -168,8 +168,7 @@ fn parse_sniff_timeout(raw: Option<&str>) -> Duration {
         v.trim()
             .parse::<f64>()
             .ok()
-            .filter(|f| f.is_finite() && *f >= 0.0)
-            .map(Duration::from_secs_f64)
+            .and_then(|f| Duration::try_from_secs_f64(f).ok())
     } else if let Some(v) = s.strip_suffix('m') {
         v.trim()
             .parse::<u64>()
@@ -467,10 +466,12 @@ impl CompiledRule {
                 .map(|k| k.trim().to_ascii_lowercase())
                 .filter(|k| !k.is_empty())
                 .collect();
+            const MAX_ROUTE_REGEX_SIZE: usize = 256 * 1024;
             let mut domain_regexes = Vec::with_capacity(r.domain_regex.0.len());
             for pat in &r.domain_regex.0 {
                 let re = RegexBuilder::new(pat)
                     .case_insensitive(true)
+                    .size_limit(MAX_ROUTE_REGEX_SIZE)
                     .build()
                     .with_context(|| format!("invalid route domain_regex '{pat}'"))?;
                 domain_regexes.push(re);
@@ -1741,5 +1742,17 @@ mod tests {
             ..normal_ctx
         };
         assert_eq!(router.route(&blocked_ctx).outbound, "block");
+    }
+
+    #[test]
+    fn parse_sniff_timeout_handles_overflowing_f64_without_panic() {
+        assert_eq!(parse_sniff_timeout(Some("1e30s")), DEFAULT_SNIFF_TIMEOUT);
+        assert_eq!(parse_sniff_timeout(Some("-5s")), DEFAULT_SNIFF_TIMEOUT);
+        assert_eq!(parse_sniff_timeout(Some("NaNs")), DEFAULT_SNIFF_TIMEOUT);
+        assert_eq!(parse_sniff_timeout(Some("infs")), DEFAULT_SNIFF_TIMEOUT);
+        assert_eq!(
+            parse_sniff_timeout(Some("1.5s")),
+            Duration::from_millis(1500)
+        );
     }
 }

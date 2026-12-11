@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
@@ -2492,7 +2493,7 @@ fn restore_receive_window(session: &Session, stream_id: u32, n: u32) {
 }
 
 struct ManagerState {
-    profiles: Vec<CompiledProfile>,
+    profiles: Arc<Vec<CompiledProfile>>,
     bootstraps: HashMap<[u8; 32], BootstrapEntry>,
     sessions: HashMap<[u8; 32], Arc<Session>>,
     closed_tokens: HashMap<[u8; 32], Instant>,
@@ -2557,7 +2558,7 @@ impl TgWebProxyServer {
             metrics: Arc::new(TgWebMetrics::default()),
             global_space_notify: Arc::new(Notify::new()),
             state: RwLock::new(ManagerState {
-                profiles: compiled,
+                profiles: Arc::new(compiled),
                 bootstraps: HashMap::new(),
                 sessions: HashMap::new(),
                 closed_tokens: HashMap::new(),
@@ -2600,8 +2601,8 @@ impl TgWebProxyServer {
     pub fn apply_prepared_profiles(&self, prepared: PreparedTgWebProfiles) {
         let to_close: Vec<Arc<Session>> = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-            st.profiles = prepared.compiled;
-            let current_profiles = st.profiles.clone();
+            st.profiles = Arc::new(prepared.compiled);
+            let current_profiles = Arc::clone(&st.profiles);
             st.bootstraps.retain(|_, b| {
                 current_profiles
                     .iter()
@@ -2651,7 +2652,7 @@ impl TgWebProxyServer {
         }
         let prefix = u64::from_le_bytes(candidate32[..8].try_into().ok()?);
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-        for p in &st.profiles {
+        for p in st.profiles.iter() {
             if p.capability_prefix == prefix && bool::from(p.capability.ct_eq(candidate32)) {
                 return Some(p.clone());
             }
@@ -2690,15 +2691,20 @@ impl TgWebProxyServer {
             }
         }
 
-        // 2. Sliding 43-char base64url scan across raw target, Host, and every header name & value
-        //    under a single RwLock read guard to prevent per-window lock contention / starvation.
-        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-        if self.scan_string_for_secret_with_profiles(&st.profiles, &req.raw_target) {
+        // 2. Sliding 43-char base64url scan across raw target and headers using a lock-free
+        //    Arc snapshot of profiles so scanning never holds `self.state.read()` or starves
+        //    writers, while scanning the entire bounded (16 KiB) request head without fail-open
+        //    truncation that could leak secrets to `PublicCoverMode::Upstream`.
+        let profiles = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(&st.profiles)
+        };
+        if self.scan_string_for_secret_with_profiles(&profiles, &req.raw_target) {
             return true;
         }
         for (k, v) in &req.headers {
-            if self.scan_string_for_secret_with_profiles(&st.profiles, k)
-                || self.scan_string_for_secret_with_profiles(&st.profiles, v)
+            if self.scan_string_for_secret_with_profiles(&profiles, k)
+                || self.scan_string_for_secret_with_profiles(&profiles, v)
             {
                 return true;
             }
@@ -2708,8 +2714,11 @@ impl TgWebProxyServer {
 
     #[cfg(test)]
     fn scan_string_for_secret(&self, raw: &str) -> bool {
-        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-        self.scan_string_for_secret_with_profiles(&st.profiles, raw)
+        let profiles = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(&st.profiles)
+        };
+        self.scan_string_for_secret_with_profiles(&profiles, raw)
     }
 
     fn scan_string_for_secret_with_profiles(
@@ -2717,11 +2726,18 @@ impl TgWebProxyServer {
         profiles: &[CompiledProfile],
         raw: &str,
     ) -> bool {
-        let unescaped = single_percent_unescape(raw);
+        if raw.len() < 43 {
+            return false;
+        }
+        let unescaped: Cow<'_, str> = if raw.contains('%') {
+            Cow::Owned(single_percent_unescape(raw))
+        } else {
+            Cow::Borrowed(raw)
+        };
         let bytes = unescaped.as_bytes();
         // Use lenient trailing-bits base64url decoder inside the secret scanner so
         // trailing unrelated characters after a 43-char secret never cause false negatives.
-        let lenient_b64 = GeneralPurpose::new(
+        const LENIENT_B64: GeneralPurpose = GeneralPurpose::new(
             &base64::alphabet::URL_SAFE,
             GeneralPurposeConfig::new()
                 .with_decode_allow_trailing_bits(true)
@@ -2752,12 +2768,12 @@ impl TgWebProxyServer {
                 if sub.len() < 43 {
                     continue;
                 }
-                if let Ok(decoded) = lenient_b64.decode(sub) {
+                if let Ok(decoded) = LENIENT_B64.decode(sub) {
                     let mut off = 0usize;
                     while off + 32 <= decoded.len() {
                         let slice = &decoded[off..off + 32];
-                        if self.token_signer.classify(slice) != TokenClass::External
-                            || Self::has_capability_in_profiles(profiles, slice)
+                        if Self::has_capability_in_profiles(profiles, slice)
+                            || self.token_signer.classify(slice) != TokenClass::External
                         {
                             return true;
                         }
@@ -2862,14 +2878,21 @@ impl TgWebProxyServer {
         listener: TcpListener,
         shutdown: CancellationToken,
     ) -> Result<()> {
+        const MAX_ADMIN_CONNS: usize = 16;
+        let admin_sem = Arc::new(Semaphore::new(MAX_ADMIN_CONNS));
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => return Ok(()),
                 res = listener.accept() => match res {
                     Ok((stream, _)) => {
+                        let Ok(permit) = Arc::clone(&admin_sem).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         let srv = Arc::clone(self);
                         let sd = shutdown.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let _ = srv.handle_admin_conn(stream, sd).await;
                         });
                     }
@@ -2927,7 +2950,7 @@ impl TgWebProxyServer {
                 .await;
             }
             "/readyz" => {
-                let tcp_backends: Vec<SocketAddr> = {
+                let tcp_backends: BTreeSet<SocketAddr> = {
                     let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                     st.profiles
                         .iter()
@@ -2937,12 +2960,20 @@ impl TgWebProxyServer {
                         })
                         .collect()
                 };
+                let readyz_deadline =
+                    Instant::now() + self.timeouts.backend_dial.max(Duration::from_secs(10));
                 let mut ok = true;
                 for sa in tcp_backends {
+                    let rem = readyz_deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        ok = false;
+                        break;
+                    }
+                    let step = self.timeouts.backend_dial.min(rem);
                     let dial_res = tokio::select! {
                         biased;
                         _ = shutdown.cancelled() => return Ok(()),
-                        r = timeout(self.timeouts.backend_dial, TcpStream::connect(sa)) => r,
+                        r = timeout(step, TcpStream::connect(sa)) => r,
                     };
                     if !matches!(dial_res, Ok(Ok(_))) {
                         ok = false;
@@ -3109,7 +3140,9 @@ impl TgWebProxyServer {
                 self.serve_down(reader.into_inner(), &req, &client_ip, shutdown)
                     .await
             }
-            ("GET", "api/v1/ws") => self.serve_ws(reader, &req, &client_ip, shutdown).await,
+            ("GET", "api/v1/ws") => {
+                Box::pin(self.serve_ws(reader, &req, &client_ip, shutdown)).await
+            }
             _ => {
                 let _ = write_internal_404(&mut reader.into_inner(), &shutdown).await;
                 Ok(())
@@ -4781,11 +4814,18 @@ fn extract_client_ip(
     if !is_trusted_proxy_ip(peer_ip, trusted_proxies) {
         return peer_ip.to_string();
     }
-    if trust_cf_connecting_ip
-        && let Some(v) = req.first_header("cf-connecting-ip")
-        && let Some(ip) = parse_client_ip(v)
-    {
-        return normalize_peer_ip(ip).to_string();
+    if trust_cf_connecting_ip {
+        let mut cf_vals = req
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("cf-connecting-ip"))
+            .map(|(_, v)| v.as_str());
+        if let (Some(v), None) = (cf_vals.next(), cf_vals.next())
+            && !v.contains(',')
+            && let Some(ip) = parse_client_ip(v)
+        {
+            return normalize_peer_ip(ip).to_string();
+        }
     }
     // Combine all X-Forwarded-For headers in arrival order and walk right-to-left skipping trusted proxies.
     let xff_vals: Vec<&str> = req
@@ -4805,11 +4845,6 @@ fn extract_client_ip(
                 return norm.to_string();
             }
         }
-    }
-    if let Some(v) = req.first_header("x-real-ip")
-        && let Some(ip) = parse_client_ip(v)
-    {
-        return normalize_peer_ip(ip).to_string();
     }
     peer_ip.to_string()
 }
@@ -4883,16 +4918,32 @@ impl WsStreamReader {
     }
 
     async fn read_exact_bytes(&mut self, n: usize) -> io::Result<Vec<u8>> {
-        while self.buf.len() < n {
-            let mut tmp = [0u8; 4096];
-            let got = self.rd.read(&mut tmp).await?;
-            if got == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "WS EOF"));
-            }
-            self.buf.extend_from_slice(&tmp[..got]);
+        if n == 0 {
+            return Ok(Vec::new());
         }
-        let out = self.buf[..n].to_vec();
-        self.buf.drain(..n);
+        // Grow `out` incrementally as bytes actually arrive on the socket so a 14-byte WS
+        // header claiming `max_bytes` (2 MiB) followed by stall/EOF cannot preallocate 2 MiB,
+        // while keeping the scratch buffer on the heap (safe for 128 KiB MIPS32 stacks).
+        let mut out = Vec::with_capacity(n.min(4096));
+        if !self.buf.is_empty() {
+            let take = self.buf.len().min(n);
+            out.extend_from_slice(&self.buf[..take]);
+            self.buf.drain(..take);
+            if self.buf.is_empty() && self.buf.capacity() > 16_384 {
+                self.buf = Vec::new();
+            }
+        }
+        if out.len() < n {
+            let mut tmp = vec![0u8; (n - out.len()).min(8192)];
+            while out.len() < n {
+                let want = (n - out.len()).min(tmp.len());
+                let got = self.rd.read(&mut tmp[..want]).await?;
+                if got == 0 {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "WS EOF"));
+                }
+                out.extend_from_slice(&tmp[..got]);
+            }
+        }
         Ok(out)
     }
 
@@ -4968,7 +5019,11 @@ impl WsStreamReader {
                     }
                     self.in_binary = true;
                     self.frag_count = 0;
-                    self.frag_buf.clear();
+                    if self.frag_buf.capacity() > 16_384 {
+                        self.frag_buf = Vec::new();
+                    } else {
+                        self.frag_buf.clear();
+                    }
                     self.frag_buf.extend_from_slice(&payload);
                 }
                 0x00 => {

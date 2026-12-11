@@ -1184,34 +1184,54 @@ fn spawn_remote_ruleset_updaters(
                 .await
                 {
                     Ok(bytes) => {
-                        match awgm_router::ruleset::RuleSetData::from_bytes(
-                            &bytes,
-                            &format,
-                            cache_path.as_deref(),
-                            &tag,
-                        ) {
-                            Ok(parsed) => {
-                                if let Some(ref p) = cache_path {
-                                    let path = std::path::Path::new(p);
-                                    if let Some(parent) = path.parent()
-                                        && !parent.as_os_str().is_empty()
-                                    {
-                                        let _ = std::fs::create_dir_all(parent);
-                                    }
-                                    let tmp = format!("{p}.tmp");
-                                    if std::fs::write(&tmp, &bytes).is_ok() {
-                                        let _ = std::fs::rename(&tmp, path);
-                                    }
+                        let byte_len = bytes.len();
+                        let fmt_c = format.clone();
+                        let cache_c = cache_path.clone();
+                        let tag_c = tag.clone();
+                        let parse_res = tokio::task::spawn_blocking(move || {
+                            let parsed = awgm_router::ruleset::RuleSetData::from_bytes(
+                                &bytes,
+                                &fmt_c,
+                                cache_c.as_deref(),
+                                &tag_c,
+                            )?;
+                            if let Some(ref p) = cache_c {
+                                let path = std::path::Path::new(p);
+                                if let Some(parent) = path.parent()
+                                    && !parent.as_os_str().is_empty()
+                                {
+                                    let _ = std::fs::create_dir_all(parent);
                                 }
+                                let tmp = format!("{p}.tmp");
+                                if let Err(e) = std::fs::write(&tmp, &bytes) {
+                                    let _ = std::fs::remove_file(&tmp);
+                                    log::warn!(
+                                        "remote rule_set '{tag_c}' cache write '{tmp}' failed: {e}"
+                                    );
+                                } else if let Err(e) = std::fs::rename(&tmp, path) {
+                                    let _ = std::fs::remove_file(&tmp);
+                                    log::warn!(
+                                        "remote rule_set '{tag_c}' cache rename '{tmp}' -> '{p}' failed: {e}"
+                                    );
+                                }
+                            }
+                            Ok::<awgm_router::ruleset::RuleSetData, anyhow::Error>(parsed)
+                        })
+                        .await;
+                        match parse_res {
+                            Ok(Ok(parsed)) => {
                                 router_c.update_rule_set(tag.clone(), parsed);
                                 log::info!(
-                                    "remote rule_set '{tag}' updated ({} bytes from {url})",
-                                    bytes.len()
+                                    "remote rule_set '{tag}' updated ({byte_len} bytes from {url})"
                                 );
                                 tokio::time::sleep(interval).await;
                             }
-                            Err(e) => {
+                            Ok(Err(e)) => {
                                 log::warn!("remote rule_set '{tag}' parse failed: {e:#}");
+                                tokio::time::sleep(Duration::from_secs(300)).await;
+                            }
+                            Err(e) => {
+                                log::warn!("remote rule_set '{tag}' parse worker panicked: {e}");
                                 tokio::time::sleep(Duration::from_secs(300)).await;
                             }
                         }

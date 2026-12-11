@@ -1252,6 +1252,69 @@ fn handle_desync_stats_cmd(pool: &FircPoolOutbound, path: &str, clear: bool) -> 
     true
 }
 
+const MAX_CTL_LINE_BYTES: usize = 64 * 1024;
+#[cfg(target_pointer_width = "32")]
+const MAX_FIRC_TCP_CONNS: usize = 512;
+#[cfg(not(target_pointer_width = "32"))]
+const MAX_FIRC_TCP_CONNS: usize = 1024;
+
+/// Reads a single UTF-8 line from `reader` into `out` without ever allocating more than
+/// `max_bytes` bytes (preventing OOM on malformed newline-less stdin/control streams).
+/// Returns `Ok(0)` on clean EOF, `Ok(n)` with bytes read, or `Err(InvalidData)` if the line
+/// exceeds `max_bytes` or contains invalid UTF-8.
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    out.clear();
+    if out.capacity() > 8192 {
+        out.shrink_to(8192);
+    }
+    let mut raw = Vec::new();
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if raw.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "control line exceeds maximum length",
+                ));
+            }
+            raw.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        }
+        let take = avail.len();
+        if raw.len().saturating_add(take) > max_bytes {
+            reader.consume(take);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "control line exceeds maximum length",
+            ));
+        }
+        raw.extend_from_slice(avail);
+        reader.consume(take);
+    }
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    let s = String::from_utf8(raw)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let n = s.len();
+    *out = s;
+    Ok(n)
+}
+
 fn spawn_stdin_reader(initial_done_rx: std::sync::mpsc::Receiver<()>) -> mpsc::Receiver<CtlCmd> {
     let (tx, rx) = mpsc::channel::<CtlCmd>(64);
     std::thread::spawn(move || {
@@ -1263,8 +1326,7 @@ fn spawn_stdin_reader(initial_done_rx: std::sync::mpsc::Receiver<()>) -> mpsc::R
         let mut reader = stdin.lock();
         let mut line = String::new();
         loop {
-            line.clear();
-            match reader.read_line(&mut line) {
+            match read_line_bounded(&mut reader, &mut line, MAX_CTL_LINE_BYTES) {
                 Ok(0) | Err(_) => {
                     let _ = tx.blocking_send(CtlCmd::Eof);
                     break;
@@ -1343,11 +1405,12 @@ fn read_block<R: BufRead>(
 ) -> ReadBlock<Vec<String>> {
     let mut lines = Vec::new();
     let mut total_bytes = 0usize;
+    let mut skipped_bytes = 0usize;
     let mut truncated = false;
     let mut buf = String::new();
+    let skip_cap = max_bytes.saturating_mul(2).max(MAX_CTL_LINE_BYTES);
     loop {
-        buf.clear();
-        match reader.read_line(&mut buf) {
+        match read_line_bounded(reader, &mut buf, MAX_CTL_LINE_BYTES) {
             Ok(0) | Err(_) => return ReadBlock::Eof,
             Ok(n) => {
                 let trimmed = buf.trim_end_matches(['\r', '\n']);
@@ -1361,6 +1424,10 @@ fn read_block<R: BufRead>(
                     return ReadBlock::Ok(lines);
                 }
                 if truncated {
+                    skipped_bytes = skipped_bytes.saturating_add(n);
+                    if skipped_bytes > skip_cap {
+                        return ReadBlock::Eof;
+                    }
                     continue;
                 }
                 total_bytes = total_bytes.saturating_add(n);
@@ -1883,8 +1950,7 @@ fn load_standalone_lines(args: &FircArgs) -> Result<Vec<String>> {
             let mut buf = String::new();
             let mut total_bytes = 0usize;
             loop {
-                buf.clear();
-                match reader.read_line(&mut buf) {
+                match read_line_bounded(&mut reader, &mut buf, MAX_CTL_LINE_BYTES) {
                     Ok(0) => break,
                     Ok(n) => {
                         total_bytes = total_bytes.saturating_add(n);
@@ -1902,8 +1968,18 @@ fn load_standalone_lines(args: &FircArgs) -> Result<Vec<String>> {
         } else if is_supported_link_scheme(src) {
             lines.push(src.clone());
         } else {
-            let content = std::fs::read_to_string(src)
+            use std::io::Read as _;
+            let file = std::fs::File::open(src)
                 .with_context(|| format!("failed to read node source '{src}'"))?;
+            let mut raw = Vec::new();
+            file.take(CTL_STDIN_MAX as u64 + 1)
+                .read_to_end(&mut raw)
+                .with_context(|| format!("failed to read node source '{src}'"))?;
+            if raw.len() > CTL_STDIN_MAX {
+                bail!("node source '{src}' exceeds {CTL_STDIN_MAX} bytes limit");
+            }
+            let content = String::from_utf8(raw)
+                .with_context(|| format!("node source '{src}' is not valid UTF-8"))?;
             for l in content.lines() {
                 let t = l.trim();
                 if !t.is_empty() && !t.starts_with('#') {
@@ -2410,6 +2486,7 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                 let map_c = Arc::clone(&ctl_map);
                 let flows_c = Arc::clone(&tcp_flows);
                 let emit_c = Arc::clone(&emitter);
+                let tcp_sem = Arc::new(tokio::sync::Semaphore::new(MAX_FIRC_TCP_CONNS));
                 bg_handles.push(tokio::spawn(async move {
                     loop {
                         let (stream, peer) = match listener.accept().await {
@@ -2427,6 +2504,13 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                                 }
                             },
                         };
+                        let Ok(_conn_permit) = Arc::clone(&tcp_sem).try_acquire_owned() else {
+                            log::debug!(
+                                "firc-worker --tcp-port concurrency limit ({MAX_FIRC_TCP_CONNS}) reached; dropping {peer}"
+                            );
+                            drop(stream);
+                            continue;
+                        };
                         let peer = normalize_sockaddr(peer);
                         let _ = stream.set_nodelay(true);
                         let rt_t = Arc::clone(&rt_c);
@@ -2434,6 +2518,7 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                         let flows_t = Arc::clone(&flows_c);
                         let emit_t = Arc::clone(&emit_c);
                         tokio::spawn(async move {
+                            let _permit = _conn_permit;
                             let Ok(local_raw) = stream.local_addr() else {
                                 return;
                             };
