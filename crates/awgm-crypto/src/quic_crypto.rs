@@ -1216,7 +1216,9 @@ impl Session for UtlsQuicSession {
             let msg: Vec<u8> = self.hs_rx_buf.drain(..4 + msg_len).collect();
             self.engine.process_handshake_message(&msg).map_err(|e| {
                 let msg_s = e.to_string();
-                let code = if msg_s.contains("KeyUpdate") || msg_s.contains("expected ") {
+                let code = if e.downcast_ref::<crate::utls::EchRejectedError>().is_some() {
+                    TransportErrorCode::crypto(0x79) // ech_required (RFC 9849 §6.1.6)
+                } else if msg_s.contains("KeyUpdate") || msg_s.contains("expected ") {
                     TransportErrorCode::crypto(0x0a) // unexpected_message
                 } else {
                     TransportErrorCode::crypto(0x28) // handshake_failure

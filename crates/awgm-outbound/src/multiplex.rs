@@ -665,7 +665,7 @@ impl AsyncWrite for H2RawStream {
 
 impl H2MuxSession {
     async fn connect(underlay: ProxyStream) -> Result<Self> {
-        let (send, h2_conn) = tokio::time::timeout(
+        let (send, mut h2_conn) = tokio::time::timeout(
             MUX_HANDSHAKE_TIMEOUT,
             h2::client::Builder::new()
                 .initial_window_size(H2_STREAM_WINDOW)
@@ -679,8 +679,34 @@ impl H2MuxSession {
 
         let closed = Arc::new(AtomicBool::new(false));
         let closed_bg = Arc::clone(&closed);
+        let ping_pong = h2_conn.ping_pong();
         tokio::spawn(async move {
-            let _ = h2_conn.await;
+            if let Some(mut pp) = ping_pong {
+                let ping_fut = async move {
+                    let mut interval = tokio::time::interval(Duration::from_secs(30));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        if !matches!(
+                            tokio::time::timeout(
+                                Duration::from_secs(10),
+                                pp.ping(h2::Ping::opaque()),
+                            )
+                            .await,
+                            Ok(Ok(_))
+                        ) {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = h2_conn => {}
+                    _ = ping_fut => {}
+                }
+            } else {
+                let _ = h2_conn.await;
+            }
             closed_bg.store(true, Ordering::Release);
         });
 
@@ -695,11 +721,9 @@ impl H2MuxSession {
         if self.closed.load(Ordering::Acquire) {
             bail!("h2mux session closed");
         }
-        let mut ready = self
-            .send
-            .clone()
-            .ready()
+        let mut ready = tokio::time::timeout(MUX_HANDSHAKE_TIMEOUT, self.send.clone().ready())
             .await
+            .context("h2mux session ready timeout")?
             .context("h2mux session not ready")?;
         let req = http::Request::builder()
             .method(http::Method::CONNECT)
@@ -996,10 +1020,9 @@ impl FramedMuxSession {
             bail!("multiplex session closed");
         }
         // Reserve tx_ctrl permit BEFORE mutating `self.streams` so cancellation/timeout never leaks an entry.
-        let permit = self
-            .tx_ctrl
-            .reserve()
+        let permit = tokio::time::timeout(MUX_HANDSHAKE_TIMEOUT, self.tx_ctrl.reserve())
             .await
+            .context("multiplex session open timeout")?
             .map_err(|_| anyhow::anyhow!("multiplex session writer closed"))?;
         if self.closed.load(Ordering::Acquire) {
             bail!("multiplex session closed");
@@ -1982,11 +2005,16 @@ impl MuxPool {
         // Dial underlay & complete `sing-mux` handshake OUTSIDE pool lock so DNS/detour cannot deadlock.
         let mut underlay = dial_underlay().await?;
         let req_hdr = encode_sing_mux_request_header(self.opts.protocol, self.opts.padding);
-        underlay
-            .write_all(&req_hdr)
-            .await
-            .context("write sing-mux v1 request header")?;
-        underlay.flush().await?;
+        tokio::time::timeout(MUX_HANDSHAKE_TIMEOUT, async {
+            underlay
+                .write_all(&req_hdr)
+                .await
+                .context("write sing-mux v1 request header")?;
+            underlay.flush().await?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .context("sing-mux v1 request header timeout")??;
 
         let transport: ProxyStream = if self.opts.padding {
             Box::new(SingMuxPaddingStream::new(underlay))
@@ -2038,13 +2066,16 @@ impl MuxPool {
         let hdr = encode_stream_request(false, false, target)?;
         for attempt in 0..2 {
             let (sess, reused) = self.acquire_session(&dial_underlay, attempt == 1).await?;
-            let open_res: Result<ProxyStream> = async {
-                let mut raw = sess.open_raw_stream().await?;
-                raw.write_all(&hdr).await?;
-                raw.flush().await?;
-                Ok(raw)
-            }
-            .await;
+            let open_res: Result<ProxyStream> =
+                tokio::time::timeout(MUX_HANDSHAKE_TIMEOUT, async {
+                    let mut raw = sess.open_raw_stream().await?;
+                    raw.write_all(&hdr).await?;
+                    raw.flush().await?;
+                    Ok(raw)
+                })
+                .await
+                .context("sing-mux stream open timeout")
+                .and_then(|r| r);
             match open_res {
                 Ok(raw) => {
                     return Ok(Box::new(SingMuxTcpStream {
@@ -2083,13 +2114,16 @@ impl MuxPool {
         let hdr = encode_stream_request(true, packet_addr, target)?;
         for attempt in 0..2 {
             let (sess, reused) = self.acquire_session(&dial_underlay, attempt == 1).await?;
-            let open_res: Result<ProxyStream> = async {
-                let mut raw = sess.open_raw_stream().await?;
-                raw.write_all(&hdr).await?;
-                raw.flush().await?;
-                Ok(raw)
-            }
-            .await;
+            let open_res: Result<ProxyStream> =
+                tokio::time::timeout(MUX_HANDSHAKE_TIMEOUT, async {
+                    let mut raw = sess.open_raw_stream().await?;
+                    raw.write_all(&hdr).await?;
+                    raw.flush().await?;
+                    Ok(raw)
+                })
+                .await
+                .context("sing-mux stream open timeout")
+                .and_then(|r| r);
             match open_res {
                 Ok(raw) => {
                     let (rd, wr) = tokio::io::split(raw);

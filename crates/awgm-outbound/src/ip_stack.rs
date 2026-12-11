@@ -456,6 +456,9 @@ struct VirtualUdpStream {
 
 impl Drop for VirtualUdpStream {
     fn drop(&mut self) {
+        // Close `rx` BEFORE enqueuing `UnbindUdp` so `tx.is_closed()` is guaranteed `true`
+        // when the stack loop handles `UnbindUdp` on another thread.
+        self.rx.get_mut().close();
         let _ = self.cmd_tx.try_send(StackCommand::UnbindUdp {
             port: self.local_port,
         });
@@ -825,10 +828,18 @@ async fn run_ip_stack_loop(
         }
 
         // Reap sockets that transitioned to Closed after smoltcp has emitted any final segments
+        // and all remaining buffered download bytes have been drained to the app (or app dropped).
         let mut idx = 0;
         while idx < tcp_flows.len() {
             let sock = sockets.get::<tcp::Socket>(tcp_flows[idx].handle);
-            if sock.state() == TcpState::Closed && tcp_flows[idx].connecting.is_none() {
+            let has_download_sink = tcp_flows[idx]
+                .to_app
+                .as_ref()
+                .is_some_and(|tx| !tx.is_closed());
+            if sock.state() == TcpState::Closed
+                && tcp_flows[idx].connecting.is_none()
+                && !(sock.can_recv() && has_download_sink)
+            {
                 let removed = tcp_flows.swap_remove(idx);
                 sockets.remove(removed.handle);
                 used_tcp_ports.remove(&removed.local_port);
@@ -994,7 +1005,9 @@ fn handle_stack_command(
             let _ = reply.send(Ok(port));
         }
         StackCommand::UnbindUdp { port } => {
-            udp_ports.remove(&port);
+            if udp_ports.get(&port).is_some_and(|tx| tx.is_closed()) {
+                udp_ports.remove(&port);
+            }
         }
     }
 }

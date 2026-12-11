@@ -301,10 +301,15 @@ pub fn send_raw_ip_packet(
         )
     };
     if rc != 0 {
-        return Err(DesyncError::SocketOption {
-            option: opt_name,
-            source: io::Error::last_os_error(),
-        });
+        let err = io::Error::last_os_error();
+        // `IPV6_HDRINCL` (36) was added in Linux 4.5; on Linux 3.4 `AF_INET6`/`IPPROTO_RAW`
+        // already includes the raw IPv6 header, so tolerate `ENOPROTOOPT`.
+        if !(is_v6 && err.raw_os_error() == Some(libc::ENOPROTOOPT)) {
+            return Err(DesyncError::SocketOption {
+                option: opt_name,
+                source: err,
+            });
+        }
     }
 
     if let Some(m) = mark {
@@ -1200,7 +1205,7 @@ mod linux_raw {
                 });
             }
 
-            let mut has_ts = (ti.tcpi_options & TCPI_OPT_TIMESTAMPS) != 0;
+            let has_ts = (ti.tcpi_options & TCPI_OPT_TIMESTAMPS) != 0;
             let pmtu = ti.tcpi_pmtu.min(u32::from(u16::MAX)) as u16;
 
             let mut rcv_win: u16 = 65535;
@@ -1231,27 +1236,6 @@ mod linux_raw {
                 rcv_win = scaled.clamp(32, 65535) as u16;
             }
 
-            let mut ts_val: u32 = 0;
-            if has_ts {
-                let mut ts: libc::c_int = 0;
-                let mut tsl = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-                // SAFETY: valid `c_int` buffer for `getsockopt(TCP_TIMESTAMP)`.
-                let ts_rc = unsafe {
-                    libc::getsockopt(
-                        raw_tcp_fd,
-                        libc::IPPROTO_TCP,
-                        TCP_TIMESTAMP,
-                        (&mut ts as *mut libc::c_int).cast::<libc::c_void>(),
-                        &mut tsl,
-                    )
-                };
-                if ts_rc == 0 {
-                    ts_val = ts as u32;
-                } else {
-                    has_ts = false;
-                }
-            }
-
             let mut hop_raw: libc::c_int = 0;
             let mut hl = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
             let (hop_lvl, hop_opt) = if is_v6 {
@@ -1276,7 +1260,14 @@ mod linux_raw {
             };
 
             let domain = if is_v6 { Domain::IPV6 } else { Domain::IPV4 };
-            let raw_sock = Socket::new(domain, Type::RAW, Some(Protocol::from(libc::IPPROTO_TCP)))?;
+            // For IPv6 use `IPPROTO_RAW` so Linux 3.4 kernels (which lack `IPV6_HDRINCL`) still
+            // accept full raw IPv6+TCP packets while Linux 4.5+ works identically.
+            let raw_proto = if is_v6 {
+                libc::IPPROTO_RAW
+            } else {
+                libc::IPPROTO_TCP
+            };
+            let raw_sock = Socket::new(domain, Type::RAW, Some(Protocol::from(raw_proto)))?;
             raw_sock.set_nonblocking(true)?;
 
             // Attach a 1-instruction drop-all cBPF filter so this send-only raw socket never
@@ -1319,10 +1310,13 @@ mod linux_raw {
                 )
             };
             if hrc != 0 {
-                return Err(DesyncError::SocketOption {
-                    option: hdr_name,
-                    source: io::Error::last_os_error(),
-                });
+                let err = io::Error::last_os_error();
+                if !(is_v6 && err.raw_os_error() == Some(libc::ENOPROTOOPT)) {
+                    return Err(DesyncError::SocketOption {
+                        option: hdr_name,
+                        source: err,
+                    });
+                }
             }
             inherit_raw_routing(&raw_sock, raw_tcp_fd, src)?;
 
@@ -1358,10 +1352,7 @@ mod linux_raw {
                     rcv_win,
                     pmtu,
                     hop_limit,
-                    timestamp: has_ts.then(|| {
-                        let ts_ecr = obs.and_then(|o| o.peer_ts_val).unwrap_or(0);
-                        (ts_val, ts_ecr)
-                    }),
+                    timestamp: None,
                 },
             };
 
@@ -1405,6 +1396,27 @@ mod linux_raw {
 
             session.raw_ctx.snd_nxt = read_queue_seq(TCP_SEND_QUEUE, "TCP_REPAIR_QUEUE(send)")?;
             session.raw_ctx.rcv_nxt = read_queue_seq(TCP_RECV_QUEUE, "TCP_REPAIR_QUEUE(recv)")?;
+
+            // Linux `do_tcp_getsockopt(TCP_TIMESTAMP)` requires `tp->repair` to be active (otherwise
+            // it unconditionally returns `-EPERM`), so read it here while `TCP_REPAIR` is on.
+            if has_ts {
+                let mut ts: libc::c_int = 0;
+                let mut tsl = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: valid `c_int` buffer for `getsockopt(TCP_TIMESTAMP)` under `TCP_REPAIR`.
+                let ts_rc = unsafe {
+                    libc::getsockopt(
+                        raw_tcp_fd,
+                        libc::IPPROTO_TCP,
+                        TCP_TIMESTAMP,
+                        (&mut ts as *mut libc::c_int).cast::<libc::c_void>(),
+                        &mut tsl,
+                    )
+                };
+                if ts_rc == 0 {
+                    let ts_ecr = obs.and_then(|o| o.peer_ts_val).unwrap_or(0);
+                    session.raw_ctx.timestamp = Some((ts as u32, ts_ecr));
+                }
+            }
 
             if !keep_repair {
                 session.leave_repair()?;

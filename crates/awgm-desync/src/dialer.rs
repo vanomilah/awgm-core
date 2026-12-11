@@ -1484,6 +1484,24 @@ impl DesyncUdpSession {
             }
             return Ok(action);
         }
+        if self.held.is_empty() && crate::wire::is_stun_packet(dgram) {
+            let candidates = self.quic_cache.select_candidates(&self.target).candidates;
+            let is_v6 = self.dst.is_ipv6();
+            for id in &candidates {
+                if let Some(prof) = self.quic_cache.catalog().get(id)
+                    && let Some(qcfg) = prof.quic.as_ref()
+                    && qcfg.stun_pad
+                    && let Ok(plan) = plan_quic_desync(&[dgram], qcfg, is_v6)
+                {
+                    self.dispatched = true;
+                    self.reasm = None;
+                    return Ok(UdpIngressAction::SendDesync {
+                        plan,
+                        profile_id: id.clone(),
+                    });
+                }
+            }
+        }
         self.dispatched = true;
         self.reasm = None;
         Ok(UdpIngressAction::Passthrough(dgram.to_vec()))

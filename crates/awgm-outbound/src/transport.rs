@@ -218,7 +218,14 @@ impl StreamTransport {
             "ws" | "websocket" => {
                 let (hdr_host, custom_headers) = extract_headers(&tr.headers)?;
                 let raw_host = hdr_host
-                    .or_else(|| tr.host.0.first().filter(|s| !s.is_empty()).cloned())
+                    .or_else(|| {
+                        tr.host
+                            .0
+                            .first()
+                            .map(|s| trim_ows(s))
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
                     .or_else(|| sni_host.map(str::to_string))
                     .unwrap_or_else(|| default_host.to_string());
                 validate_header_val("Host", &raw_host)?;
@@ -257,8 +264,9 @@ impl StreamTransport {
                     .host
                     .0
                     .first()
+                    .map(|s| trim_ows(s))
                     .filter(|s| !s.is_empty())
-                    .cloned()
+                    .map(str::to_string)
                     .or(hdr_host)
                     .or_else(|| sni_host.map(str::to_string))
                     .unwrap_or_else(|| default_host.to_string());
@@ -272,15 +280,28 @@ impl StreamTransport {
                 }))
             }
             "grpc" => {
-                let authority = tr
+                let raw_authority = tr
                     .host
                     .0
                     .first()
+                    .map(|s| trim_ows(s))
                     .filter(|s| !s.is_empty())
-                    .map(String::as_str)
                     .or(sni_host)
-                    .unwrap_or(default_host)
-                    .to_string();
+                    .unwrap_or_else(|| trim_ows(default_host));
+                validate_header_val("Host", raw_authority)?;
+                let authority = format_uri_host(raw_authority);
+                let auth: http::uri::Authority = authority
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid gRPC authority '{raw_authority}'"))?;
+                let auth_host = auth.host();
+                let invalid_brackets = (auth_host.starts_with('[') || auth_host.ends_with(']'))
+                    && !auth_host
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .is_some_and(|inner| inner.parse::<std::net::Ipv6Addr>().is_ok());
+                if auth_host.is_empty() || authority.contains('@') || invalid_brackets {
+                    bail!("invalid gRPC authority '{raw_authority}'");
+                }
                 let service_name = tr
                     .service_name
                     .as_deref()
@@ -288,7 +309,28 @@ impl StreamTransport {
                     .map(|s| s.trim().trim_matches('/').to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "GunService".to_string());
-                if service_name.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+                if service_name.bytes().any(|b| {
+                    b <= 0x20
+                        || b >= 0x7f
+                        || matches!(
+                            b,
+                            b'?' | b'#'
+                                | b'"'
+                                | b'<'
+                                | b'>'
+                                | b'\\'
+                                | b'^'
+                                | b'`'
+                                | b'{'
+                                | b'|'
+                                | b'}'
+                                | b'['
+                                | b']'
+                        )
+                }) || format!("https://{authority}/{service_name}/Tun")
+                    .parse::<http::Uri>()
+                    .is_err()
+                {
                     bail!("invalid gRPC service_name '{service_name}'");
                 }
                 Ok(StreamTransport::Grpc(GrpcConfig {

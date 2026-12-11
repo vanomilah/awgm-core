@@ -100,6 +100,8 @@ pub async fn handle_socks5_stream(
 
     match cmd {
         0x01 => {
+            let sniff_enabled =
+                cfg.sniff || rt.router.sniff_config(&cfg.tag, Network::Tcp).is_some();
             let decision = rt.router.route(&MatchContext {
                 inbound: cfg.tag.clone(),
                 network: Network::Tcp,
@@ -108,7 +110,9 @@ pub async fn handle_socks5_stream(
                 protocol: None,
                 sniffed_domain: None,
             });
-            if decision.action == RouteAction::Reject {
+            if decision.action == RouteAction::Reject
+                && !(target.domain().is_none() && decision.needs_sniff && sniff_enabled)
+            {
                 let _ = stream
                     .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                     .await;

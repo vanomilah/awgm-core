@@ -755,13 +755,41 @@ impl L3NatTable {
                         pkt[inner_off + 10..inner_off + 12]
                             .copy_from_slice(&new_inner_csum.to_be_bytes());
 
-                        // 3. Rewrite inner src_port / Echo ID
+                        // 3. Rewrite inner src_port / Echo ID and update quoted inner L4 checksum
+                        // (RFC 3022 §4.3 / RFC 5508 §7.1) whenever present inside the ICMP quote.
+                        let inner_l4 = inner_off + inner_ihl;
                         if is_icmp_echo {
-                            pkt[inner_off + inner_ihl + 4..inner_off + inner_ihl + 6]
+                            pkt[inner_l4 + 4..inner_l4 + 6]
                                 .copy_from_slice(&entry.key.client_port.to_be_bytes());
+                            let old_l4 = u16::from_be_bytes([pkt[inner_l4 + 2], pkt[inner_l4 + 3]]);
+                            let new_l4 = csum_update_u16(old_l4, nat_port, entry.key.client_port);
+                            pkt[inner_l4 + 2..inner_l4 + 4].copy_from_slice(&new_l4.to_be_bytes());
                         } else {
-                            pkt[inner_off + inner_ihl..inner_off + inner_ihl + 2]
+                            pkt[inner_l4..inner_l4 + 2]
                                 .copy_from_slice(&entry.key.client_port.to_be_bytes());
+                            if inner_proto == IPPROTO_UDP {
+                                let old_l4 =
+                                    u16::from_be_bytes([pkt[inner_l4 + 6], pkt[inner_l4 + 7]]);
+                                if old_l4 != 0 {
+                                    let mut new_l4 =
+                                        csum_update_bytes(old_l4, &old_inner_src, &client_bytes);
+                                    new_l4 =
+                                        csum_update_u16(new_l4, nat_port, entry.key.client_port);
+                                    if new_l4 == 0 {
+                                        new_l4 = 0xffff;
+                                    }
+                                    pkt[inner_l4 + 6..inner_l4 + 8]
+                                        .copy_from_slice(&new_l4.to_be_bytes());
+                                }
+                            } else if inner_proto == IPPROTO_TCP && total_len >= inner_l4 + 18 {
+                                let old_l4 =
+                                    u16::from_be_bytes([pkt[inner_l4 + 16], pkt[inner_l4 + 17]]);
+                                let mut new_l4 =
+                                    csum_update_bytes(old_l4, &old_inner_src, &client_bytes);
+                                new_l4 = csum_update_u16(new_l4, nat_port, entry.key.client_port);
+                                pkt[inner_l4 + 16..inner_l4 + 18]
+                                    .copy_from_slice(&new_l4.to_be_bytes());
+                            }
                         }
 
                         // 4. Recompute outer ICMPv4 checksum cleanly over the small ICMP error body
@@ -936,14 +964,42 @@ impl L3NatTable {
                             return false;
                         };
                         let client_bytes = client_v6.octets();
+                        let mut old_inner_src = [0u8; 16];
+                        old_inner_src.copy_from_slice(&pkt[inner_off + 8..inner_off + 24]);
                         pkt[24..40].copy_from_slice(&client_bytes);
                         pkt[inner_off + 8..inner_off + 24].copy_from_slice(&client_bytes);
+                        let inner_l4 = inner_off + 40;
                         if is_icmp_echo {
-                            pkt[inner_off + 44..inner_off + 46]
+                            pkt[inner_l4 + 4..inner_l4 + 6]
                                 .copy_from_slice(&entry.key.client_port.to_be_bytes());
+                            let old_l4 = u16::from_be_bytes([pkt[inner_l4 + 2], pkt[inner_l4 + 3]]);
+                            let mut new_l4 =
+                                csum_update_bytes(old_l4, &old_inner_src, &client_bytes);
+                            new_l4 = csum_update_u16(new_l4, nat_port, entry.key.client_port);
+                            pkt[inner_l4 + 2..inner_l4 + 4].copy_from_slice(&new_l4.to_be_bytes());
                         } else {
-                            pkt[inner_off + 40..inner_off + 42]
+                            pkt[inner_l4..inner_l4 + 2]
                                 .copy_from_slice(&entry.key.client_port.to_be_bytes());
+                            if inner_proto == IPPROTO_UDP {
+                                let old_l4 =
+                                    u16::from_be_bytes([pkt[inner_l4 + 6], pkt[inner_l4 + 7]]);
+                                let mut new_l4 =
+                                    csum_update_bytes(old_l4, &old_inner_src, &client_bytes);
+                                new_l4 = csum_update_u16(new_l4, nat_port, entry.key.client_port);
+                                if new_l4 == 0 {
+                                    new_l4 = 0xffff;
+                                }
+                                pkt[inner_l4 + 6..inner_l4 + 8]
+                                    .copy_from_slice(&new_l4.to_be_bytes());
+                            } else if inner_proto == IPPROTO_TCP && total_len >= inner_l4 + 18 {
+                                let old_l4 =
+                                    u16::from_be_bytes([pkt[inner_l4 + 16], pkt[inner_l4 + 17]]);
+                                let mut new_l4 =
+                                    csum_update_bytes(old_l4, &old_inner_src, &client_bytes);
+                                new_l4 = csum_update_u16(new_l4, nat_port, entry.key.client_port);
+                                pkt[inner_l4 + 16..inner_l4 + 18]
+                                    .copy_from_slice(&new_l4.to_be_bytes());
+                            }
                         }
                         // Recompute ICMPv6 checksum over IPv6 pseudo-header + ICMPv6 body
                         pkt[42..44].fill(0);

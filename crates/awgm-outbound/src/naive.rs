@@ -175,13 +175,13 @@ impl NaiveOutbound {
         })
     }
 
-    async fn get_h2_sender(&self, slot: usize) -> Result<(SendRequest<Bytes>, u64)> {
+    async fn get_h2_sender(&self, slot: usize) -> Result<(SendRequest<Bytes>, u64, bool)> {
         let dial_epoch = self.net_epoch.load(Ordering::Acquire);
         {
             let mut guard = self.h2_pool[slot].lock().await;
             if let Some(existing) = guard.as_ref() {
                 if existing.epoch == dial_epoch && !existing.driver.is_finished() {
-                    return Ok((existing.send.clone(), existing.gen_id));
+                    return Ok((existing.send.clone(), existing.gen_id, true));
                 }
                 *guard = None;
             }
@@ -202,12 +202,12 @@ impl NaiveOutbound {
         let cur_epoch = self.net_epoch.load(Ordering::Acquire);
         if let Some(existing) = guard.as_ref() {
             if existing.epoch == cur_epoch && !existing.driver.is_finished() {
-                return Ok((existing.send.clone(), existing.gen_id));
+                return Ok((existing.send.clone(), existing.gen_id, true));
             }
             *guard = None;
         }
 
-        let (send, h2_conn) = tokio::time::timeout(
+        let (send, mut h2_conn) = tokio::time::timeout(
             self.dial_opts.connect_timeout,
             h2::client::Builder::new()
                 .initial_window_size(2 * 1024 * 1024)
@@ -219,8 +219,31 @@ impl NaiveOutbound {
         .context("naive H2 handshake timeout")?
         .context("naive H2 handshake failed")?;
 
+        let ping_pong = h2_conn.ping_pong();
         let driver = tokio::spawn(async move {
-            let _ = h2_conn.await;
+            let Some(mut pp) = ping_pong else {
+                let _ = h2_conn.await;
+                return;
+            };
+            let ping_fut = async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(30));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    if !matches!(
+                        tokio::time::timeout(Duration::from_secs(10), pp.ping(h2::Ping::opaque()),)
+                            .await,
+                        Ok(Ok(_))
+                    ) {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = h2_conn => {}
+                _ = ping_fut => {}
+            }
         });
         let gen_id = self.conn_gen.fetch_add(1, Ordering::Relaxed);
         let cloned = send.clone();
@@ -235,7 +258,7 @@ impl NaiveOutbound {
         } else if guard.as_ref().is_some_and(|c| c.epoch != now_epoch) {
             *guard = None;
         }
-        Ok((cloned, gen_id))
+        Ok((cloned, gen_id, false))
     }
 
     async fn evict_h2_slot(&self, slot: usize, gen_id: u64) {
@@ -251,9 +274,9 @@ impl NaiveOutbound {
         let slot = self.rr_idx.fetch_add(1, Ordering::Relaxed) % self.h2_pool.len();
 
         let mut last_err = None;
-        let mut opened = None;
+        let mut connected = None;
         for attempt in 0..2 {
-            let (sender, gen_id) = self.get_h2_sender(slot).await?;
+            let (sender, gen_id, reused) = self.get_h2_sender(slot).await?;
             let ready = match tokio::time::timeout(self.dial_opts.connect_timeout, sender.ready())
                 .await
                 .context("naive H2 ready timeout")
@@ -296,32 +319,49 @@ impl NaiveOutbound {
 
             let req = req_b.body(())?;
             let mut ready = ready;
-            match ready.send_request(req, false) {
-                Ok(pair) => {
-                    opened = Some((pair, gen_id));
-                    break;
-                }
+            let (resp_fut, send_stream) = match ready.send_request(req, false) {
+                Ok(pair) => pair,
                 Err(e) => {
                     self.evict_h2_slot(slot, gen_id).await;
                     last_err = Some(anyhow::anyhow!("naive H2 CONNECT send_request failed: {e}"));
+                    if attempt == 0 {
+                        continue;
+                    }
+                    break;
+                }
+            };
+
+            match tokio::time::timeout(self.dial_opts.connect_timeout, resp_fut).await {
+                Ok(Ok(r)) => {
+                    connected = Some((r, send_stream));
+                    break;
+                }
+                Ok(Err(e)) => {
+                    let is_conn_err = e.is_io() || e.is_go_away() || e.reason().is_none();
+                    if is_conn_err {
+                        self.evict_h2_slot(slot, gen_id).await;
+                        last_err = Some(anyhow::anyhow!("naive H2 CONNECT response failed: {e}"));
+                        if attempt == 0 && reused {
+                            continue;
+                        }
+                    } else {
+                        return Err(anyhow::anyhow!("naive H2 CONNECT response failed: {e}"));
+                    }
+                    break;
+                }
+                Err(_) => {
+                    if attempt == 0 && reused {
+                        self.evict_h2_slot(slot, gen_id).await;
+                        last_err = Some(anyhow::anyhow!("naive H2 CONNECT response timeout"));
+                        continue;
+                    }
+                    bail!("naive H2 CONNECT response timeout");
                 }
             }
         }
-        let ((resp_fut, send_stream), gen_id) = opened.ok_or_else(|| {
+        let (resp, send_stream) = connected.ok_or_else(|| {
             last_err.unwrap_or_else(|| anyhow::anyhow!("naive H2 CONNECT failed"))
         })?;
-
-        let resp = match tokio::time::timeout(self.dial_opts.connect_timeout, resp_fut).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                self.evict_h2_slot(slot, gen_id).await;
-                return Err(anyhow::anyhow!("naive H2 CONNECT response failed: {e}"));
-            }
-            Err(_) => {
-                self.evict_h2_slot(slot, gen_id).await;
-                bail!("naive H2 CONNECT response timeout");
-            }
-        };
 
         if resp.status() != http::StatusCode::OK {
             bail!(
@@ -449,10 +489,10 @@ impl NaiveOutbound {
                 tokio::spawn(async move {
                     let _permit = permit;
                     let mut discard = vec![0u8; 2048];
-                    while let Ok(Ok(Some(_))) =
-                        tokio::time::timeout(Duration::from_secs(30), uni.read(&mut discard)).await
-                    {
-                    }
+                    // RFC 9114 §6.2.1: HTTP/3 control & QPACK uni streams stay open for the
+                    // entire connection lifetime; NEVER timeout/drop `uni` early or Quinn sends
+                    // `STOP_SENDING` triggering `H3_CLOSED_CRITICAL_STREAM (0x104)`.
+                    while let Ok(Some(_)) = uni.read(&mut discard).await {}
                 });
             }
         });

@@ -73,6 +73,7 @@ const NLM_F_EXCL: u16 = 0x0200;
 const IPSET_ERR_FIND_TYPE: i32 = 4098;
 const IPSET_ERR_BUSY: i32 = 4100;
 const IPSET_ERR_EXIST_SETNAME2: i32 = 4101;
+const IPSET_ERR_INVALID_FAMILY: i32 = 4106;
 const IPSET_ERR_REFERENCED: i32 = 4108;
 
 const IPSET_MIN_SIZE: u32 = 1024;
@@ -89,6 +90,8 @@ const SETNL_ROUND_TIMEOUT_MS: i32 = 2_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IpsetCaps {
     pub has_hash_net: bool,
+    pub has_hash_net_v4: bool,
+    pub has_hash_net_v6: bool,
     pub rev4: u8,
     pub rev6: u8,
 }
@@ -611,7 +614,7 @@ impl IpsetClient {
         }
 
         let mut revs = [0u8; 2];
-        let mut has_type = true;
+        let mut has_family = [false; 2];
         for (idx, is_v6) in [false, true].into_iter().enumerate() {
             let seq = self.next_seq();
             let msg = build_type_probe_msg(seq, is_v6);
@@ -621,18 +624,23 @@ impl IpsetClient {
                     got_rev = extract_revision_from_attrs(attrs);
                 }
             })?;
-            if code == IPSET_ERR_FIND_TYPE {
-                has_type = false;
-                break;
+            if code == IPSET_ERR_FIND_TYPE
+                || (is_v6 && matches!(code, IPSET_ERR_INVALID_FAMILY | libc::EAFNOSUPPORT))
+            {
+                has_family[idx] = false;
+                continue;
             }
             if code != 0 {
                 return Err(format_ipset_error(code));
             }
             revs[idx] = got_rev.ok_or_else(|| anyhow::anyhow!("missing IPSET_ATTR_REVISION"))?;
+            has_family[idx] = true;
         }
 
         let caps = IpsetCaps {
-            has_hash_net: has_type,
+            has_hash_net: has_family[0] || has_family[1],
+            has_hash_net_v4: has_family[0],
+            has_hash_net_v6: has_family[1],
             rev4: revs[0],
             rev6: revs[1],
         };
@@ -710,8 +718,16 @@ impl IpsetClient {
             Some(c) => c,
             None => self.probe()?,
         };
-        if !caps.has_hash_net {
-            bail!("kernel does not support ipset hash:net");
+        let family_ok = if is_v6 {
+            caps.has_hash_net_v6
+        } else {
+            caps.has_hash_net_v4
+        };
+        if !family_ok {
+            bail!(
+                "kernel does not support {} ipset hash:net",
+                if is_v6 { "IPv6" } else { "IPv4" }
+            );
         }
 
         self.destroy(scratch)?;

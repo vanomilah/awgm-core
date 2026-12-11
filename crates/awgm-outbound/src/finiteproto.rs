@@ -782,24 +782,27 @@ impl FpClientShared {
                 payload,
             );
             let body_sum: [u8; 32] = Sha256::digest(&wire).into();
-            let mut nonce_raw = [0u8; 12];
-            random_bytes(&mut nonce_raw)?;
-            let nonce_hex = hex::encode(nonce_raw);
-            let ts_str = epoch_ms().to_string();
-            let sig = compute_fp_hmac_sig(
-                self.secret.as_bytes(),
-                http_method,
-                &self.sign_path,
-                &self.client_id,
-                &ts_str,
-                &nonce_hex,
-                &body_sum,
-            );
-            let sig_hex = hex::encode(sig);
-            let auth_hdr = format!("{}:{}:{}:{}", self.client_id, ts_str, nonce_hex, sig_hex);
 
             let mut try_next_method = false;
             for attempt in 0..2 {
+                // Generate fresh nonce, timestamp, and HMAC signature per attempt so retries on a
+                // fresh connection never collide with CDN caches or replay-protection windows.
+                let mut nonce_raw = [0u8; 12];
+                random_bytes(&mut nonce_raw)?;
+                let nonce_hex = hex::encode(nonce_raw);
+                let ts_str = epoch_ms().to_string();
+                let sig = compute_fp_hmac_sig(
+                    self.secret.as_bytes(),
+                    http_method,
+                    &self.sign_path,
+                    &self.client_id,
+                    &ts_str,
+                    &nonce_hex,
+                    &body_sum,
+                );
+                let sig_hex = hex::encode(sig);
+                let auth_hdr = format!("{}:{}:{}:{}", self.client_id, ts_str, nonce_hex, sig_hex);
+
                 let (mut conn, reused) = if attempt == 0 {
                     self.acquire_conn().await?
                 } else {
@@ -933,6 +936,28 @@ impl FiniteProtoStream {
                     }
                     break;
                 }
+                if resp
+                    .down_offset_start
+                    .checked_add(resp.payload.len() as u64)
+                    != Some(resp.down_offset_end)
+                {
+                    d_stop.store(true, Ordering::Release);
+                    if !d_dropped.load(Ordering::Acquire) {
+                        let _ = down_tx
+                            .send(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "FiniteProto inconsistent DOWN offset range {}..{} for {} bytes",
+                                    resp.down_offset_start,
+                                    resp.down_offset_end,
+                                    resp.payload.len()
+                                ),
+                            )))
+                            .await;
+                    }
+                    break;
+                }
+                let mut delivered = 0u64;
                 if !resp.payload.is_empty() {
                     if resp.down_offset_start > down_cursor {
                         d_stop.store(true, Ordering::Release);
@@ -956,6 +981,7 @@ impl FiniteProtoStream {
                                 break;
                             }
                             down_cursor = down_cursor.saturating_add(n);
+                            delivered = n;
                         }
                     }
                 }
@@ -975,6 +1001,9 @@ impl FiniteProtoStream {
                 }
                 if clean_eof {
                     break;
+                }
+                if delivered == 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }
         });

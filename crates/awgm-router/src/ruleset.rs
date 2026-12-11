@@ -371,7 +371,10 @@ impl SourceRuleEntry {
             let trimmed = pat.trim();
             if !trimmed.is_empty() {
                 rule.domain_regexes.push(trimmed.to_string());
-                if let Ok(re) = regex_lite::Regex::new(trimmed) {
+                if let Ok(re) = regex_lite::RegexBuilder::new(trimmed)
+                    .case_insensitive(true)
+                    .build()
+                {
                     rule.compiled_regexes.push(re);
                 } else {
                     had_skipped_or = true;
@@ -528,9 +531,17 @@ impl RuleSetData {
             }
         }
         for s in &entry.domain_suffix.0 {
-            let n = normalize_suffix(s);
-            if !n.is_empty() {
-                rule.domain_suffixes.insert(n);
+            let trimmed = s.trim();
+            if let Some(sub) = trimmed.strip_prefix('.') {
+                let n = normalize_suffix(sub);
+                if !n.is_empty() {
+                    rule.domain_subdomains.insert(n);
+                }
+            } else {
+                let n = normalize_suffix(trimmed);
+                if !n.is_empty() {
+                    rule.domain_suffixes.insert(n);
+                }
             }
         }
         for k in &entry.domain_keyword.0 {
@@ -776,7 +787,10 @@ fn parse_srs_default_rule(
                 // lookaround) set `had_skipped_or` so inverted rules stay fail-closed.
                 for pat in cur.read_string_list()? {
                     if !pat.is_empty() {
-                        match regex_lite::Regex::new(&pat) {
+                        match regex_lite::RegexBuilder::new(&pat)
+                            .case_insensitive(true)
+                            .build()
+                        {
                             Ok(re) => rule.compiled_regexes.push(re),
                             Err(_) => had_skipped_or = true,
                         }

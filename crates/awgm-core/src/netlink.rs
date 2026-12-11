@@ -1091,7 +1091,18 @@ mod linux_impl {
                         if saw_enobufs {
                             filter.reset_state();
                             filter.refresh_ignored_indices();
-                            seed_initial_state(&mut filter);
+                            let moved =
+                                std::mem::replace(&mut filter, WanEventFilter::new(Vec::new()));
+                            match tokio::task::spawn_blocking(move || {
+                                let mut f = moved;
+                                seed_initial_state(&mut f);
+                                f
+                            })
+                            .await
+                            {
+                                Ok(reseeded) => filter = reseeded,
+                                Err(_) => return,
+                            }
                         }
                         if saw_change {
                             debounce_deadline = Some(

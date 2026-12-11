@@ -78,6 +78,9 @@ pub struct VisionState {
     need_uuid: bool,
     filter_left: u8,
     sh_left: i32,
+    sh_buf: Vec<u8>,
+    sh_tail: [u8; 5],
+    sh_tail_len: u8,
     cipher: u16,
     is_tls: bool,
     tls12_or_above: bool,
@@ -111,6 +114,9 @@ impl VisionState {
             need_uuid: true,
             filter_left: VISION_FILTER_N,
             sh_left: -1,
+            sh_buf: Vec::new(),
+            sh_tail: [0u8; 5],
+            sh_tail_len: 0,
             cipher: 0,
             is_tls: false,
             tls12_or_above: false,
@@ -135,6 +141,19 @@ impl VisionState {
         self.filter_left > 0
     }
 
+    fn filter_tx_packet(&mut self, b: &[u8]) {
+        if self.filter_left == 0 {
+            return;
+        }
+        self.filter_left -= 1;
+        if !self.allow_direct {
+            return;
+        }
+        if b.len() >= 6 && b[0] == 0x16 && b[1] == 0x03 && b[5] == 0x01 {
+            self.is_tls = true;
+        }
+    }
+
     pub fn filter_packet(&mut self, b: &[u8]) -> bool {
         if self.filter_left == 0 {
             return false;
@@ -146,32 +165,67 @@ impl VisionState {
         if !self.allow_direct {
             return false;
         }
-        if b.len() >= 6 {
+        if self.sh_left <= 0 && b.len() >= 6 {
             if b[0] == 0x16 && b[1] == 0x03 && b[2] == 0x03 && b[5] == 0x02 {
                 self.sh_left = u16::from_be_bytes([b[3], b[4]]) as i32 + 5;
                 self.tls12_or_above = true;
                 self.is_tls = true;
-                if b.len() >= 79 && self.sh_left >= 79 {
-                    let at = 44 + b[43] as usize;
-                    if at + 2 <= b.len() {
-                        self.cipher = u16::from_be_bytes([b[at], b[at + 1]]);
-                    }
-                }
+                self.sh_buf.clear();
+                self.sh_tail_len = 0;
             } else if b[0] == 0x16 && b[1] == 0x03 && b[5] == 0x01 {
                 self.is_tls = true;
             }
         }
         if self.sh_left > 0 {
+            const MAX_SH_HDR: usize = 304;
             let end = (self.sh_left as usize).min(b.len());
             self.sh_left -= b.len().min(i32::MAX as usize) as i32;
-            if has_tls13_version(&b[..end]) {
+            let slice = &b[..end];
+            if self.sh_buf.len() < MAX_SH_HDR {
+                let take = slice.len().min(MAX_SH_HDR - self.sh_buf.len());
+                self.sh_buf.extend_from_slice(&slice[..take]);
+            }
+            if self.cipher == 0 && self.sh_buf.len() >= 46 {
+                let at = 44 + self.sh_buf[43] as usize;
+                if at + 2 <= self.sh_buf.len() {
+                    self.cipher = u16::from_be_bytes([self.sh_buf[at], self.sh_buf[at + 1]]);
+                }
+            }
+
+            let tail_len = self.sh_tail_len as usize;
+            let mut boundary = [0u8; 10];
+            let head_take = slice.len().min(5);
+            boundary[..tail_len].copy_from_slice(&self.sh_tail[..tail_len]);
+            boundary[tail_len..tail_len + head_take].copy_from_slice(&slice[..head_take]);
+            let found_tls13 =
+                has_tls13_version(&boundary[..tail_len + head_take]) || has_tls13_version(slice);
+
+            if slice.len() >= 5 {
+                self.sh_tail.copy_from_slice(&slice[slice.len() - 5..]);
+                self.sh_tail_len = 5;
+            } else if !slice.is_empty() {
+                let combined_len = tail_len + slice.len();
+                let keep = combined_len.min(5);
+                let start = combined_len - keep;
+                let mut tmp = [0u8; 10];
+                tmp[..tail_len].copy_from_slice(&self.sh_tail[..tail_len]);
+                tmp[tail_len..combined_len].copy_from_slice(slice);
+                self.sh_tail[..keep].copy_from_slice(&tmp[start..combined_len]);
+                self.sh_tail_len = keep as u8;
+            }
+
+            if found_tls13 {
                 if (0x1301..=0x1304).contains(&self.cipher) {
                     self.enable_xtls = true;
                 }
+                self.sh_buf = Vec::new();
+                self.sh_tail_len = 0;
                 self.filter_left = 0;
                 return true;
             }
             if self.sh_left <= 0 {
+                self.sh_buf = Vec::new();
+                self.sh_tail_len = 0;
                 self.filter_left = 0;
                 return true;
             }
@@ -206,9 +260,7 @@ impl VisionState {
     pub fn wrap(&mut self, data: &[u8], may_direct: bool, out: &mut Vec<u8>) -> bool {
         if self.is_filtering() {
             for chunk in data.chunks(VISION_BUF) {
-                if self.filter_packet(chunk) {
-                    break;
-                }
+                self.filter_tx_packet(chunk);
             }
         }
         if !self.is_padding {
@@ -648,13 +700,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VisionTls13Stream<S> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.as_mut().get_mut();
-        match this.flush_tx_buf(cx) {
+        match self.as_mut().poll_flush(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
         }
-        Pin::new(&mut this.inner).poll_shutdown(cx)
+        Pin::new(&mut self.as_mut().get_mut().inner).poll_shutdown(cx)
     }
 }
 
@@ -751,5 +802,38 @@ mod tests {
         let mut decoded = Vec::new();
         let err = receiver.unwrap_into(&wire, &mut decoded).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn vision_filter_packet_detects_large_pq_server_hello_across_boundaries() {
+        let uuid = [0x99u8; 16];
+        // Build a 2400-byte TLS 1.3 ServerHello with supported_versions past byte 2048.
+        let rec_body_len: u16 = 2400;
+        let mut sh = vec![0u8; 5 + rec_body_len as usize];
+        sh[0..6].copy_from_slice(&[
+            0x16,
+            0x03,
+            0x03,
+            (rec_body_len >> 8) as u8,
+            (rec_body_len & 0xff) as u8,
+            0x02,
+        ]);
+        sh[43] = 32; // 32-byte session_id -> cipher at offset 76..78
+        sh[76..78].copy_from_slice(&[0x13, 0x01]);
+        sh[2200..2206].copy_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+
+        // Case 1: Single large chunk (>2048 bytes)
+        let mut st1 = VisionState::new(uuid);
+        assert!(st1.filter_packet(&sh));
+        assert!(st1.enable_xtls);
+
+        // Case 2: Fragmented across cipher offset, TX interleave, and right through supported_versions!
+        let mut st2 = VisionState::new(uuid);
+        assert!(!st2.filter_packet(&sh[..50]));
+        let mut dummy_out = Vec::new();
+        st2.wrap(b"interleaved-tx-bytes", true, &mut dummy_out);
+        assert!(!st2.filter_packet(&sh[50..2203]));
+        assert!(st2.filter_packet(&sh[2203..]));
+        assert!(st2.enable_xtls);
     }
 }

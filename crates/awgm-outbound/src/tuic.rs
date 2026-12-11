@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
@@ -7,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
+use portable_atomic::AtomicU64;
 use quinn::{ClientConfig, Connection, Endpoint, TransportConfig};
 use tokio::sync::{Mutex, mpsc};
 
@@ -23,10 +25,11 @@ const TUIC_VERSION: u8 = 0x05;
 const TUIC_CMD_AUTH: u8 = 0x00;
 const TUIC_CMD_CONNECT: u8 = 0x01;
 const TUIC_CMD_PACKET: u8 = 0x02;
+const TUIC_CMD_DISSOCIATE: u8 = 0x03;
 const MAX_TUIC_RASM_ENTRIES: usize = 64;
 const MAX_TUIC_UDP_LEN: usize = 65_535;
 
-type TuicDemuxMap = Arc<RwLock<HashMap<u16, mpsc::Sender<(Vec<u8>, TargetAddr)>>>>;
+type TuicDemuxMap = Arc<RwLock<HashMap<u16, (u64, mpsc::Sender<(Vec<u8>, TargetAddr)>)>>>;
 
 pub struct TuicOutbound {
     tag: String,
@@ -40,6 +43,7 @@ pub struct TuicOutbound {
     dial_opts: DialOptions,
     conn: Mutex<Option<Arc<TuicSession>>>,
     next_assoc_id: AtomicU16,
+    next_assoc_gen: AtomicU64,
     net_epoch: AtomicU32,
 }
 
@@ -123,6 +127,7 @@ impl TuicOutbound {
             dial_opts,
             conn: Mutex::new(None),
             next_assoc_id: AtomicU16::new(1),
+            next_assoc_gen: AtomicU64::new(1),
             net_epoch: AtomicU32::new(0),
         })
     }
@@ -341,7 +346,7 @@ fn dispatch_tuic_packet(
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&assoc)
-            .cloned();
+            .map(|(_, tx)| tx.clone());
         if let Some(tx) = tx_opt {
             let _ = tx.try_send(pkt);
         }
@@ -430,15 +435,35 @@ impl Outbound for TuicOutbound {
     ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
         Box::pin(async move {
             let sess = self.get_or_connect().await?;
-            let assoc_id = self.next_assoc_id.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = mpsc::channel(128);
-            sess.udp_demux
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(assoc_id, tx);
+            let assoc_gen = self.next_assoc_gen.fetch_add(1, Ordering::Relaxed);
+            let assoc_id = {
+                let mut map = sess.udp_demux.write().unwrap_or_else(|e| e.into_inner());
+                let mut chosen = None;
+                for _ in 0..=u16::MAX {
+                    let cand = self.next_assoc_id.fetch_add(1, Ordering::Relaxed);
+                    match map.entry(cand) {
+                        Entry::Vacant(v) => {
+                            v.insert((assoc_gen, tx));
+                            chosen = Some(cand);
+                            break;
+                        }
+                        Entry::Occupied(mut o) if o.get().1.is_closed() => {
+                            o.insert((assoc_gen, tx));
+                            chosen = Some(cand);
+                            break;
+                        }
+                        Entry::Occupied(_) => continue,
+                    }
+                }
+                chosen.ok_or_else(|| {
+                    anyhow::anyhow!("tuic '{}' all 65536 UDP assoc_ids are active", self.tag)
+                })?
+            };
             Ok(Box::new(TuicUdpStream {
                 sess,
                 assoc_id,
+                assoc_gen,
                 next_pkt_id: AtomicU16::new(1),
                 udp_over_stream: self.udp_over_stream,
                 rx: Mutex::new(rx),
@@ -454,6 +479,7 @@ impl Outbound for TuicOutbound {
 struct TuicUdpStream {
     sess: Arc<TuicSession>,
     assoc_id: u16,
+    assoc_gen: u64,
     next_pkt_id: AtomicU16,
     udp_over_stream: bool,
     rx: Mutex<mpsc::Receiver<(Vec<u8>, TargetAddr)>>,
@@ -461,8 +487,30 @@ struct TuicUdpStream {
 
 impl Drop for TuicUdpStream {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.sess.udp_demux.write() {
+        let mut removed = false;
+        if let Ok(mut map) = self.sess.udp_demux.write()
+            && map
+                .get(&self.assoc_id)
+                .is_some_and(|(g, _)| *g == self.assoc_gen)
+        {
             map.remove(&self.assoc_id);
+            removed = true;
+        }
+        if removed
+            && self.sess.conn.close_reason().is_none()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let conn = self.sess.conn.clone();
+            let assoc_id = self.assoc_id;
+            handle.spawn(async move {
+                if let Ok(Ok(mut uni)) =
+                    tokio::time::timeout(Duration::from_secs(2), conn.open_uni()).await
+                {
+                    let pkt = encode_tuic_dissociate(assoc_id);
+                    let _ = tokio::time::timeout(Duration::from_secs(2), uni.write_all(&pkt)).await;
+                    let _ = uni.finish();
+                }
+            });
         }
     }
 }
@@ -665,5 +713,20 @@ fn decode_tuic_addr_opt(d: &[u8]) -> Result<(Option<TargetAddr>, usize)> {
             ))
         }
         other => bail!("unsupported TUIC addr type {other:#04x}"),
+    }
+}
+
+fn encode_tuic_dissociate(assoc_id: u16) -> [u8; 4] {
+    let [hi, lo] = assoc_id.to_be_bytes();
+    [TUIC_VERSION, TUIC_CMD_DISSOCIATE, hi, lo]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tuic_dissociate_wire_header_uses_v5_cmd_0x03() {
+        assert_eq!(encode_tuic_dissociate(0x1234), [0x05, 0x03, 0x12, 0x34]);
     }
 }
