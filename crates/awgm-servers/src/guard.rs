@@ -613,6 +613,149 @@ impl ServerClientGuard {
         }
     }
 
+    fn check_record_admissible(
+        rec: &ClientRecord,
+        norm_ip: &str,
+        now_ms: u64,
+    ) -> Result<(), AcquireError> {
+        if !rec.in_config {
+            return Err(AcquireError::UnknownClient);
+        }
+        if rec.blocked {
+            return Err(AcquireError::Blocked);
+        }
+        if let Some(existing) = rec.ip_slots.iter().find(|s| s.norm_ip == norm_ip) {
+            if !existing.is_active() && rec.max_ips > 0 && existing.evicted_until_ms > now_ms {
+                return Err(AcquireError::CooldownActive);
+            }
+            return Ok(());
+        }
+        let live_slots_after_expire = rec
+            .ip_slots
+            .iter()
+            .filter(|s| s.is_active() || s.evicted_until_ms > now_ms)
+            .count();
+        if live_slots_after_expire >= MAX_IP_SLOTS_PER_CLIENT && rec.max_ips > 0 {
+            let active_count = rec.active_ip_count();
+            let has_inactive_cd = live_slots_after_expire > active_count;
+            let will_evict_any = active_count > (rec.max_ips as usize).saturating_sub(1);
+            if !has_inactive_cd && !will_evict_any {
+                return Err(AcquireError::CapacityExceeded);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_acquire_locked(
+        &self,
+        rec: &mut ClientRecord,
+        norm_ip: &str,
+        kind: ConnKind,
+        conn_id: u64,
+        cancel: &CancellationToken,
+        now_ms: u64,
+        now_unix: u64,
+        to_cancel: &mut Vec<CancellationToken>,
+    ) -> Result<u64, AcquireError> {
+        Self::check_record_admissible(rec, norm_ip, now_ms)?;
+
+        // Expire finished cooldown entries first.
+        for slot in &mut rec.ip_slots {
+            if !slot.is_active() && slot.evicted_until_ms > 0 && slot.evicted_until_ms <= now_ms {
+                slot.evicted_until_ms = 0;
+            }
+        }
+        rec.ip_slots
+            .retain(|s| s.is_active() || s.evicted_until_ms > now_ms);
+
+        // Check if this normalized IP is currently active or under cooldown.
+        if let Some(existing_idx) = rec.ip_slots.iter().position(|s| s.norm_ip == norm_ip) {
+            let slot_gen = {
+                let existing = &mut rec.ip_slots[existing_idx];
+                if existing.is_active() {
+                    existing.last_seen_ms = now_ms;
+                    existing.conns.push(ActiveConnEntry {
+                        conn_id,
+                        kind,
+                        cancel: cancel.clone(),
+                    });
+                    existing.generation
+                } else if rec.max_ips > 0 && existing.evicted_until_ms > now_ms {
+                    return Err(AcquireError::CooldownActive);
+                } else {
+                    let slot_gen = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    existing.generation = slot_gen;
+                    existing.first_seen_ms = now_ms;
+                    existing.last_seen_ms = now_ms;
+                    existing.evicted_until_ms = 0;
+                    existing.conns.push(ActiveConnEntry {
+                        conn_id,
+                        kind,
+                        cancel: cancel.clone(),
+                    });
+                    slot_gen
+                }
+            };
+            rec.inc_kind(kind);
+            rec.last_active_unix = now_unix;
+            return Ok(slot_gen);
+        }
+
+        if rec.max_ips > 0 {
+            rec.evict_down_to(
+                (rec.max_ips as usize).saturating_sub(1),
+                now_ms,
+                self.cooldown_ms.load(Ordering::Relaxed),
+                true,
+                &self.next_gen,
+                to_cancel,
+            );
+        }
+
+        // Bound total slot vector size to MAX_IP_SLOTS_PER_CLIENT.
+        if rec.ip_slots.len() >= MAX_IP_SLOTS_PER_CLIENT {
+            if let Some(oldest_cd_idx) = rec
+                .ip_slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.is_active())
+                .min_by_key(|(_, s)| s.evicted_until_ms)
+                .map(|(i, _)| i)
+            {
+                rec.ip_slots.remove(oldest_cd_idx);
+            } else if rec.max_ips == 0 {
+                rec.evict_down_to(
+                    MAX_IP_SLOTS_PER_CLIENT - 1,
+                    now_ms,
+                    0,
+                    false,
+                    &self.next_gen,
+                    to_cancel,
+                );
+            } else {
+                return Err(AcquireError::CapacityExceeded);
+            }
+        }
+
+        let slot_gen = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        rec.ip_slots.push(IpSlot {
+            norm_ip: norm_ip.to_string(),
+            generation: slot_gen,
+            first_seen_ms: now_ms,
+            last_seen_ms: now_ms,
+            evicted_until_ms: 0,
+            conns: vec![ActiveConnEntry {
+                conn_id,
+                kind,
+                cancel: cancel.clone(),
+            }],
+        });
+        rec.inc_kind(kind);
+        rec.last_active_unix = now_unix;
+        Ok(slot_gen)
+    }
+
     /// Admit a new connection for `client_id` from `raw_ip` (`ConnKind::Direct` or `ConnKind::Web`).
     /// Applies Last-IP-Wins + cooldown when `max_ips > 0` and cancels any evicted sessions after unlock.
     pub fn acquire(
@@ -634,108 +777,16 @@ impl ServerClientGuard {
             let Some(rec) = st.clients.get_mut(&cid) else {
                 return Err(AcquireError::UnknownClient);
             };
-            if !rec.in_config {
-                return Err(AcquireError::UnknownClient);
-            }
-            if rec.blocked {
-                return Err(AcquireError::Blocked);
-            }
-
-            // Expire finished cooldown entries first.
-            for slot in &mut rec.ip_slots {
-                if !slot.is_active() && slot.evicted_until_ms > 0 && slot.evicted_until_ms <= now_ms
-                {
-                    slot.evicted_until_ms = 0;
-                }
-            }
-            rec.ip_slots
-                .retain(|s| s.is_active() || s.evicted_until_ms > now_ms);
-
-            // Check if this normalized IP is currently active or under cooldown.
-            if let Some(existing_idx) = rec.ip_slots.iter().position(|s| s.norm_ip == norm_ip) {
-                let slot_gen = {
-                    let existing = &mut rec.ip_slots[existing_idx];
-                    if existing.is_active() {
-                        existing.last_seen_ms = now_ms;
-                        existing.conns.push(ActiveConnEntry {
-                            conn_id,
-                            kind,
-                            cancel: cancel.clone(),
-                        });
-                        existing.generation
-                    } else if rec.max_ips > 0 && existing.evicted_until_ms > now_ms {
-                        return Err(AcquireError::CooldownActive);
-                    } else {
-                        let slot_gen = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                        existing.generation = slot_gen;
-                        existing.first_seen_ms = now_ms;
-                        existing.last_seen_ms = now_ms;
-                        existing.evicted_until_ms = 0;
-                        existing.conns.push(ActiveConnEntry {
-                            conn_id,
-                            kind,
-                            cancel: cancel.clone(),
-                        });
-                        slot_gen
-                    }
-                };
-                rec.inc_kind(kind);
-                rec.last_active_unix = now_unix;
-                slot_gen
-            } else {
-                if rec.max_ips > 0 {
-                    rec.evict_down_to(
-                        (rec.max_ips as usize).saturating_sub(1),
-                        now_ms,
-                        self.cooldown_ms.load(Ordering::Relaxed),
-                        true,
-                        &self.next_gen,
-                        &mut to_cancel,
-                    );
-                }
-
-                // Bound total slot vector size to MAX_IP_SLOTS_PER_CLIENT.
-                if rec.ip_slots.len() >= MAX_IP_SLOTS_PER_CLIENT {
-                    if let Some(oldest_cd_idx) = rec
-                        .ip_slots
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, s)| !s.is_active())
-                        .min_by_key(|(_, s)| s.evicted_until_ms)
-                        .map(|(i, _)| i)
-                    {
-                        rec.ip_slots.remove(oldest_cd_idx);
-                    } else if rec.max_ips == 0 {
-                        rec.evict_down_to(
-                            MAX_IP_SLOTS_PER_CLIENT - 1,
-                            now_ms,
-                            0,
-                            false,
-                            &self.next_gen,
-                            &mut to_cancel,
-                        );
-                    } else {
-                        return Err(AcquireError::CapacityExceeded);
-                    }
-                }
-
-                let slot_gen = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                rec.ip_slots.push(IpSlot {
-                    norm_ip: norm_ip.clone(),
-                    generation: slot_gen,
-                    first_seen_ms: now_ms,
-                    last_seen_ms: now_ms,
-                    evicted_until_ms: 0,
-                    conns: vec![ActiveConnEntry {
-                        conn_id,
-                        kind,
-                        cancel: cancel.clone(),
-                    }],
-                });
-                rec.inc_kind(kind);
-                rec.last_active_unix = now_unix;
-                slot_gen
-            }
+            self.commit_acquire_locked(
+                rec,
+                &norm_ip,
+                kind,
+                conn_id,
+                &cancel,
+                now_ms,
+                now_unix,
+                &mut to_cancel,
+            )?
         };
 
         cancel_all(to_cancel);
@@ -749,6 +800,98 @@ impl ServerClientGuard {
             cancel,
             released: false,
         })
+    }
+
+    /// Atomically admit a single connection that must satisfy BOTH `primary_id` and `secondary_id`
+    /// (e.g. VLESS-in-FP over an unowned FP credential). Validates both client records under one
+    /// lock BEFORE performing any eviction so a blocked/cooldown client cannot evict legitimate
+    /// sessions on the other record.
+    pub fn acquire_pair(
+        self: &Arc<Self>,
+        primary_id: &str,
+        secondary_id: &str,
+        raw_ip: &str,
+        kind: ConnKind,
+    ) -> Result<(ClientLease, ClientLease), AcquireError> {
+        let cid1 = normalize_client_id(primary_id);
+        let cid2 = normalize_client_id(secondary_id);
+        if cid1 == cid2 {
+            return Err(AcquireError::UnknownClient);
+        }
+        let norm_ip = normalize_client_ip(raw_ip);
+        let now_ms = (self.mono_clock)();
+        let now_unix = (self.wall_unix_clock)();
+        let conn_id1 = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let conn_id2 = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let cancel1 = CancellationToken::new();
+        let cancel2 = CancellationToken::new();
+        let mut to_cancel = Vec::new();
+
+        let (slot_gen1, slot_gen2) = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            // Phase 1: Pure validation of BOTH records before mutating either.
+            {
+                let Some(rec1) = st.clients.get(&cid1) else {
+                    return Err(AcquireError::UnknownClient);
+                };
+                Self::check_record_admissible(rec1, &norm_ip, now_ms)?;
+                let Some(rec2) = st.clients.get(&cid2) else {
+                    return Err(AcquireError::UnknownClient);
+                };
+                Self::check_record_admissible(rec2, &norm_ip, now_ms)?;
+            }
+            // Phase 2: Commit both records (infallible after Phase 1 checks).
+            let sg1 = {
+                let rec1 = st.clients.get_mut(&cid1).unwrap();
+                self.commit_acquire_locked(
+                    rec1,
+                    &norm_ip,
+                    kind,
+                    conn_id1,
+                    &cancel1,
+                    now_ms,
+                    now_unix,
+                    &mut to_cancel,
+                )?
+            };
+            let sg2 = {
+                let rec2 = st.clients.get_mut(&cid2).unwrap();
+                self.commit_acquire_locked(
+                    rec2,
+                    &norm_ip,
+                    kind,
+                    conn_id2,
+                    &cancel2,
+                    now_ms,
+                    now_unix,
+                    &mut to_cancel,
+                )?
+            };
+            (sg1, sg2)
+        };
+
+        cancel_all(to_cancel);
+
+        Ok((
+            ClientLease {
+                guard: Arc::clone(self),
+                client_id: cid1,
+                norm_ip: norm_ip.clone(),
+                slot_gen: slot_gen1,
+                conn_id: conn_id1,
+                cancel: cancel1,
+                released: false,
+            },
+            ClientLease {
+                guard: Arc::clone(self),
+                client_id: cid2,
+                norm_ip,
+                slot_gen: slot_gen2,
+                conn_id: conn_id2,
+                cancel: cancel2,
+                released: false,
+            },
+        ))
     }
 
     /// Check whether `client_id` is unknown, blocked, or `raw_ip` is currently under post-eviction cooldown.

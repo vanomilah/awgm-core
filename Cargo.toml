@@ -42,7 +42,7 @@ h2 = "0.4"
 # Pure-Rust cryptography (zero C/asm build dependencies for mipsel/mips)
 # plus optional AWS-LC / BoringSSL hardware ASM backend (ARMv8-CE/NEON, AES-NI/AVX2, PQ ML-KEM)
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
-aes = "0.8"
+aes = { version = "0.8", features = ["zeroize"] }
 ctr = "0.9"
 aes-gcm = "0.10"
 chacha20 = "0.9"

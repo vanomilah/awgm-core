@@ -82,6 +82,7 @@ const KNOWN_ADAPTIVE_KEYS: &[&str] = &[
     "timeout",
     "max_buffer",
     "network_id",
+    "cache_file",
     "fallback_while_learning",
     "fallback_target",
 ];
@@ -1935,6 +1936,18 @@ mod tests {
             fail_res.error.contains("connect "),
             "connect failure should return direct connect error without exhausting all candidates: {}",
             fail_res.error
+        );
+    }
+
+    #[test]
+    fn parse_desync_options_accepts_adaptive_cache_file() {
+        let ob = parse_desync_input(
+            r#"{"mode":"tlsrec","adaptive":{"max_attempts":4,"cache_file":"/tmp/desync.json"}}"#,
+        )
+        .expect("adaptive.cache_file must be accepted by desync check/probe");
+        assert_eq!(
+            ob.adaptive.as_ref().and_then(|a| a.cache_file.as_deref()),
+            Some("/tmp/desync.json")
         );
     }
 }

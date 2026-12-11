@@ -96,7 +96,8 @@ const FP_MAX_QUERY_BYTES: usize = 4095;
 const FP_MAX_REQUEST_LINE_BYTES: usize = FP_MAX_PATH_BYTES + FP_MAX_QUERY_BYTES + 64;
 const FP_MAX_HEADERS: usize = 128;
 const FP_MAX_HEADER_BYTES: usize = 65_536;
-const FP_MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const FP_MAX_HTTP_BODY_BYTES: usize = FP_REQ_HEADER_SIZE + FP_MAX_REQ_PAYLOAD;
+const FP_MAX_CONCURRENT_PREAUTH_BODIES: usize = 24;
 const FP_MAX_HEADER_DATA_BYTES: usize = 65_536;
 const FP_MAX_CHUNK_LINE_BYTES: usize = 128;
 const FP_MAX_TRAILER_LINES: usize = 32;
@@ -712,6 +713,59 @@ enum FpUpstreamWriter {
     },
 }
 
+struct SessionLeases {
+    primary: ClientLease,
+    extra_cred: Option<ClientLease>,
+}
+
+impl SessionLeases {
+    fn is_cancelled(&self) -> bool {
+        self.primary.cancel_token().is_cancelled()
+            || self
+                .extra_cred
+                .as_ref()
+                .is_some_and(|l| l.cancel_token().is_cancelled())
+    }
+
+    fn cancel_watch(&self) -> LeaseCancelWatch {
+        LeaseCancelWatch {
+            primary: Some(self.primary.cancel_token()),
+            extra: self.extra_cred.as_ref().map(ClientLease::cancel_token),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct LeaseCancelWatch {
+    primary: Option<CancellationToken>,
+    extra: Option<CancellationToken>,
+}
+
+impl LeaseCancelWatch {
+    fn is_cancelled(&self) -> bool {
+        self.primary
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+            || self
+                .extra
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
+
+    async fn cancelled(&self) {
+        match (&self.primary, &self.extra) {
+            (Some(a), Some(b)) => {
+                tokio::select! {
+                    _ = a.cancelled() => {}
+                    _ = b.cancelled() => {}
+                }
+            }
+            (Some(a), None) | (None, Some(a)) => a.cancelled().await,
+            (None, None) => std::future::pending::<()>().await,
+        }
+    }
+}
+
 struct FpSessionState {
     dialing: bool,
     active: bool,
@@ -735,11 +789,11 @@ struct FpSessionState {
     udp_up_buf: Vec<u8>,
     /// Exact bytes currently reserved in `GlobalBufBudget` by this session.
     reserved_bytes: usize,
-    lease: Option<ClientLease>,
+    leases: Option<SessionLeases>,
 }
 
 impl FpSessionState {
-    fn new(lease: Option<ClientLease>) -> Self {
+    fn new(leases: Option<SessionLeases>) -> Self {
         Self {
             dialing: true,
             active: false,
@@ -759,7 +813,7 @@ impl FpSessionState {
             target_reset: false,
             udp_up_buf: Vec::new(),
             reserved_bytes: 0,
-            lease,
+            leases,
         }
     }
 
@@ -770,9 +824,9 @@ impl FpSessionState {
             .saturating_add(self.udp_up_buf.len())
     }
 
-    /// Release all session buffers and return `(freed_budget_bytes, Option<ClientLease>)`.
-    /// Caller MUST drop the returned `ClientLease` outside of any table/session lock.
-    fn mark_closed_and_drain(&mut self) -> (usize, Option<ClientLease>) {
+    /// Release all session buffers and return `(freed_budget_bytes, Option<SessionLeases>)`.
+    /// Caller MUST drop the returned `SessionLeases` outside of any table/session lock.
+    fn mark_closed_and_drain(&mut self) -> (usize, Option<SessionLeases>) {
         self.dialing = false;
         self.active = false;
         self.closed = true;
@@ -782,8 +836,8 @@ impl FpSessionState {
         self.base_acked_down = self.generated_down;
         self.udp_up_buf.clear();
         let freed = std::mem::take(&mut self.reserved_bytes);
-        let lease = self.lease.take();
-        (freed, lease)
+        let leases = self.leases.take();
+        (freed, leases)
     }
 }
 
@@ -796,6 +850,7 @@ struct FpSession {
     is_udp: bool,
     idle_timeout: Duration,
     guard_client_id: String,
+    cred_guard_client_id: Option<String>,
     up_lock: tokio::sync::Mutex<()>,
     tx: tokio::sync::Mutex<Option<FpUpstreamWriter>>,
     state: Mutex<FpSessionState>,
@@ -810,13 +865,23 @@ impl FpSession {
     }
 
     fn record_lease_activity(&self, guard: &ServerClientGuard, up_bytes: u64, down_bytes: u64) {
-        let slot_key = {
+        let (primary_slot, extra_slot) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.lease
-                .as_ref()
-                .map(|l| (l.norm_ip().to_string(), l.slot_gen()))
+            match st.leases.as_ref() {
+                Some(leases) => (
+                    Some((
+                        leases.primary.norm_ip().to_string(),
+                        leases.primary.slot_gen(),
+                    )),
+                    leases
+                        .extra_cred
+                        .as_ref()
+                        .map(|l| (l.norm_ip().to_string(), l.slot_gen())),
+                ),
+                None => (None, None),
+            }
         };
-        if let Some((norm_ip, slot_gen)) = slot_key {
+        if let Some((norm_ip, slot_gen)) = primary_slot {
             guard.record_slot_activity(
                 &self.guard_client_id,
                 &norm_ip,
@@ -827,10 +892,15 @@ impl FpSession {
         } else {
             guard.add_traffic(&self.guard_client_id, up_bytes, down_bytes);
         }
+        if let (Some(cred_id), Some((norm_ip, slot_gen))) =
+            (self.cred_guard_client_id.as_deref(), extra_slot)
+        {
+            guard.record_slot_activity(cred_id, &norm_ip, slot_gen, 0, 0);
+        }
     }
 
-    fn close_and_cleanup(&self) -> Option<ClientLease> {
-        let (freed, lease) = {
+    fn close_and_cleanup(&self) -> Option<SessionLeases> {
+        let (freed, leases) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.mark_closed_and_drain()
         };
@@ -839,14 +909,20 @@ impl FpSession {
         }
         self.cancel.cancel();
         self.notify.notify_waiters();
-        lease
+        leases
     }
 
     fn is_lease_cancelled(&self) -> bool {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.lease
+        st.leases.as_ref().is_some_and(SessionLeases::is_cancelled)
+    }
+
+    fn lease_cancel_watch(&self) -> LeaseCancelWatch {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.leases
             .as_ref()
-            .is_some_and(|l| l.cancel_token().is_cancelled())
+            .map(SessionLeases::cancel_watch)
+            .unwrap_or_default()
     }
 }
 
@@ -1001,9 +1077,15 @@ impl RuntimeConfig {
         secret: &SecretKey32,
         vless_owner: Option<Uuid>,
         guard_client_id: &str,
+        cred_guard_client_id: Option<&str>,
     ) -> bool {
         let cred_matches = self.credentials.iter().any(|c| {
             if !c.client_id.eq_ignore_ascii_case(client_id) || &c.secret != secret {
+                return false;
+            }
+            if let (Some(ou), Some(vu)) = (c.owner_uuid, vless_owner)
+                && ou != vu
+            {
                 return false;
             }
             let eff_guard_id = if let Some(ou) = c.owner_uuid {
@@ -1013,7 +1095,10 @@ impl RuntimeConfig {
             } else {
                 canonicalize_fp_client_id(&c.client_id)
             };
-            eff_guard_id == guard_client_id
+            let eff_cred_guard_id = (c.owner_uuid.is_none() && vless_owner.is_some())
+                .then(|| canonicalize_fp_client_id(&c.client_id))
+                .filter(|cid| cid != &eff_guard_id);
+            eff_guard_id == guard_client_id && eff_cred_guard_id.as_deref() == cred_guard_client_id
         });
         cred_matches
             && vless_owner.is_none_or(|vu| self.vless_clients.iter().any(|vc| vc.uuid == vu))
@@ -1029,6 +1114,7 @@ pub struct FpServer {
     table: Mutex<FpTable>,
     budget: Arc<GlobalBufBudget>,
     conn_sem: Arc<Semaphore>,
+    preauth_body_sem: Arc<Semaphore>,
     clock_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
@@ -1065,6 +1151,7 @@ impl FpServer {
             table: Mutex::new(FpTable::new()),
             budget: Arc::new(GlobalBufBudget::new(max_global)),
             conn_sem: Arc::new(Semaphore::new(FP_MAX_CONCURRENT_CONNS)),
+            preauth_body_sem: Arc::new(Semaphore::new(FP_MAX_CONCURRENT_PREAUTH_BODIES)),
             clock_ms: Arc::new(current_epoch_ms),
         }))
     }
@@ -1087,6 +1174,7 @@ impl FpServer {
             table: Mutex::new(FpTable::new()),
             budget: Arc::new(GlobalBufBudget::new(max_global)),
             conn_sem: Arc::new(Semaphore::new(FP_MAX_CONCURRENT_CONNS)),
+            preauth_body_sem: Arc::new(Semaphore::new(FP_MAX_CONCURRENT_PREAUTH_BODIES)),
             clock_ms,
         }))
     }
@@ -1152,6 +1240,7 @@ impl FpServer {
                     &sess.owner_secret,
                     sess.vless_owner,
                     &sess.guard_client_id,
+                    sess.cred_guard_client_id.as_deref(),
                 ) {
                     to_remove.push(sid);
                 }
@@ -1202,11 +1291,7 @@ impl FpServer {
                     expired_sids.push(sid);
                     continue;
                 }
-                if st
-                    .lease
-                    .as_ref()
-                    .is_some_and(|l| l.cancel_token().is_cancelled())
-                {
+                if st.leases.as_ref().is_some_and(SessionLeases::is_cancelled) {
                     expired_sids.push(sid);
                     continue;
                 }
@@ -1505,16 +1590,32 @@ impl FpServer {
                 && early_ka;
         }
 
-        // 3. Read HTTP body incrementally (bounded, never pre-allocating declared length).
-        let body = if head.has_body_carrier {
+        // 3. Read HTTP body incrementally (bounded, never pre-allocating declared length)
+        //    under a strict pre-HMAC concurrency semaphore so unauthenticated body floods
+        //    cannot allocate O(FP_MAX_CONCURRENT_CONNS * FP_MAX_HTTP_BODY_BYTES) RAM.
+        let (body, preauth_body_permit) = if head.has_body_carrier {
+            let Ok(permit) = self.preauth_body_sem.try_acquire() else {
+                let _ = write_plain_http(
+                    reader.get_mut(),
+                    503,
+                    "Service Unavailable",
+                    "busy\n",
+                    is_head,
+                    false,
+                    stop,
+                )
+                .await;
+                return false;
+            };
             let read_res = tokio::select! {
                 biased;
                 _ = stop.cancelled() => return false,
                 r = timeout(FP_IO_HEADER_TIMEOUT, read_http_body_incremental(reader, head.chunked, head.content_length)) => r,
             };
             match read_res {
-                Ok(Ok(b)) => b,
+                Ok(Ok(b)) => (b, Some(permit)),
                 Ok(Err(HttpParseError::PayloadTooLarge)) => {
+                    drop(permit);
                     let _ = write_plain_http(
                         reader.get_mut(),
                         413,
@@ -1528,6 +1629,7 @@ impl FpServer {
                     return false;
                 }
                 Ok(Err(HttpParseError::BadRequest)) => {
+                    drop(permit);
                     let _ = write_plain_http(
                         reader.get_mut(),
                         400,
@@ -1543,7 +1645,7 @@ impl FpServer {
                 Ok(Err(_)) | Err(_) => return false,
             }
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
 
         let req = ParsedHttpRequest {
@@ -1588,6 +1690,10 @@ impl FpServer {
         // 4. Full X-FP-Auth HMAC verification -> 401 UNAUTHORIZED on any failure.
         let Some(matched_cred) = verify_fp_auth(&req, &cfg.credentials, &raw_fp_bytes, now_ms)
         else {
+            // Free the unauthenticated body buffer BEFORE releasing `preauth_body_permit` and
+            // awaiting the 401 write so slow/stalled writers cannot accumulate 256 KiB per conn.
+            drop(raw_fp_bytes);
+            drop(preauth_body_permit);
             let eresp = FpResponseEnvelope::error(FP_STATUS_UNAUTHORIZED, 0, [0u8; 16], 0);
             return write_fp_response(
                 writer,
@@ -1602,11 +1708,13 @@ impl FpServer {
             .is_ok()
                 && keep_alive;
         };
+        drop(preauth_body_permit);
 
         // 5. Decode 54-byte FP01 binary request envelope.
         let mut fpreq = match decode_fp_request(&raw_fp_bytes) {
             Ok(env) => env,
             Err(_) => {
+                drop(raw_fp_bytes);
                 let eresp = FpResponseEnvelope::error(FP_STATUS_BAD_REQUEST, 0, [0u8; 16], 0);
                 return write_fp_response(
                     writer,
@@ -1682,6 +1790,15 @@ impl FpServer {
         let target: TargetAddr = if req.payload[0] == 0x00 && req.payload.len() >= 22 {
             match parse_vless_header(req.payload, &cfg.vless_clients) {
                 Ok(vreq) if vreq.command == VLESS_CMD_TCP || vreq.command == VLESS_CMD_UDP => {
+                    if let Some(ou) = cred.owner_uuid
+                        && vreq.client_uuid != ou
+                    {
+                        return (
+                            403,
+                            "Forbidden",
+                            FpResponseEnvelope::error(FP_STATUS_FORBIDDEN, 0, req.sid, 0),
+                        );
+                    }
                     vless_framed = true;
                     is_udp = vreq.command == VLESS_CMD_UDP;
                     vless_owner = Some(vreq.client_uuid);
@@ -1785,6 +1902,10 @@ impl FpServer {
             return wait_idempotent_open(&existing, req.sid, stop).await;
         }
 
+        let cred_guard_client_id = (cred.owner_uuid.is_none() && vless_owner.is_some())
+            .then(|| canonicalize_fp_client_id(&cred.client_id))
+            .filter(|cid| cid != &guard_client_id);
+
         // Re-check live credentials before acquiring a ClientGuard lease so a stale in-flight
         // request after async DNS cannot evict an active rotated user slot (e.g. `max_ips = 1`).
         {
@@ -1794,6 +1915,7 @@ impl FpServer {
                 &cred.secret,
                 vless_owner,
                 &guard_client_id,
+                cred_guard_client_id.as_deref(),
             ) {
                 return (
                     401,
@@ -1803,18 +1925,43 @@ impl FpServer {
             }
         }
 
-        // Acquire ServerClientGuard lease (outside table lock!).
-        let lease = match self
-            .guard
-            .acquire(&guard_client_id, client_ip, ConnKind::Web)
-        {
-            Ok(l) => l,
-            Err(_) => {
-                return (
-                    429,
-                    "Too Many Requests",
-                    FpResponseEnvelope::error(FP_STATUS_RESOURCE_LIMIT, 0, req.sid, 0),
-                );
+        // Acquire ServerClientGuard lease(s) atomically (outside table lock!).
+        // When an unowned FP credential tunnels a VLESS user, `acquire_pair` validates BOTH
+        // records under a single lock before any eviction so a blocked/cooldown VLESS user
+        // cannot evict legitimate users sharing the FP credential (and vice versa).
+        let lease = if let Some(ref cid) = cred_guard_client_id {
+            match self
+                .guard
+                .acquire_pair(&guard_client_id, cid, client_ip, ConnKind::Web)
+            {
+                Ok((primary, extra_cred)) => SessionLeases {
+                    primary,
+                    extra_cred: Some(extra_cred),
+                },
+                Err(_) => {
+                    return (
+                        429,
+                        "Too Many Requests",
+                        FpResponseEnvelope::error(FP_STATUS_RESOURCE_LIMIT, 0, req.sid, 0),
+                    );
+                }
+            }
+        } else {
+            match self
+                .guard
+                .acquire(&guard_client_id, client_ip, ConnKind::Web)
+            {
+                Ok(primary) => SessionLeases {
+                    primary,
+                    extra_cred: None,
+                },
+                Err(_) => {
+                    return (
+                        429,
+                        "Too Many Requests",
+                        FpResponseEnvelope::error(FP_STATUS_RESOURCE_LIMIT, 0, req.sid, 0),
+                    );
+                }
             }
         };
 
@@ -1832,6 +1979,7 @@ impl FpServer {
                 &cred.secret,
                 vless_owner,
                 &guard_client_id,
+                cred_guard_client_id.as_deref(),
             ) {
                 drop(tbl);
                 drop(lease);
@@ -1904,6 +2052,7 @@ impl FpServer {
                     is_udp,
                     idle_timeout: cur_cfg.idle_timeout,
                     guard_client_id: guard_client_id.clone(),
+                    cred_guard_client_id,
                     up_lock: tokio::sync::Mutex::new(()),
                     tx: tokio::sync::Mutex::new(None),
                     state: Mutex::new(st),
@@ -1924,10 +2073,7 @@ impl FpServer {
 
         // Build combined cancellation token for dial & initial write (server stop | session cancel | guard lease cancel).
         let dial_stop = CancellationToken::new();
-        let lease_cancel = {
-            let st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.lease.as_ref().map(ClientLease::cancel_token)
-        };
+        let lease_cancel = sess.lease_cancel_watch();
         let dial_watcher = {
             let ds = dial_stop.clone();
             let ss = stop.clone();
@@ -1936,13 +2082,7 @@ impl FpServer {
                 tokio::select! {
                     _ = ss.cancelled() => ds.cancel(),
                     _ = sc.cancelled() => ds.cancel(),
-                    _ = async {
-                        if let Some(lc) = lease_cancel {
-                            lc.cancelled().await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    } => ds.cancel(),
+                    _ = lease_cancel.cancelled() => ds.cancel(),
                     _ = ds.cancelled() => {}
                 }
             })
@@ -2081,7 +2221,7 @@ impl FpServer {
                                 "Unauthorized",
                                 FpResponseEnvelope::error(FP_STATUS_UNAUTHORIZED, 0, req.sid, 0),
                             )
-                        } else if urc == UdpSendOutcome::ResourceLimit {
+                        } else if matches!(urc, UdpSendOutcome::ResourceLimit { .. }) {
                             (
                                 503,
                                 "Service Unavailable",
@@ -2169,11 +2309,9 @@ impl FpServer {
                 &sess.owner_secret,
                 sess.vless_owner,
                 &sess.guard_client_id,
+                sess.cred_guard_client_id.as_deref(),
             )
-            || st
-                .lease
-                .as_ref()
-                .is_some_and(|l| l.cancel_token().is_cancelled())
+            || st.leases.as_ref().is_some_and(SessionLeases::is_cancelled)
         {
             return false;
         }
@@ -2198,15 +2336,12 @@ impl FpServer {
             &sess.owner_secret,
             sess.vless_owner,
             &sess.guard_client_id,
+            sess.cred_guard_client_id.as_deref(),
         ) {
             return true;
         }
         let st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.closed
-            || st
-                .lease
-                .as_ref()
-                .is_some_and(|l| l.cancel_token().is_cancelled())
+        st.closed || st.leases.as_ref().is_some_and(SessionLeases::is_cancelled)
     }
 
     fn find_idempotent_session(&self, okey: &OpenIdKey) -> Option<Arc<FpSession>> {
@@ -2276,7 +2411,7 @@ impl FpServer {
         // Serialize uplink operations per session without blocking DOWN or table locks.
         let _up_guard = sess.up_lock.lock().await;
 
-        let (to_write, ooo_only_acked) = {
+        let (to_write, ooo_only_acked, base_up_off, popped_pending, deferred_ooo) = {
             let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.active || st.closed {
                 return (
@@ -2290,11 +2425,7 @@ impl FpServer {
                     ),
                 );
             }
-            if st
-                .lease
-                .as_ref()
-                .is_some_and(|l| l.cancel_token().is_cancelled())
-            {
+            if st.leases.as_ref().is_some_and(SessionLeases::is_cancelled) {
                 drop(st);
                 self.remove_session_if_present(&sess);
                 return (
@@ -2365,8 +2496,11 @@ impl FpServer {
                 up_off = st.next_up_offset;
             }
 
-            // Out-of-order uplink segment -> store in pending_up.
-            if up_off > st.next_up_offset && !payload.is_empty() {
+            let base_off = st.next_up_offset;
+            let has_ready_pending = st.pending_up.keys().next().is_some_and(|&k| k <= base_off);
+
+            // Pure out-of-order uplink segment (no ready prefix at `next_up_offset`) -> store in pending_up.
+            if !has_ready_pending && up_off > base_off && !payload.is_empty() {
                 if !st.pending_up.contains_key(&up_off) {
                     let plen = payload.len();
                     if st.pending_up.len() >= FP_MAX_PENDING_UP
@@ -2384,16 +2518,30 @@ impl FpServer {
                     st.pending_up_bytes += plen;
                     st.reserved_bytes += plen;
                 }
-                (Vec::new(), Some(st.next_up_offset))
-            } else if up_off == st.next_up_offset && !payload.is_empty() {
-                // Assemble contiguous chunks starting at next_up_offset.
+                (Vec::new(), Some(base_off), base_off, Vec::new(), None)
+            } else if (up_off == base_off && !payload.is_empty()) || has_ready_pending {
+                // Assemble contiguous chunks starting at `base_off`, splicing `payload` in-place
+                // if `up_off <= cursor` (so a chunk completing a restored pending_up segment never
+                // deadlocks or needs extra pending_up budget). Preserve the exact popped
+                // `(offset, bytes)` entries so `WriteOutcome::ResourceLimit` can restore every
+                // unconsumed previously-accepted OOO byte even when `payload` overlapped it.
                 let mut assembled = Vec::with_capacity(payload.len() + st.pending_up_bytes);
-                assembled.extend_from_slice(payload);
-                let mut cursor = st.next_up_offset + payload.len() as u64;
+                let mut cursor = base_off;
                 let mut freed_pending = 0usize;
+                let mut payload_consumed = payload.is_empty();
+                let mut popped_pending: Vec<(u64, Vec<u8>)> = Vec::new();
 
                 loop {
-                    // Find earliest pending segment that overlaps or touches `cursor`.
+                    if !payload_consumed && up_off <= cursor {
+                        let p_end_off = up_off.saturating_add(payload.len() as u64);
+                        if p_end_off > cursor {
+                            let skip = (cursor - up_off) as usize;
+                            assembled.extend_from_slice(&payload[skip..]);
+                            cursor = p_end_off;
+                        }
+                        payload_consumed = true;
+                        continue;
+                    }
                     let next_key = st.pending_up.keys().next().copied();
                     let Some(k) = next_key else {
                         break;
@@ -2413,14 +2561,16 @@ impl FpServer {
                         assembled.extend_from_slice(&chunk[skip..]);
                         cursor = chunk_end;
                     }
+                    popped_pending.push((k, chunk));
                 }
                 if freed_pending > 0 {
                     self.budget.release(freed_pending);
                     sess.notify.notify_waiters();
                 }
-                (assembled, None)
+                let deferred_ooo = (!payload_consumed).then_some((up_off, payload));
+                (assembled, None, base_off, popped_pending, deferred_ooo)
             } else {
-                (Vec::new(), None)
+                (Vec::new(), None, base_off, Vec::new(), None)
             }
         };
 
@@ -2488,7 +2638,9 @@ impl FpServer {
                             .await
                         {
                             UdpSendOutcome::Ok => WriteOutcome::Ok,
-                            UdpSendOutcome::ResourceLimit => WriteOutcome::ResourceLimit,
+                            UdpSendOutcome::ResourceLimit { consumed } => {
+                                WriteOutcome::ResourceLimit { consumed }
+                            }
                             UdpSendOutcome::Fatal => WriteOutcome::Reset,
                         }
                     }
@@ -2499,18 +2651,122 @@ impl FpServer {
 
             match write_outcome {
                 WriteOutcome::Ok => {
-                    {
+                    let deferred_bp_acked = {
                         let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.closed {
+                            return (
+                                410,
+                                "Gone",
+                                FpResponseEnvelope::error(
+                                    FP_STATUS_UNKNOWN_SESSION,
+                                    FP_RESP_FLAG_SESSION_CLOSED,
+                                    req.sid,
+                                    0,
+                                ),
+                            );
+                        }
                         st.next_up_offset += to_write.len() as u64;
-                    }
+                        if let Some((ooo_off, ooo_payload)) = deferred_ooo
+                            && ooo_off > st.next_up_offset
+                            && !ooo_payload.is_empty()
+                            && !st.pending_up.contains_key(&ooo_off)
+                        {
+                            let plen = ooo_payload.len();
+                            if st.pending_up.len() >= FP_MAX_PENDING_UP
+                                || st.used_sess_bytes().saturating_add(plen) > FP_MAX_SESS_BUF
+                                || !self.budget.try_reserve(plen)
+                            {
+                                Some(st.next_up_offset)
+                            } else {
+                                st.pending_up.insert(ooo_off, ooo_payload.to_vec());
+                                st.pending_up_bytes += plen;
+                                st.reserved_bytes += plen;
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
                     sess.record_lease_activity(&self.guard, to_write.len() as u64, 0);
+                    if let Some(acked) = deferred_bp_acked {
+                        return (
+                            429,
+                            "Too Many Requests",
+                            FpResponseEnvelope::error(FP_STATUS_BACKPRESSURE, 0, req.sid, acked),
+                        );
+                    }
                 }
-                WriteOutcome::ResourceLimit => {
-                    let acked = sess
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .next_up_offset;
+                WriteOutcome::ResourceLimit { consumed } => {
+                    let mut reset_resp: Option<FpResponseEnvelope> = None;
+                    let acked = {
+                        let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.closed {
+                            return (
+                                410,
+                                "Gone",
+                                FpResponseEnvelope::error(
+                                    FP_STATUS_UNKNOWN_SESSION,
+                                    FP_RESP_FLAG_SESSION_CLOSED,
+                                    req.sid,
+                                    0,
+                                ),
+                            );
+                        }
+                        st.next_up_offset = st.next_up_offset.saturating_add(consumed as u64);
+                        // Restore every unconsumed suffix strictly from `popped_pending` beyond
+                        // `base_up_off + consumed`, preserving 100% of previously-accepted OOO
+                        // bytes even if the rejected 503 request overlapped them, without retaining
+                        // any unaccepted bytes from the 503 request itself.
+                        let mut restore_cursor = base_up_off.saturating_add(consumed as u64);
+                        let mut to_restore: Vec<(u64, Vec<u8>)> = Vec::new();
+                        for (k, chunk) in popped_pending {
+                            let end = k.saturating_add(chunk.len() as u64);
+                            if end <= restore_cursor {
+                                continue;
+                            }
+                            if k >= restore_cursor {
+                                to_restore.push((k, chunk));
+                            } else {
+                                let skip = (restore_cursor - k) as usize;
+                                to_restore.push((restore_cursor, chunk[skip..].to_vec()));
+                            }
+                            restore_cursor = end;
+                        }
+                        if !to_restore.is_empty() {
+                            let total_rlen: usize = to_restore.iter().map(|(_, v)| v.len()).sum();
+                            if st.pending_up.len().saturating_add(to_restore.len())
+                                <= FP_MAX_PENDING_UP
+                                && st.used_sess_bytes().saturating_add(total_rlen)
+                                    <= FP_MAX_SESS_BUF
+                                && self.budget.try_reserve(total_rlen)
+                            {
+                                for (off, bytes) in to_restore {
+                                    let rlen = bytes.len();
+                                    st.pending_up.insert(off, bytes);
+                                    st.pending_up_bytes += rlen;
+                                    st.reserved_bytes += rlen;
+                                }
+                            } else {
+                                // Cannot preserve previously accepted OOO bytes under concurrent budget
+                                // pressure -> reset session instead of silently corrupting the stream.
+                                st.target_reset = true;
+                                reset_resp = Some(build_down_slice_locked(
+                                    &mut st,
+                                    sess.sid,
+                                    req.want_down_offset,
+                                    req.max_down_bytes,
+                                ));
+                            }
+                        }
+                        st.next_up_offset
+                    };
+                    if consumed > 0 {
+                        sess.record_lease_activity(&self.guard, consumed as u64, 0);
+                    }
+                    if let Some(resp) = reset_resp {
+                        sess.notify.notify_waiters();
+                        return (200, "OK", resp);
+                    }
                     return (
                         503,
                         "Service Unavailable",
@@ -2674,10 +2930,7 @@ impl FpServer {
                         || st.target_eof
                         || st.target_reset
                         || st.generated_down > want
-                        || st
-                            .lease
-                            .as_ref()
-                            .is_some_and(|l| l.cancel_token().is_cancelled())
+                        || st.leases.as_ref().is_some_and(SessionLeases::is_cancelled)
                     {
                         break;
                     }
@@ -2833,10 +3086,10 @@ impl FpServer {
                 return UdpSendOutcome::Fatal;
             }
             if st.used_sess_bytes().saturating_add(rem.len()) > FP_MAX_SESS_BUF {
-                return UdpSendOutcome::ResourceLimit;
+                return UdpSendOutcome::ResourceLimit { consumed: pos };
             }
             if !self.budget.try_reserve(rem.len()) {
-                return UdpSendOutcome::ResourceLimit;
+                return UdpSendOutcome::ResourceLimit { consumed: pos };
             }
             st.udp_up_buf.extend_from_slice(rem);
             st.reserved_bytes += rem.len();
@@ -2896,24 +3149,18 @@ impl FpServer {
         rh: &mut R,
         stop: CancellationToken,
     ) {
-        let lease_cancel = {
-            let st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.lease.as_ref().map(ClientLease::cancel_token)
-        };
+        let lease_cancel = sess.lease_cancel_watch();
         let mut buf = vec![0u8; 16 * 1024];
 
         loop {
             // Reserve buffer space BEFORE reading from upstream so TCP backpressure propagates naturally.
             let max_read = match self
-                .wait_and_reserve_down_space(&sess, buf.len(), &stop, lease_cancel.as_ref())
+                .wait_and_reserve_down_space(&sess, buf.len(), &stop, &lease_cancel)
                 .await
             {
                 Some(n) if n > 0 => n,
                 _ => {
-                    if lease_cancel
-                        .as_ref()
-                        .is_some_and(CancellationToken::is_cancelled)
-                    {
+                    if lease_cancel.is_cancelled() {
                         self.remove_session_if_present(&sess);
                     }
                     return;
@@ -2930,13 +3177,7 @@ impl FpServer {
                     self.budget.release(max_read);
                     return;
                 }
-                _ = async {
-                    if let Some(lc) = &lease_cancel {
-                        lc.cancelled().await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
+                _ = lease_cancel.cancelled() => {
                     self.budget.release(max_read);
                     self.remove_session_if_present(&sess);
                     return;
@@ -2999,10 +3240,7 @@ impl FpServer {
         pkt_stream: Arc<dyn PacketStream>,
         stop: CancellationToken,
     ) {
-        let lease_cancel = {
-            let st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.lease.as_ref().map(ClientLease::cancel_token)
-        };
+        let lease_cancel = sess.lease_cancel_watch();
         let mut buf = vec![0u8; 65_536];
 
         loop {
@@ -3010,13 +3248,7 @@ impl FpServer {
                 biased;
                 _ = stop.cancelled() => return,
                 _ = sess.cancel.cancelled() => return,
-                _ = async {
-                    if let Some(lc) = &lease_cancel {
-                        lc.cancelled().await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
+                _ = lease_cancel.cancelled() => {
                     self.remove_session_if_present(&sess);
                     return;
                 }
@@ -3072,7 +3304,7 @@ impl FpServer {
         sess: &Arc<FpSession>,
         want: usize,
         stop: &CancellationToken,
-        lease_cancel: Option<&CancellationToken>,
+        lease_cancel: &LeaseCancelWatch,
     ) -> Option<usize> {
         loop {
             let sess_notified = sess.notify.notified();
@@ -3102,13 +3334,7 @@ impl FpServer {
                 biased;
                 _ = stop.cancelled() => return None,
                 _ = sess.cancel.cancelled() => return None,
-                _ = async {
-                    if let Some(lc) = lease_cancel {
-                        lc.cancelled().await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => return None,
+                _ = lease_cancel.cancelled() => return None,
                 _ = sess_notified => {}
                 _ = global_notified => {}
             }
@@ -3119,14 +3345,14 @@ impl FpServer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UdpSendOutcome {
     Ok,
-    ResourceLimit,
+    ResourceLimit { consumed: usize },
     Fatal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriteOutcome {
     Ok,
-    ResourceLimit,
+    ResourceLimit { consumed: usize },
     Reset,
 }
 
@@ -3151,10 +3377,7 @@ async fn wait_idempotent_open(
         {
             let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.dialing {
-                let cancelled = st
-                    .lease
-                    .as_ref()
-                    .is_some_and(|l| l.cancel_token().is_cancelled());
+                let cancelled = st.leases.as_ref().is_some_and(SessionLeases::is_cancelled);
                 if st.active && !st.closed && !cancelled {
                     st.last_active = Instant::now();
                     return (
@@ -4865,5 +5088,774 @@ mod tests {
         let env = build_down_slice_locked(&mut st, [1u8; 16], 0, 1024);
         assert!(env.payload.is_empty());
         assert_ne!(env.flags & FP_RESP_FLAG_SESSION_CLOSED, 0);
+    }
+
+    #[tokio::test]
+    async fn test_fp_vless_owner_uuid_mismatch_and_blocked_fp_cred_enforced() {
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let _echo_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let uuid_a = Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap();
+        let uuid_b = Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
+        let secret_owned = SecretKey32::new([0x31; 32]);
+        let secret_shared = SecretKey32::new([0x32; 32]);
+
+        let guard = ServerClientGuard::new(Duration::from_secs(0));
+        let cfg = FpServerConfig {
+            path_prefixes: vec!["/fp".to_string()],
+            credentials: vec![
+                FpCredential {
+                    client_id: "owned_a".to_string(),
+                    secret: secret_owned.clone(),
+                    owner_uuid: Some(uuid_a),
+                    max_ips: 0,
+                },
+                FpCredential {
+                    client_id: "shared_fp".to_string(),
+                    secret: secret_shared.clone(),
+                    owner_uuid: None,
+                    max_ips: 0,
+                },
+            ],
+            vless_clients: vec![
+                VlessClientSpec {
+                    uuid: uuid_a,
+                    max_ips: 0,
+                },
+                VlessClientSpec {
+                    uuid: uuid_b,
+                    max_ips: 0,
+                },
+            ],
+            acl: DestinationAcl {
+                allow_private: true,
+                allow_fakeip: false,
+            },
+            ..Default::default()
+        };
+        let srv = FpServer::new(cfg, Arc::clone(&guard), Arc::new(DirectTestOutbound)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let srv_c = Arc::clone(&srv);
+        let stop_c = stop.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = srv_c.serve_listener(listener, stop_c).await;
+        });
+
+        let make_vless_open_payload = |u: Uuid| -> Vec<u8> {
+            let mut p = Vec::new();
+            p.push(0x00); // version 0
+            p.extend_from_slice(u.as_bytes());
+            p.push(0x00); // addons len
+            p.push(VLESS_CMD_TCP);
+            p.extend_from_slice(&echo_addr.port().to_be_bytes());
+            p.push(0x01); // IPv4
+            let IpAddr::V4(v4) = echo_addr.ip() else {
+                unreachable!();
+            };
+            p.extend_from_slice(&v4.octets());
+            p
+        };
+
+        // 1. `owned_a` (owner_uuid = uuid_a) attempting to tunnel `uuid_b` must get 403 Forbidden.
+        let bad_payload = make_vless_open_payload(uuid_b);
+        let open_bad = FpRequestEnvelope {
+            op: FP_OP_OPEN,
+            flags: 0,
+            sid: [0x61; 16],
+            up_offset: 0,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 0,
+            payload: &bad_payload,
+        };
+        let (r1, p1) = send_fp_call(
+            srv_addr,
+            "POST",
+            "/fp",
+            "owned_a",
+            &secret_owned,
+            &open_bad,
+            false,
+            "",
+        )
+        .await;
+        assert_eq!(r1.status, 403);
+        assert_eq!(p1.status, FP_STATUS_FORBIDDEN);
+
+        // 2. Blocking unowned FP credential `fp:shared_fp` must block VLESS-in-FP opens even when
+        //    `uuid_b` itself is not blocked.
+        guard.set_client_blocked(&canonicalize_fp_client_id("shared_fp"), true);
+        let open_blocked = FpRequestEnvelope {
+            op: FP_OP_OPEN,
+            flags: 0,
+            sid: [0x62; 16],
+            up_offset: 0,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 0,
+            payload: &bad_payload,
+        };
+        let (r2, p2) = send_fp_call(
+            srv_addr,
+            "POST",
+            "/fp",
+            "shared_fp",
+            &secret_shared,
+            &open_blocked,
+            false,
+            "",
+        )
+        .await;
+        assert_eq!(r2.status, 429);
+        assert_eq!(p2.status, FP_STATUS_RESOURCE_LIMIT);
+
+        // 3. Unblocking `fp:shared_fp` allows the VLESS-in-FP open to succeed, and re-blocking
+        //    kicks the active session immediately.
+        guard.set_client_blocked(&canonicalize_fp_client_id("shared_fp"), false);
+        let open_ok = FpRequestEnvelope {
+            op: FP_OP_OPEN,
+            flags: 0,
+            sid: [0x63; 16],
+            up_offset: 0,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 0,
+            payload: &bad_payload,
+        };
+        let (r3, p3) = send_fp_call(
+            srv_addr,
+            "POST",
+            "/fp",
+            "shared_fp",
+            &secret_shared,
+            &open_ok,
+            false,
+            "",
+        )
+        .await;
+        assert_eq!(r3.status, 200);
+        assert_eq!(p3.status, FP_STATUS_OK);
+
+        guard.set_client_blocked(&canonicalize_fp_client_id("shared_fp"), true);
+        let down_after_block = FpRequestEnvelope {
+            op: FP_OP_DOWN,
+            flags: 0,
+            sid: p3.sid,
+            up_offset: 0,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 64,
+            payload: &[],
+        };
+        let (r4, _) = send_fp_call(
+            srv_addr,
+            "POST",
+            "/fp",
+            "shared_fp",
+            &secret_shared,
+            &down_after_block,
+            false,
+            "",
+        )
+        .await;
+        assert_eq!(
+            r4.status, 410,
+            "blocking fp:shared_fp must kick live VLESS-in-FP session"
+        );
+
+        stop.cancel();
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_fp_udp_resource_limit_advances_acked_and_preserves_ooo_tail() {
+        let udp_dst = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp_dst.local_addr().unwrap();
+        let (rx_tx, mut rx_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, _)) = udp_dst.recv_from(&mut buf).await {
+                let _ = rx_tx.send(buf[..n].to_vec());
+            }
+        });
+
+        let secret = SecretKey32::new([0x44; 32]);
+        let guard = ServerClientGuard::new(Duration::from_secs(0));
+        // Tight global budget (32 bytes): enough to store a 10-byte OOO segment, but too small
+        // to buffer a 40-byte trailing partial UDP frame in `udp_up_buf`.
+        let cfg = FpServerConfig {
+            path_prefixes: vec!["/fp".to_string()],
+            credentials: vec![FpCredential {
+                client_id: "udp_u".to_string(),
+                secret: secret.clone(),
+                owner_uuid: None,
+                max_ips: 0,
+            }],
+            acl: DestinationAcl {
+                allow_private: true,
+                allow_fakeip: false,
+            },
+            max_global_buf_bytes: 32,
+            ..Default::default()
+        };
+        let srv = FpServer::new(cfg, guard, Arc::new(DirectTestOutbound)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let srv_c = Arc::clone(&srv);
+        let stop_c = stop.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = srv_c.serve_listener(listener, stop_c).await;
+        });
+
+        let open_payload = format!("udp://{udp_addr}").into_bytes();
+        let open_env = FpRequestEnvelope {
+            op: FP_OP_OPEN,
+            flags: 0,
+            sid: [0x71; 16],
+            up_offset: 0,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 0,
+            payload: &open_payload,
+        };
+        let (ro, po) = send_fp_call(
+            srv_addr, "POST", "/fp", "udp_u", &secret, &open_env, false, "",
+        )
+        .await;
+        assert_eq!(ro.status, 200);
+        let sid = po.sid;
+
+        // Frame 1 (6 bytes total): len=4 + "PKT1" (offsets 0..6)
+        // Partial Frame 2 (40 bytes total): declared len=100, 38 bytes payload (offsets 6..46)
+        // OOO segment (8 bytes): offsets 46..54 (tail of Frame 2, <= 32B budget)
+        let mut up0 = Vec::new();
+        up0.extend_from_slice(&4u16.to_be_bytes());
+        up0.extend_from_slice(b"PKT1");
+        up0.extend_from_slice(&100u16.to_be_bytes());
+        up0.extend_from_slice(&[b'A'; 38]);
+        assert_eq!(up0.len(), 46);
+
+        let ooo_seg = vec![b'B'; 8];
+        let up_ooo = FpRequestEnvelope {
+            op: FP_OP_UP,
+            flags: 0,
+            sid,
+            up_offset: 46,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 0,
+            payload: &ooo_seg,
+        };
+        let (r_ooo, p_ooo) = send_fp_call(
+            srv_addr, "POST", "/fp", "udp_u", &secret, &up_ooo, false, "",
+        )
+        .await;
+        assert_eq!(r_ooo.status, 200);
+        assert_eq!(p_ooo.acked_up_offset, 0);
+
+        // Sending offsets 0..46 transmits PKT1 (6 bytes), then hits 32-byte global budget on
+        // the 48-byte incomplete trailing frame (`40 + 8 = 48 > 32`).
+        let up_head = FpRequestEnvelope {
+            op: FP_OP_UP,
+            flags: 0,
+            sid,
+            up_offset: 0,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 0,
+            payload: &up0,
+        };
+        let (r_head, p_head) = send_fp_call(
+            srv_addr, "POST", "/fp", "udp_u", &secret, &up_head, false, "",
+        )
+        .await;
+        assert_eq!(r_head.status, 503);
+        assert_eq!(p_head.status, FP_STATUS_RESOURCE_LIMIT);
+        assert_eq!(
+            p_head.acked_up_offset, 6,
+            "already-transmitted PKT1 (6B) must be reflected in acked_up_offset"
+        );
+        let pkt1 = timeout(Duration::from_secs(2), rx_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pkt1, b"PKT1");
+
+        // Verify the 8-byte OOO segment at offset 46 was restored into `pending_up` (not lost!).
+        {
+            let tbl = srv.table.lock().unwrap();
+            let sess = tbl.sessions.get(&sid).unwrap();
+            let st = sess.state.lock().unwrap();
+            assert_eq!(st.next_up_offset, 6);
+            assert_eq!(st.pending_up.get(&46), Some(&ooo_seg));
+        }
+
+        // Now send an overlapping `UP(offset=6, len=44)` (covering 6..50, overlapping 46..50 of
+        // the already-accepted OOO segment 46..54) which again exceeds the 32-byte budget -> 503.
+        // The entire accepted OOO segment `46..54` MUST survive intact in `pending_up[46]`!
+        let mut overlap_up = Vec::new();
+        overlap_up.extend_from_slice(&100u16.to_be_bytes());
+        overlap_up.extend_from_slice(&[b'A'; 38]);
+        overlap_up.extend_from_slice(&[b'B'; 4]);
+        assert_eq!(overlap_up.len(), 44);
+        let up_ov = FpRequestEnvelope {
+            op: FP_OP_UP,
+            flags: 0,
+            sid,
+            up_offset: 6,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 0,
+            payload: &overlap_up,
+        };
+        let (r_ov, p_ov) =
+            send_fp_call(srv_addr, "POST", "/fp", "udp_u", &secret, &up_ov, false, "").await;
+        assert_eq!(r_ov.status, 503);
+        assert_eq!(p_ov.acked_up_offset, 6);
+        {
+            let tbl = srv.table.lock().unwrap();
+            let sess = tbl.sessions.get(&sid).unwrap();
+            let st = sess.state.lock().unwrap();
+            assert_eq!(
+                st.pending_up.get(&46),
+                Some(&ooo_seg),
+                "overlapping 503 UP must preserve all previously-accepted OOO bytes 46..54"
+            );
+        }
+
+        stop.cancel();
+        udp_task.abort();
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_fp_rejects_oversized_http_body_above_max_frame() {
+        let secret = SecretKey32::new([0x45; 32]);
+        let guard = ServerClientGuard::new(Duration::from_secs(0));
+        let cfg = FpServerConfig {
+            path_prefixes: vec!["/fp".to_string()],
+            credentials: vec![FpCredential {
+                client_id: "bob".to_string(),
+                secret: secret.clone(),
+                owner_uuid: None,
+                max_ips: 0,
+            }],
+            ..Default::default()
+        };
+        let srv = FpServer::new(cfg, guard, Arc::new(DirectTestOutbound)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let srv_c = Arc::clone(&srv);
+        let stop_c = stop.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = srv_c.serve_listener(listener, stop_c).await;
+        });
+
+        let mut stream = TcpStream::connect(srv_addr).await.unwrap();
+        let over = FP_MAX_HTTP_BODY_BYTES + 1;
+        let req = format!(
+            "POST /fp HTTP/1.1\r\nHost: localhost\r\nContent-Length: {over}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        let _ = stream.read_to_end(&mut resp).await;
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 413"),
+            "body > FP_REQ_HEADER_SIZE + FP_MAX_REQ_PAYLOAD must get 413, got: {resp_str}"
+        );
+
+        stop.cancel();
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_fp_acquire_pair_atomic_and_owner_uuid_reload_revokes_session() {
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let _echo_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let uuid_a = Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap();
+        let uuid_b = Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
+        let secret = SecretKey32::new([0x55; 32]);
+
+        let guard = ServerClientGuard::new(Duration::from_secs(15));
+        let cfg = FpServerConfig {
+            path_prefixes: vec!["/fp".to_string()],
+            credentials: vec![FpCredential {
+                client_id: "shared_max1".to_string(),
+                secret: secret.clone(),
+                owner_uuid: None,
+                max_ips: 1,
+            }],
+            vless_clients: vec![
+                VlessClientSpec {
+                    uuid: uuid_a,
+                    max_ips: 0,
+                },
+                VlessClientSpec {
+                    uuid: uuid_b,
+                    max_ips: 0,
+                },
+            ],
+            trusted_proxies: vec!["127.0.0.0/8".parse().unwrap()],
+            acl: DestinationAcl {
+                allow_private: true,
+                allow_fakeip: false,
+            },
+            ..Default::default()
+        };
+        let srv = FpServer::new(cfg, Arc::clone(&guard), Arc::new(DirectTestOutbound)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let srv_c = Arc::clone(&srv);
+        let stop_c = stop.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = srv_c.serve_listener(listener, stop_c).await;
+        });
+
+        let make_vless_open = |u: Uuid| -> Vec<u8> {
+            let mut p = Vec::new();
+            p.push(0x00);
+            p.extend_from_slice(u.as_bytes());
+            p.push(0x00);
+            p.push(VLESS_CMD_TCP);
+            p.extend_from_slice(&echo_addr.port().to_be_bytes());
+            p.push(0x01);
+            let IpAddr::V4(v4) = echo_addr.ip() else {
+                unreachable!();
+            };
+            p.extend_from_slice(&v4.octets());
+            p
+        };
+
+        // 1. Legitimate uuid_a opens a session from 203.0.113.1 on shared_max1 (max_ips=1).
+        let open_a_payload = make_vless_open(uuid_a);
+        let open_a = FpRequestEnvelope {
+            op: FP_OP_OPEN,
+            flags: 0,
+            sid: [0x81; 16],
+            up_offset: 0,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 0,
+            payload: &open_a_payload,
+        };
+        let (ra, pa) = send_fp_call(
+            srv_addr,
+            "POST",
+            "/fp",
+            "shared_max1",
+            &secret,
+            &open_a,
+            false,
+            "X-Forwarded-For: 203.0.113.1\r\n",
+        )
+        .await;
+        assert_eq!(ra.status, 200);
+        let sid_a = pa.sid;
+
+        // 2. Blocked uuid_b tries to open from 203.0.113.2 -> MUST fail with 429 WITHOUT evicting uuid_a!
+        guard.set_client_blocked(&uuid_b.hyphenated().to_string(), true);
+        let open_b_payload = make_vless_open(uuid_b);
+        let open_b = FpRequestEnvelope {
+            op: FP_OP_OPEN,
+            flags: 0,
+            sid: [0x82; 16],
+            up_offset: 0,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 0,
+            payload: &open_b_payload,
+        };
+        let (rb, _) = send_fp_call(
+            srv_addr,
+            "POST",
+            "/fp",
+            "shared_max1",
+            &secret,
+            &open_b,
+            false,
+            "X-Forwarded-For: 203.0.113.2\r\n",
+        )
+        .await;
+        assert_eq!(rb.status, 429);
+
+        // Verify uuid_a's session is STILL alive (not evicted by blocked uuid_b!).
+        let down_a = FpRequestEnvelope {
+            op: FP_OP_DOWN,
+            flags: 0,
+            sid: sid_a,
+            up_offset: 0,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 64,
+            payload: &[],
+        };
+        let (rda, _) = send_fp_call(
+            srv_addr,
+            "POST",
+            "/fp",
+            "shared_max1",
+            &secret,
+            &down_a,
+            false,
+            "X-Forwarded-For: 203.0.113.1\r\n",
+        )
+        .await;
+        assert_eq!(
+            rda.status, 200,
+            "blocked VLESS user must not evict legitimate user sharing FP credential"
+        );
+
+        // 3. Reloading credential owner_uuid from None -> Some(uuid_a) and back Some(uuid_a) -> None
+        //    must revoke sessions whose cred_guard_client_id requirement changed.
+        srv.reload_config(FpServerConfig {
+            path_prefixes: vec!["/fp".to_string()],
+            credentials: vec![FpCredential {
+                client_id: "shared_max1".to_string(),
+                secret: secret.clone(),
+                owner_uuid: Some(uuid_a),
+                max_ips: 1,
+            }],
+            vless_clients: vec![VlessClientSpec {
+                uuid: uuid_a,
+                max_ips: 0,
+            }],
+            trusted_proxies: vec!["127.0.0.0/8".parse().unwrap()],
+            acl: DestinationAcl {
+                allow_private: true,
+                allow_fakeip: false,
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let (rda2, _) = send_fp_call(
+            srv_addr,
+            "POST",
+            "/fp",
+            "shared_max1",
+            &secret,
+            &down_a,
+            false,
+            "",
+        )
+        .await;
+        assert_eq!(rda2.status, 410);
+
+        // Open under owner_uuid=Some(uuid_a), then reload to owner_uuid=None -> must be revoked.
+        let open_owned = FpRequestEnvelope {
+            op: FP_OP_OPEN,
+            flags: 0,
+            sid: [0x83; 16],
+            up_offset: 0,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 0,
+            payload: &open_a_payload,
+        };
+        let (ro2, po2) = send_fp_call(
+            srv_addr,
+            "POST",
+            "/fp",
+            "shared_max1",
+            &secret,
+            &open_owned,
+            false,
+            "X-Forwarded-For: 203.0.113.1\r\n",
+        )
+        .await;
+        assert_eq!(ro2.status, 200);
+        srv.reload_config(FpServerConfig {
+            path_prefixes: vec!["/fp".to_string()],
+            credentials: vec![FpCredential {
+                client_id: "shared_max1".to_string(),
+                secret: secret.clone(),
+                owner_uuid: None,
+                max_ips: 1,
+            }],
+            vless_clients: vec![VlessClientSpec {
+                uuid: uuid_a,
+                max_ips: 0,
+            }],
+            trusted_proxies: vec!["127.0.0.0/8".parse().unwrap()],
+            acl: DestinationAcl {
+                allow_private: true,
+                allow_fakeip: false,
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let down_owned = FpRequestEnvelope {
+            op: FP_OP_DOWN,
+            flags: 0,
+            sid: po2.sid,
+            up_offset: 0,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 64,
+            payload: &[],
+        };
+        let (rdo, _) = send_fp_call(
+            srv_addr,
+            "POST",
+            "/fp",
+            "shared_max1",
+            &secret,
+            &down_owned,
+            false,
+            "",
+        )
+        .await;
+        assert_eq!(
+            rdo.status, 410,
+            "owner_uuid Some -> None reload must revoke live session lacking extra_cred lease"
+        );
+
+        stop.cancel();
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_fp_udp_restored_ooo_at_next_up_offset_does_not_deadlock_subsequent_chunk() {
+        let udp_dst = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp_dst.local_addr().unwrap();
+        let (rx_tx, mut rx_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, _)) = udp_dst.recv_from(&mut buf).await {
+                let _ = rx_tx.send(buf[..n].to_vec());
+            }
+        });
+
+        let secret = SecretKey32::new([0x46; 32]);
+        let guard = ServerClientGuard::new(Duration::from_secs(0));
+        let cfg = FpServerConfig {
+            path_prefixes: vec!["/fp".to_string()],
+            credentials: vec![FpCredential {
+                client_id: "udp_dl".to_string(),
+                secret: secret.clone(),
+                owner_uuid: None,
+                max_ips: 0,
+            }],
+            acl: DestinationAcl {
+                allow_private: true,
+                allow_fakeip: false,
+            },
+            max_global_buf_bytes: 20,
+            ..Default::default()
+        };
+        let srv = FpServer::new(cfg, guard, Arc::new(DirectTestOutbound)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let srv_c = Arc::clone(&srv);
+        let stop_c = stop.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = srv_c.serve_listener(listener, stop_c).await;
+        });
+
+        let open_payload = format!("udp://{udp_addr}").into_bytes();
+        let open_env = FpRequestEnvelope {
+            op: FP_OP_OPEN,
+            flags: 0,
+            sid: [0x72; 16],
+            up_offset: 0,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 0,
+            payload: &open_payload,
+        };
+        let (ro, po) = send_fp_call(
+            srv_addr, "POST", "/fp", "udp_dl", &secret, &open_env, false, "",
+        )
+        .await;
+        assert_eq!(ro.status, 200);
+        let sid = po.sid;
+
+        // Frame 2 (32B total = 2B len(30) + 30B body):
+        //   - Part A (16B): offsets 6..22 (fits 20B budget as OOO segment)
+        //   - Part B (16B): offsets 22..38 (completes Frame 2!)
+        let mut frame2 = Vec::new();
+        frame2.extend_from_slice(&30u16.to_be_bytes());
+        frame2.extend_from_slice(&[b'Z'; 30]);
+        assert_eq!(frame2.len(), 32);
+
+        // Store Part A at offset 6 as OOO segment, then advance `next_up_offset` to 6
+        // to reproduce the exact state left after `ResourceLimit` restores an OOO segment
+        // starting right at `st.next_up_offset`.
+        let up_part_a = FpRequestEnvelope {
+            op: FP_OP_UP,
+            flags: 0,
+            sid,
+            up_offset: 6,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 0,
+            payload: &frame2[..16],
+        };
+        let (ra, _) = send_fp_call(
+            srv_addr, "POST", "/fp", "udp_dl", &secret, &up_part_a, false, "",
+        )
+        .await;
+        assert_eq!(ra.status, 200);
+        {
+            let tbl = srv.table.lock().unwrap();
+            let sess = tbl.sessions.get(&sid).unwrap();
+            let mut st = sess.state.lock().unwrap();
+            st.next_up_offset = 6;
+        }
+
+        // Client sends `UP(offset = 22, payload = frame2[16..32])` (`up_off > next_up_offset`).
+        // Must splice Part A + Part B and immediately transmit Frame 2 without deadlocking!
+        let up_part_b = FpRequestEnvelope {
+            op: FP_OP_UP,
+            flags: 0,
+            sid,
+            up_offset: 22,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 0,
+            payload: &frame2[16..],
+        };
+        let (rb, pb) = send_fp_call(
+            srv_addr, "POST", "/fp", "udp_dl", &secret, &up_part_b, false, "",
+        )
+        .await;
+        assert_eq!(rb.status, 200);
+        assert_eq!(pb.acked_up_offset, 38);
+        let got_f2 = timeout(Duration::from_secs(2), rx_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_f2, vec![b'Z'; 30]);
+
+        stop.cancel();
+        udp_task.abort();
+        let _ = srv_task.await;
     }
 }

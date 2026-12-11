@@ -870,15 +870,21 @@ impl CtlMap {
     }
 }
 
-/// Tracks redirected `--tcp-port` flows by their **pre-map** original destination IP so
-/// `close <cidr>` cancels both parked `CtlMap::resolve` waiters and active relays accurately.
+/// Tracks redirected `--tcp-port` flows by both their **pre-map** original destination IP and
+/// post-map resolved real destination IP so `close <cidr>` cancels both parked `CtlMap::resolve`
+/// waiters and active FakeIP relays accurately regardless of which CIDR is closed.
 struct TcpFlowHandle {
     orig_ip: IpAddr,
+    real_ip: StdMutex<Option<IpAddr>>,
     cancelled: AtomicBool,
     notify: Notify,
 }
 
 impl TcpFlowHandle {
+    fn set_real_ip(&self, ip: IpAddr) {
+        *self.real_ip.lock().unwrap_or_else(|e| e.into_inner()) = Some(ip);
+    }
+
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         self.notify.notify_waiters();
@@ -927,6 +933,7 @@ impl TcpFlowRegistry {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let handle = Arc::new(TcpFlowHandle {
             orig_ip,
+            real_ip: StdMutex::new(None),
             cancelled: AtomicBool::new(false),
             notify: Notify::new(),
         });
@@ -954,16 +961,20 @@ impl TcpFlowRegistry {
             .values()
             .cloned()
             .collect();
-        let mut closed = 0usize;
-        for h in handles {
-            let v4 = match h.orig_ip {
+        let matches_nets = |ip: IpAddr| -> bool {
+            let v4 = match ip {
                 IpAddr::V4(v4) => v4,
                 IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
                     Some(v4) => v4,
-                    None => continue,
+                    None => return false,
                 },
             };
-            if nets.iter().any(|net| net.contains(&v4)) {
+            nets.iter().any(|net| net.contains(&v4))
+        };
+        let mut closed = 0usize;
+        for h in handles {
+            let real_ip = *h.real_ip.lock().unwrap_or_else(|e| e.into_inner());
+            if matches_nets(h.orig_ip) || real_ip.is_some_and(matches_nets) {
                 h.cancel();
                 closed += 1;
             }
@@ -1422,9 +1433,16 @@ fn build_nodes_from_lines(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if dedup && !seen_links.insert(trimmed.to_string()) {
-            continue;
-        }
+        let row_idx = if dedup {
+            if !seen_links.insert(trimmed.to_string()) {
+                continue;
+            }
+            0
+        } else {
+            let i = seq_idx;
+            seq_idx = seq_idx.saturating_add(1);
+            i
+        };
         let parsed: Vec<ParsedLink> = match parse_proxy_link(trimmed, args.fp.as_deref()) {
             Ok(v) => v,
             Err(e) => {
@@ -1484,9 +1502,7 @@ fn build_nodes_from_lines(
             let idx = if dedup {
                 index_table.index_for(trimmed)
             } else {
-                let i = seq_idx;
-                seq_idx = seq_idx.saturating_add(1);
-                i
+                row_idx
             };
             accepted_links += 1;
             for (name, kind, server, outbound, v6) in built_for_link {
@@ -2439,6 +2455,7 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                                     let Some(real_ip) = map_t.resolve(orig.ip(), &emit_t).await else {
                                         return;
                                     };
+                                    flow_handle.set_real_ip(real_ip);
                                     let target = TargetAddr::Ip(SocketAddr::new(real_ip, orig.port()));
                                     let _ = relay_tcp_forced(
                                         rt_t,
@@ -3954,5 +3971,44 @@ mod tests {
         let mut next = String::new();
         cursor.read_line(&mut next).unwrap();
         assert_eq!(next, "next-cmd\n");
+    }
+
+    #[test]
+    fn tcp_flow_registry_closes_by_resolved_real_ip_and_counts_once() {
+        let reg = TcpFlowRegistry::new();
+        let (h1, _g1) = reg.register(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 5)));
+        h1.set_real_ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
+        let (h2, _g2) = reg.register(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 6)));
+        h2.set_real_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
+
+        // Closing by real-IP CIDR must cancel h1 even though orig_ip is a FakeIP.
+        let nets = parse_ipv4_cidrs(&["93.184.216.0/24".to_string()]);
+        assert_eq!(reg.close_matching(&nets), 1);
+        assert!(h1.cancelled.load(Ordering::Acquire));
+        assert!(!h2.cancelled.load(Ordering::Acquire));
+
+        // Matching both orig_ip and real_ip counts the flow only once.
+        let both = parse_ipv4_cidrs(&["198.18.0.0/24".to_string(), "1.1.1.0/24".to_string()]);
+        assert_eq!(reg.close_matching(&both), 2);
+        assert!(h2.cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn standalone_build_nodes_preserves_zero_based_row_indices_across_skipped_links() {
+        let args = FircArgs::default();
+        let mut idx = NodeIndexTable::default();
+        let lines = vec![
+            "# comment ignored".to_string(),
+            "not-a-valid-link".to_string(),
+            "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&allowInsecure=1#SkippedInsecure".to_string(),
+            "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls#GoodRow2".to_string(),
+        ];
+        let (nodes, accepted) = build_nodes_from_lines(&lines, &args, &mut idx, false);
+        assert_eq!(accepted, 1);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            nodes[0].index, 2,
+            "standalone node index must stay aligned with 0-based --probe row index"
+        );
     }
 }

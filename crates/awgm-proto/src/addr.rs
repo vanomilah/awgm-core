@@ -45,12 +45,42 @@ impl TargetAddr {
         if let Ok(sa) = s.parse::<SocketAddr>() {
             return Ok(TargetAddr::Ip(sa));
         }
+        if let Some(rest) = s.strip_prefix('[') {
+            let (ip_str, tail) = rest.split_once(']').ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid target addr: {s}"),
+                )
+            })?;
+            let port_str = tail.strip_prefix(':').ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid target addr: {s}"),
+                )
+            })?;
+            let ip: Ipv6Addr = ip_str.parse().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid ipv6 host in: {s}"),
+                )
+            })?;
+            let port: u16 = port_str.parse().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("invalid port in: {s}"))
+            })?;
+            return Ok(TargetAddr::Ip(SocketAddr::new(IpAddr::V6(ip), port)));
+        }
         let (host, port_str) = s.rsplit_once(':').ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("invalid target addr: {s}"),
             )
         })?;
+        if host.is_empty() || host.contains(':') || host.contains('[') || host.contains(']') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid host in: {s}"),
+            ));
+        }
         let port: u16 = port_str.parse().map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, format!("invalid port in: {s}"))
         })?;
@@ -236,6 +266,15 @@ impl TargetAddr {
     /// Encode address in VLESS wire format:
     /// Port BE (2B) FIRST, then AddrType (1=IPv4, 2=Domain, 3=IPv6), then address bytes.
     pub fn encode_vless(&self, out: &mut Vec<u8>) -> io::Result<()> {
+        if let TargetAddr::Domain(domain, _) = self {
+            let bytes = domain.as_bytes();
+            if bytes.is_empty() || bytes.len() > 255 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "domain length must be 1..=255",
+                ));
+            }
+        }
         out.extend_from_slice(&self.port().to_be_bytes());
         match self {
             TargetAddr::Ip(SocketAddr::V4(v4)) => {
@@ -244,12 +283,6 @@ impl TargetAddr {
             }
             TargetAddr::Domain(domain, _) => {
                 let bytes = domain.as_bytes();
-                if bytes.is_empty() || bytes.len() > 255 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "domain length must be 1..=255",
-                    ));
-                }
                 out.push(0x02);
                 out.push(bytes.len() as u8);
                 out.extend_from_slice(bytes);
@@ -309,5 +342,47 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err_async.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn parse_host_port_rejects_malformed_and_bare_ipv6() {
+        for bad in [
+            "2001:db8::1",
+            ":443",
+            "[]:443",
+            "[bad]:443",
+            "[2001:db8::1]",
+            "a:b:443",
+            "host]:443",
+        ] {
+            assert!(
+                TargetAddr::parse_host_port(bad).is_err(),
+                "expected parse_host_port to reject {bad:?}"
+            );
+        }
+        assert_eq!(
+            TargetAddr::parse_host_port("[2001:db8::1]:443").unwrap(),
+            TargetAddr::from_host_port("2001:db8::1", 443)
+        );
+        assert_eq!(
+            TargetAddr::parse_host_port("example.com:8443").unwrap(),
+            TargetAddr::Domain("example.com".to_string(), 8443)
+        );
+    }
+
+    #[test]
+    fn encode_vless_does_not_mutate_out_on_invalid_domain() {
+        let mut buf = vec![0xAA, 0xBB];
+        let err = TargetAddr::Domain(String::new(), 443)
+            .encode_vless(&mut buf)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(buf, vec![0xAA, 0xBB]);
+
+        let err2 = TargetAddr::Domain("a".repeat(256), 443)
+            .encode_vless(&mut buf)
+            .unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(buf, vec![0xAA, 0xBB]);
     }
 }

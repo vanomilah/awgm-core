@@ -75,6 +75,7 @@ fn reshape_at(b: &[u8]) -> usize {
 pub struct VisionState {
     uuid: [u8; 16],
     allow_direct: bool,
+    is_server: bool,
     need_uuid: bool,
     filter_left: u8,
     sh_left: i32,
@@ -107,10 +108,20 @@ impl VisionState {
         Self::new_with_direct(uuid, true)
     }
 
+    /// Creates a server-side `VisionState` where uplink (RX, unwrapped from client) carries
+    /// the inner TLS ClientHello (`filter_client_hello`) and downlink (TX, wrapped toward client)
+    /// carries the inner TLS ServerHello (`filter_packet`).
+    pub fn new_server(uuid: [u8; 16]) -> Self {
+        let mut st = Self::new_with_direct(uuid, true);
+        st.is_server = true;
+        st
+    }
+
     pub fn new_with_direct(uuid: [u8; 16], allow_direct: bool) -> Self {
         Self {
             uuid,
             allow_direct,
+            is_server: false,
             need_uuid: true,
             filter_left: VISION_FILTER_N,
             sh_left: -1,
@@ -139,6 +150,20 @@ impl VisionState {
 
     pub fn is_filtering(&self) -> bool {
         self.filter_left > 0
+    }
+
+    /// Inspects client-to-server payload bytes strictly for an inner TLS ClientHello
+    /// (used on the server side after unwrapping uplink Vision frames).
+    pub fn filter_client_hello(&mut self, data: &[u8]) {
+        if !self.is_filtering() {
+            return;
+        }
+        for chunk in data.chunks(VISION_BUF) {
+            if !self.is_filtering() {
+                break;
+            }
+            self.filter_tx_packet(chunk);
+        }
     }
 
     fn filter_tx_packet(&mut self, b: &[u8]) {
@@ -260,7 +285,14 @@ impl VisionState {
     pub fn wrap(&mut self, data: &[u8], may_direct: bool, out: &mut Vec<u8>) -> bool {
         if self.is_filtering() {
             for chunk in data.chunks(VISION_BUF) {
-                self.filter_tx_packet(chunk);
+                if !self.is_filtering() {
+                    break;
+                }
+                if self.is_server {
+                    self.filter_packet(chunk);
+                } else {
+                    self.filter_tx_packet(chunk);
+                }
             }
         }
         if !self.is_padding {
@@ -835,5 +867,43 @@ mod tests {
         assert!(!st2.filter_packet(&sh[50..2203]));
         assert!(st2.filter_packet(&sh[2203..]));
         assert!(st2.enable_xtls);
+    }
+
+    #[test]
+    fn vision_server_state_detects_downlink_tls13_server_hello_and_switches_direct() {
+        let uuid = [0x42u8; 16];
+        let mut srv = VisionState::new_server(uuid);
+
+        // 1. Server unwraps client's TLS ClientHello and feeds it to filter_client_hello.
+        let ch = [0x16u8, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0x00];
+        srv.filter_client_hello(&ch);
+        assert!(srv.is_tls);
+        assert!(!srv.enable_xtls);
+
+        // 2. Spoofed ServerHello in client uplink must NOT enable XTLS.
+        let mut sh = vec![0u8; 88];
+        sh[0..6].copy_from_slice(&[0x16, 0x03, 0x03, 0x00, 83, 0x02]);
+        sh[43] = 32;
+        sh[76..78].copy_from_slice(&[0x13, 0x01]);
+        sh[82..88].copy_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+        srv.filter_client_hello(&sh);
+        assert!(!srv.enable_xtls);
+
+        // 3. Real upstream TLS 1.3 ServerHello wrapped on downlink enables XTLS.
+        let mut out1 = Vec::new();
+        assert!(srv.wrap(&sh, true, &mut out1));
+        assert!(srv.enable_xtls);
+        assert!(!srv.tx_switch_direct);
+
+        // 4. First complete TLS AppData record triggers VISION_CMD_DIRECT and tx_switch_direct.
+        let app_rec = [0x17u8, 0x03, 0x03, 0x00, 0x04, b'd', b'a', b't', b'a'];
+        let mut out2 = Vec::new();
+        assert!(srv.wrap(&app_rec, true, &mut out2));
+        assert!(srv.tx_switch_direct);
+        assert_eq!(out2[0], VISION_CMD_DIRECT);
+
+        // 5. Subsequent downlink writes bypass Vision padding.
+        let mut out3 = Vec::new();
+        assert!(!srv.wrap(&app_rec, true, &mut out3));
     }
 }

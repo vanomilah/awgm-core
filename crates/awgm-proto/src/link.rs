@@ -76,8 +76,79 @@ struct SplitUri<'a> {
     userinfo: &'a str,
     host: String,
     port: u16,
+    path: Option<&'a str>,
     params: HashMap<String, String>,
     fragment: String,
+}
+
+fn has_explicit_port(hp: &str) -> bool {
+    let s = hp.trim();
+    if s.contains('@') || s.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    if let Some(after) = s.strip_prefix('[') {
+        let Some((ipv6, tail)) = after.split_once(']') else {
+            return false;
+        };
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .is_some_and(|p| p > 0);
+    }
+    let Some((h, p)) = s.rsplit_once(':') else {
+        return false;
+    };
+    !h.is_empty() && !h.contains(':') && p.parse::<u16>().is_ok_and(|port| port > 0)
+}
+
+fn split_authority_and_path(before_query: &str, default_port: u16) -> (&str, &str, Option<&str>) {
+    let Some(first_slash) = before_query.find('/') else {
+        return match before_query.rsplit_once('@') {
+            Some((u, hp)) => (u, hp, None),
+            None => ("", before_query, None),
+        };
+    };
+    let head = &before_query[..first_slash];
+    let tail = &before_query[first_slash..];
+    if let Some((u, hp)) = head.rsplit_once('@') {
+        return (u, hp, Some(tail));
+    }
+    // Compatibility fallback for non-RFC-3986 URIs with an unescaped `/` inside
+    // userinfo (e.g. Base64 password in `trojan://abc/def@host:443/` or
+    // `fp://cid/1:secret@host:443/api`). Never trigger when `head` already has
+    // an explicit port or is an IP literal (including bracketed IPv6 `[::1]`),
+    // and validate the candidate host:port so `@` inside a real URI path is
+    // preserved as part of the path.
+    let head_is_ip = head.parse::<std::net::IpAddr>().is_ok()
+        || head
+            .strip_prefix('[')
+            .and_then(|r| r.strip_suffix(']'))
+            .is_some_and(|ip| ip.parse::<std::net::Ipv6Addr>().is_ok());
+    if !has_explicit_port(head) && !head_is_ip && tail.contains('@') {
+        for (rel_idx, _) in tail.match_indices('@') {
+            let abs_at = first_slash + rel_idx;
+            let after_at = &before_query[abs_at + 1..];
+            let (hp, path) = match after_at.find('/') {
+                Some(pidx) => (&after_at[..pidx], Some(&after_at[pidx..])),
+                None => (after_at, None),
+            };
+            if hp.is_empty() || hp.contains('@') || parse_host_port(hp, default_port).is_err() {
+                continue;
+            }
+            let explicit = has_explicit_port(hp);
+            let prev_is_slash = before_query.as_bytes()[abs_at - 1] == b'/';
+            let explicit_ok = explicit && !(prev_is_slash && head.contains('.'));
+            let host_only_ok =
+                !head.contains('.') && !prev_is_slash && (hp.contains('.') || hp.starts_with('['));
+            if explicit_ok || host_only_ok {
+                return (&before_query[..abs_at], hp, path);
+            }
+        }
+    }
+    ("", head, Some(tail))
 }
 
 fn split_uri(rest: &str, default_port: u16) -> Result<SplitUri<'_>> {
@@ -89,25 +160,7 @@ fn split_uri(rest: &str, default_port: u16) -> Result<SplitUri<'_>> {
         Some((a, b)) => (a, b),
         None => (before_frag, ""),
     };
-    let (userinfo, hostport) = match before_query.rsplit_once('@') {
-        Some((u, after_at)) => {
-            let hp = match after_at.find('/') {
-                Some(idx) => &after_at[..idx],
-                None => after_at,
-            };
-            if hp.is_empty() {
-                // `@` occurred inside the path after `/`, not as userinfo separator.
-                let auth = before_query.split('/').next().unwrap_or(before_query);
-                ("", auth)
-            } else {
-                (u, hp)
-            }
-        }
-        None => {
-            let auth = before_query.split('/').next().unwrap_or(before_query);
-            ("", auth)
-        }
-    };
+    let (userinfo, hostport, path) = split_authority_and_path(before_query, default_port);
     let (host, port) = parse_host_port(hostport, default_port)?;
     let params = parse_query(query_raw);
     let fragment = percent_decode(frag_raw);
@@ -115,6 +168,7 @@ fn split_uri(rest: &str, default_port: u16) -> Result<SplitUri<'_>> {
         userinfo,
         host,
         port,
+        path,
         params,
         fragment,
     })
@@ -124,6 +178,9 @@ fn parse_host_port(hp: &str, default_port: u16) -> Result<(String, u16)> {
     let s = hp.trim();
     if s.is_empty() {
         bail!("missing host in URI");
+    }
+    if s.contains('@') || s.bytes().any(|b| b.is_ascii_whitespace()) {
+        bail!("invalid host:port '{hp}'");
     }
     if let Some(after) = s.strip_prefix('[') {
         let Some((ipv6, tail)) = after.split_once(']') else {
@@ -569,13 +626,8 @@ fn parse_vless_finiteproto_link(u: SplitUri<'_>, default_fp: Option<&str>) -> Re
 }
 
 fn parse_finiteproto_direct_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink> {
-    let before_frag = rest.split_once('#').map_or(rest, |(a, _)| a);
-    let before_query = before_frag.split_once('?').map_or(before_frag, |(a, _)| a);
-    let uri_path = before_query
-        .find('/')
-        .map(|idx| percent_decode(&before_query[idx..]));
-
     let u = split_uri(rest, 443)?;
+    let uri_path = u.path.map(percent_decode);
     if u.userinfo.is_empty() {
         bail!("finiteproto link missing client_id credentials (v2 required)");
     }
@@ -2474,5 +2526,97 @@ mod tests {
             ss.outbound.password.as_deref(),
             Some("4L4k8pM2nQ9rT1vX3zB5cA==")
         );
+    }
+
+    #[test]
+    fn split_uri_handles_at_in_path_and_finiteproto_slash_in_client_id() {
+        let http = parse_proxy_link("http://proxy.example.com:8080/@status#HttpAt", None)
+            .unwrap()
+            .remove(0);
+        assert_eq!(http.outbound.server.as_deref(), Some("proxy.example.com"));
+        assert_eq!(http.outbound.server_port, Some(8080));
+        assert!(http.outbound.username.is_none());
+        assert!(http.outbound.password.is_none());
+
+        let http_no_port =
+            parse_proxy_link("http://proxy.example.com/user@example.com#HttpAt2", None)
+                .unwrap()
+                .remove(0);
+        assert_eq!(
+            http_no_port.outbound.server.as_deref(),
+            Some("proxy.example.com")
+        );
+        assert_eq!(http_no_port.outbound.server_port, Some(8080));
+        assert!(http_no_port.outbound.username.is_none());
+
+        let tr = parse_proxy_link("trojan://pw@proxy.example.com:443/a@b#TrPathAt", None)
+            .unwrap()
+            .remove(0);
+        assert_eq!(tr.outbound.password.as_deref(), Some("pw"));
+        assert_eq!(tr.outbound.server.as_deref(), Some("proxy.example.com"));
+        assert_eq!(tr.outbound.server_port, Some(443));
+
+        let sec = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let fp_at = parse_proxy_link(
+            &format!("fp://cid1:{sec}@cdn.example.com:443/api/@v2#FpAt"),
+            None,
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(fp_at.outbound.server.as_deref(), Some("cdn.example.com"));
+        assert_eq!(fp_at.outbound.server_port, Some(443));
+        assert_eq!(fp_at.outbound.path.as_deref(), Some("/api/@v2"));
+
+        let fp_slash_cid = parse_proxy_link(
+            &format!("fp://cid/sub:{sec}@cdn.example.com:443/api/@v2#FpSlashCid"),
+            None,
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(
+            fp_slash_cid.outbound.server.as_deref(),
+            Some("cdn.example.com")
+        );
+        assert_eq!(fp_slash_cid.outbound.server_port, Some(443));
+        assert_eq!(fp_slash_cid.outbound.client_id.as_deref(), Some("cid/sub"));
+        assert_eq!(fp_slash_cid.outbound.path.as_deref(), Some("/api/@v2"));
+        assert!(
+            !fp_slash_cid
+                .outbound
+                .path
+                .as_deref()
+                .unwrap_or("")
+                .contains(sec),
+            "fp shared secret must never leak into outbound.path"
+        );
+
+        // Bracketed IPv6 without explicit port + `@` in path must NOT hijack host.
+        let http_v6 = parse_proxy_link("http://[2001:db8::1]/user@example.com#HttpV6At", None)
+            .unwrap()
+            .remove(0);
+        assert_eq!(http_v6.outbound.server.as_deref(), Some("2001:db8::1"));
+        assert_eq!(http_v6.outbound.server_port, Some(8080));
+        assert!(http_v6.outbound.username.is_none());
+
+        let http_v6_port =
+            parse_proxy_link("http://[2001:db8::1]/@evil.example:9090#HttpV6AtPort", None)
+                .unwrap()
+                .remove(0);
+        assert_eq!(http_v6_port.outbound.server.as_deref(), Some("2001:db8::1"));
+        assert_eq!(http_v6_port.outbound.server_port, Some(8080));
+
+        // Unescaped `/` AND `@` in userinfo must split at the real authority `@`, not leak secret into host.
+        let tr_slash_at = parse_proxy_link(
+            "trojan://ab/cd@ef@proxy.example.com:443/path#TrSlashAt",
+            None,
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(tr_slash_at.outbound.password.as_deref(), Some("ab/cd@ef"));
+        assert_eq!(
+            tr_slash_at.outbound.server.as_deref(),
+            Some("proxy.example.com")
+        );
+        assert_eq!(tr_slash_at.outbound.server_port, Some(443));
     }
 }

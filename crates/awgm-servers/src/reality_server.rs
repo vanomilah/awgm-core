@@ -2478,7 +2478,7 @@ impl RealityVlessServer {
         };
 
         let (mut up_rd, mut up_wr) = tokio::io::split(upstream);
-        let mut vision = use_vision.then(|| VisionState::new(client_uuid_bytes));
+        let mut vision = use_vision.then(|| VisionState::new_server(client_uuid_bytes));
         let mut resp_hdr_sent = false;
 
         // Forward initial piggybacked uplink bytes.
@@ -2490,6 +2490,9 @@ impl RealityVlessServer {
                 }
                 if v.recv_direct {
                     tls.read_direct = true;
+                }
+                if !unwrapped.is_empty() {
+                    v.filter_client_hello(&unwrapped);
                 }
                 unwrapped
             } else {
@@ -2574,6 +2577,9 @@ impl RealityVlessServer {
                             if v.recv_direct {
                                 tls.read_direct = true;
                             }
+                            if !out.is_empty() {
+                                v.filter_client_hello(&out);
+                            }
                             out
                         } else {
                             chunk
@@ -2624,7 +2630,7 @@ impl RealityVlessServer {
                             } else {
                                 to_write.extend_from_slice(payload);
                             }
-                            let switch_now = v.tx_switch_direct;
+                            let switch_now = std::mem::take(&mut v.tx_switch_direct);
                             if !matches!(
                                 cancel_or_timeout(RELAY_WRITE_TIMEOUT, &stop, tls.write_app_data(&to_write)).await,
                                 Some(Ok(()))

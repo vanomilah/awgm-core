@@ -621,13 +621,7 @@ pub enum TokenClass {
 #[derive(Clone)]
 pub struct TokenSigner {
     key: SecretKey32,
-    filter_key: [u8; 16],
-}
-
-impl Drop for TokenSigner {
-    fn drop(&mut self) {
-        self.filter_key.zeroize();
-    }
+    filter_cipher: Aes128,
 }
 
 impl TokenSigner {
@@ -638,7 +632,9 @@ impl TokenSigner {
         let digest = mac.finalize().into_bytes();
         let mut filter_key = [0u8; 16];
         filter_key.copy_from_slice(&digest[..16]);
-        Ok(Self { key, filter_key })
+        let filter_cipher = Aes128::new((&filter_key).into());
+        filter_key.zeroize();
+        Ok(Self { key, filter_cipher })
     }
 
     pub fn random() -> Result<Self> {
@@ -650,10 +646,9 @@ impl TokenSigner {
     }
 
     fn compute_filter_tag(&self, prefix12: &[u8]) -> [u8; 4] {
-        let cipher = Aes128::new((&self.filter_key).into());
         let mut block = [0u8; 16];
         block[..12].copy_from_slice(&prefix12[..12]);
-        cipher.encrypt_block((&mut block).into());
+        self.filter_cipher.encrypt_block((&mut block).into());
         [block[0], block[1], block[2], block[3]]
     }
 
@@ -1447,49 +1442,66 @@ impl Session {
         max_frame_payload: usize,
         metrics: &TgWebMetrics,
     ) -> Arc<Notify> {
+        Self::enqueue_downlink_locked_inner(g, lane_id, frame, max_frame_payload, metrics, false)
+    }
+
+    fn enqueue_downlink_locked_inner(
+        g: &mut SessionInner,
+        lane_id: u32,
+        frame: Frame,
+        max_frame_payload: usize,
+        metrics: &TgWebMetrics,
+        global_prereserved: bool,
+    ) -> Arc<Notify> {
         let lane = g.lanes.entry(lane_id).or_insert_with(LaneState::new);
         let added_cost = frame.wire_len() + QUEUE_ITEM_COST;
 
         // Coalesce consecutive Window or Data frames for the same stream_id.
-        let coalesced = match (lane.pending_frames.back_mut(), &frame.kind) {
-            (Some(prev), FrameType::Window)
-                if prev.kind == FrameType::Window
-                    && prev.stream_id == frame.stream_id
-                    && prev.payload.len() == 4
-                    && frame.payload.len() == 4 =>
-            {
-                let a = u32::from_be_bytes(prev.payload[..4].try_into().unwrap());
-                let b = u32::from_be_bytes(frame.payload[..4].try_into().unwrap());
-                if let Some(sum) = a.checked_add(b) {
-                    prev.payload.copy_from_slice(&sum.to_be_bytes());
-                    true
-                } else {
-                    false
+        let coalesced = if global_prereserved {
+            false
+        } else {
+            match (lane.pending_frames.back_mut(), &frame.kind) {
+                (Some(prev), FrameType::Window)
+                    if prev.kind == FrameType::Window
+                        && prev.stream_id == frame.stream_id
+                        && prev.payload.len() == 4
+                        && frame.payload.len() == 4 =>
+                {
+                    let a = u32::from_be_bytes(prev.payload[..4].try_into().unwrap());
+                    let b = u32::from_be_bytes(frame.payload[..4].try_into().unwrap());
+                    if let Some(sum) = a.checked_add(b) {
+                        prev.payload.copy_from_slice(&sum.to_be_bytes());
+                        true
+                    } else {
+                        false
+                    }
                 }
+                (Some(prev), FrameType::Data)
+                    if prev.kind == FrameType::Data
+                        && prev.stream_id == frame.stream_id
+                        && prev.payload.len().saturating_add(frame.payload.len())
+                            <= max_frame_payload =>
+                {
+                    let extra = frame.payload.len();
+                    prev.payload.extend_from_slice(&frame.payload);
+                    g.pending_bytes = g.pending_bytes.saturating_add(extra);
+                    metrics
+                        .pending_bytes
+                        .fetch_add(extra as u64, Ordering::Relaxed);
+                    true
+                }
+                _ => false,
             }
-            (Some(prev), FrameType::Data)
-                if prev.kind == FrameType::Data
-                    && prev.stream_id == frame.stream_id
-                    && prev.payload.len().saturating_add(frame.payload.len())
-                        <= max_frame_payload =>
-            {
-                let extra = frame.payload.len();
-                prev.payload.extend_from_slice(&frame.payload);
-                g.pending_bytes = g.pending_bytes.saturating_add(extra);
-                metrics
-                    .pending_bytes
-                    .fetch_add(extra as u64, Ordering::Relaxed);
-                true
-            }
-            _ => false,
         };
 
         if !coalesced {
             g.pending_bytes = g.pending_bytes.saturating_add(added_cost);
             g.pending_items = g.pending_items.saturating_add(1);
-            metrics
-                .pending_bytes
-                .fetch_add(added_cost as u64, Ordering::Relaxed);
+            if !global_prereserved {
+                metrics
+                    .pending_bytes
+                    .fetch_add(added_cost as u64, Ordering::Relaxed);
+            }
             metrics.pending_items.fetch_add(1, Ordering::Relaxed);
             lane.pending_frames.push_back(frame);
         }
@@ -1656,7 +1668,6 @@ impl Session {
         let mut to_spawn: Vec<PendingStreamSpawn> = Vec::new();
         let mut to_close_streams: Vec<u32> = Vec::new();
         let mut lane_notifies: Vec<Arc<Notify>> = Vec::new();
-        let mut to_emit_pongs: Vec<Vec<u8>> = Vec::new();
         let mut credit_notifies: Vec<Arc<Notify>> = Vec::new();
 
         {
@@ -1741,6 +1752,7 @@ impl Session {
             let mut planned_recv_rem: HashMap<u32, u32> = HashMap::new();
             let mut planned_win_deltas: HashMap<u32, u32> = HashMap::new();
             let mut planned_data: HashMap<u32, Vec<Vec<u8>>> = HashMap::new();
+            let mut planned_pongs: Vec<Frame> = Vec::new();
             let mut planned_new_lanes: usize = 0;
 
             for f in frames {
@@ -1867,7 +1879,11 @@ impl Session {
                         to_close_streams.push(f.stream_id);
                     }
                     FrameType::Ping => {
-                        to_emit_pongs.push(f.payload);
+                        planned_pongs.push(Frame {
+                            kind: FrameType::Pong,
+                            stream_id: 0,
+                            payload: f.payload,
+                        });
                     }
                     FrameType::Pong => {}
                     _ => return Err(ProcessUpError::Protocol),
@@ -1899,6 +1915,36 @@ impl Session {
                 }
             }
 
+            // Enforce per-session and global downlink byte budgets BEFORE committing
+            // rejected-Open Close frames or Ping->Pong replies (prevents OOM DoS floods).
+            let mut extra_down_bytes: usize = 0;
+            for &sid in &planned_rejected {
+                extra_down_bytes =
+                    extra_down_bytes.saturating_add(Frame::close(sid).wire_len() + QUEUE_ITEM_COST);
+            }
+            for pong in &planned_pongs {
+                extra_down_bytes =
+                    extra_down_bytes.saturating_add(pong.wire_len() + QUEUE_ITEM_COST);
+            }
+            if extra_down_bytes > 0 {
+                let projected_sess_bytes = g.pending_bytes.saturating_add(extra_down_bytes);
+                if projected_sess_bytes > self.limits.max_pending_per_session {
+                    return Err(ProcessUpError::Backpressure);
+                }
+                let max_global = self.limits.max_pending_global as u64;
+                if self
+                    .metrics
+                    .pending_bytes
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        let next = cur.saturating_add(extra_down_bytes as u64);
+                        (next <= max_global).then_some(next)
+                    })
+                    .is_err()
+                {
+                    return Err(ProcessUpError::Backpressure);
+                }
+            }
+
             // Commit phase (infallible!): apply all validated changes atomically.
             for sid in planned_rejected {
                 Self::record_tombstone(g, sid);
@@ -1909,12 +1955,13 @@ impl Session {
                     .limit_hits_total
                     .fetch_add(1, Ordering::Relaxed);
                 let target_lane = self.target_lane_for(sid);
-                let n = Self::enqueue_downlink_locked(
+                let n = Self::enqueue_downlink_locked_inner(
                     g,
                     target_lane,
                     Frame::close(sid),
                     self.limits.max_frame_payload,
                     &self.metrics,
+                    true,
                 );
                 lane_notifies.push(n);
                 if self.profile.carrier_mode.is_lanes()
@@ -1963,6 +2010,18 @@ impl Session {
                 }
             }
 
+            for pong in planned_pongs {
+                let n = Self::enqueue_downlink_locked_inner(
+                    g,
+                    0,
+                    pong,
+                    self.limits.max_frame_payload,
+                    &self.metrics,
+                    true,
+                );
+                lane_notifies.push(n);
+            }
+
             if let Some(lane) = g.lanes.get_mut(&lane_id) {
                 lane.last_up_seq = seq;
                 lane.last_up_digest = digest;
@@ -2000,14 +2059,6 @@ impl Session {
 
         for n in lane_notifies {
             n.notify_waiters();
-        }
-
-        for payload in to_emit_pongs {
-            self.queue_downlink_frame(Frame {
-                kind: FrameType::Pong,
-                stream_id: 0,
-                payload,
-            });
         }
 
         for sid in to_close_streams {
@@ -2581,6 +2632,19 @@ impl TgWebProxyServer {
         Ok(())
     }
 
+    fn has_capability_in_profiles(profiles: &[CompiledProfile], candidate32: &[u8]) -> bool {
+        if candidate32.len() != 32 {
+            return false;
+        }
+        let Ok(prefix_bytes) = candidate32[..8].try_into() else {
+            return false;
+        };
+        let prefix = u64::from_le_bytes(prefix_bytes);
+        profiles
+            .iter()
+            .any(|p| p.capability_prefix == prefix && bool::from(p.capability.ct_eq(candidate32)))
+    }
+
     fn match_capability(&self, candidate32: &[u8]) -> Option<CompiledProfile> {
         if candidate32.len() != 32 {
             return None;
@@ -2627,20 +2691,42 @@ impl TgWebProxyServer {
         }
 
         // 2. Sliding 43-char base64url scan across raw target, Host, and every header name & value
-        if self.scan_string_for_secret(&req.raw_target) {
+        //    under a single RwLock read guard to prevent per-window lock contention / starvation.
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if self.scan_string_for_secret_with_profiles(&st.profiles, &req.raw_target) {
             return true;
         }
         for (k, v) in &req.headers {
-            if self.scan_string_for_secret(k) || self.scan_string_for_secret(v) {
+            if self.scan_string_for_secret_with_profiles(&st.profiles, k)
+                || self.scan_string_for_secret_with_profiles(&st.profiles, v)
+            {
                 return true;
             }
         }
         false
     }
 
+    #[cfg(test)]
     fn scan_string_for_secret(&self, raw: &str) -> bool {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        self.scan_string_for_secret_with_profiles(&st.profiles, raw)
+    }
+
+    fn scan_string_for_secret_with_profiles(
+        &self,
+        profiles: &[CompiledProfile],
+        raw: &str,
+    ) -> bool {
         let unescaped = single_percent_unescape(raw);
         let bytes = unescaped.as_bytes();
+        // Use lenient trailing-bits base64url decoder inside the secret scanner so
+        // trailing unrelated characters after a 43-char secret never cause false negatives.
+        let lenient_b64 = GeneralPurpose::new(
+            &base64::alphabet::URL_SAFE,
+            GeneralPurposeConfig::new()
+                .with_decode_allow_trailing_bits(true)
+                .with_decode_padding_mode(DecodePaddingMode::Indifferent),
+        );
         let mut i = 0;
         while i < bytes.len() {
             if !is_b64url_byte(bytes[i]) {
@@ -2655,14 +2741,6 @@ impl TgWebProxyServer {
             if run.len() < 43 {
                 continue;
             }
-            // Use lenient trailing-bits base64url decoder inside the secret scanner so
-            // trailing unrelated characters after a 43-char secret never cause false negatives.
-            let lenient_b64 = GeneralPurpose::new(
-                &base64::alphabet::URL_SAFE,
-                GeneralPurposeConfig::new()
-                    .with_decode_allow_trailing_bits(true)
-                    .with_decode_padding_mode(DecodePaddingMode::Indifferent),
-            );
             for phase in 0..4usize {
                 if run.len() < phase + 43 {
                     break;
@@ -2679,7 +2757,7 @@ impl TgWebProxyServer {
                     while off + 32 <= decoded.len() {
                         let slice = &decoded[off..off + 32];
                         if self.token_signer.classify(slice) != TokenClass::External
-                            || self.match_capability(slice).is_some()
+                            || Self::has_capability_in_profiles(profiles, slice)
                         {
                             return true;
                         }
@@ -6541,6 +6619,126 @@ mod tests {
             st2, 404,
             "revoked session must receive cover NotFound (404) response"
         );
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn test_tgweb_ping_and_rejected_open_respect_downlink_pending_budget() {
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let _bg = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = backend.accept().await {
+                held.push(s);
+            }
+        });
+
+        let secret_bytes = hex::decode("5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a").unwrap();
+        let limits = TgWebLimits {
+            max_streams_per_session: 1,
+            max_pending_per_session: 700, // fits ~2 frames (265B each), rejects 3rd!
+            max_pending_global: 4096,
+            ..TgWebLimits::default()
+        };
+
+        let cfg = TgWebConfig {
+            public_hostname: "budget.example.com".to_string(),
+            base_path: String::new(),
+            token_signer: TokenSigner::random().unwrap(),
+            cover: PublicCoverMode::NotFound,
+            limits,
+            timeouts: TgWebTimeouts::default(),
+            profiles: vec![TgWebProfile {
+                name: "main".to_string(),
+                user_id: Some("u1".to_string()),
+                secret: secret_bytes.clone(),
+                carrier_mode: CarrierMode::Https,
+                backend: TgWebBackend::Tcp(backend_addr),
+                carrier_batch_bytes: 0,
+            }],
+            self_hop_label: "budget-test".to_string(),
+            trusted_proxies: default_trusted_proxies(),
+            trust_cf_connecting_ip: false,
+        };
+
+        let srv = TgWebProxyServer::new(cfg, None).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let srv_c = Arc::clone(&srv);
+        let sd_c = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = srv_c.serve_listener(listener, sd_c).await;
+        });
+
+        let cap = derive_capability_b64(&secret_bytes, "budget.example.com", "").unwrap();
+        let br = raw_http(
+            addr,
+            format!("GET /?bridge={cap} HTTP/1.1\r\nHost: budget.example.com\r\n\r\n").as_bytes(),
+        )
+        .await;
+        let (_, _, b_body) = parse_http_resp(&br);
+        let b_str = String::from_utf8(b_body).unwrap();
+        let pos = b_str.find("bootstrap=\"").unwrap() + "bootstrap=\"".len();
+        let boot_tok = &b_str[pos..pos + 43];
+
+        let hello = Frame::hello().encode();
+        let mut creq = format!(
+            "POST /api/v1/session HTTP/1.1\r\nHost: budget.example.com\r\nAuthorization: Bearer {boot_tok}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+            hello.len()
+        )
+        .into_bytes();
+        creq.extend_from_slice(&hello);
+        let (st, chdrs, _) = parse_http_resp(&raw_http(addr, &creq).await);
+        assert_eq!(st, 200);
+        let sess_tok = chdrs.get("x-session-token").unwrap().clone();
+
+        // Batch of 4 Ping frames exceeds 700-byte per-session pending budget -> must return 503.
+        let mut ping_batch = Vec::new();
+        for i in 0..4u8 {
+            ping_batch.extend_from_slice(
+                &Frame {
+                    kind: FrameType::Ping,
+                    stream_id: 0,
+                    payload: vec![i; 32],
+                }
+                .encode(),
+            );
+        }
+        let mut up_req = format!(
+            "POST /api/v1/up HTTP/1.1\r\nHost: budget.example.com\r\nAuthorization: Bearer {sess_tok}\r\nX-Up-Seq: 1\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+            ping_batch.len()
+        )
+        .into_bytes();
+        up_req.extend_from_slice(&ping_batch);
+        let (st_ping, _, _) = parse_http_resp(&raw_http(addr, &up_req).await);
+        assert_eq!(st_ping, 503, "Ping flood must hit downlink pending budget");
+        assert_eq!(
+            srv.metrics().pending_bytes.load(Ordering::Acquire),
+            0,
+            "rejected batch must not enqueue partial Pong frames"
+        );
+
+        // Batch with 1 valid Open + 4 rejected Opens (max_streams_per_session=1) -> 4 Close frames
+        // exceed 700-byte budget -> must return 503 without mutating streams or queueing Close frames.
+        let mut open_batch = Vec::new();
+        for sid in 1..=5u32 {
+            open_batch.extend_from_slice(&Frame::open(sid).encode());
+        }
+        let mut up_open = format!(
+            "POST /api/v1/up HTTP/1.1\r\nHost: budget.example.com\r\nAuthorization: Bearer {sess_tok}\r\nX-Up-Seq: 1\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+            open_batch.len()
+        )
+        .into_bytes();
+        up_open.extend_from_slice(&open_batch);
+        let (st_open, _, _) = parse_http_resp(&raw_http(addr, &up_open).await);
+        assert_eq!(
+            st_open, 503,
+            "rejected-Open Close flood must hit downlink pending budget"
+        );
+        assert_eq!(srv.metrics().streams_live.load(Ordering::Acquire), 0);
+        assert_eq!(srv.metrics().pending_bytes.load(Ordering::Acquire), 0);
 
         shutdown.cancel();
     }

@@ -561,6 +561,13 @@ impl ForeignIfacePool {
         self.slots.get(idx).map(|s| s.dev.as_str())
     }
 
+    fn has_ready_slot(&self) -> bool {
+        let now = self.now_ms();
+        self.slots.iter().any(|s| {
+            s.up.load(Ordering::Acquire) && now >= s.cooldown_until_ms.load(Ordering::Acquire)
+        })
+    }
+
     fn record_ok(&self, idx: usize) {
         if let Some(s) = self.slots.get(idx) {
             s.up.store(true, Ordering::Release);
@@ -1276,13 +1283,16 @@ pub fn resolve_desync_options(ob: &OutboundConfig) -> Result<ResolvedDesyncOptio
         tcp_cfg.fooling =
             TcpFooling::parse(f).map_err(|e| anyhow!("invalid fooling '{f}': {e}"))?;
     }
+    let mut explicit_fake_sni: Option<String> = None;
     if let Some(sni) = ob
         .fake_sni
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        tcp_cfg.fake_sni = validate_sni_hostname(sni, "fake_sni")?;
+        let validated = validate_sni_hostname(sni, "fake_sni")?;
+        tcp_cfg.fake_sni = validated.clone();
+        explicit_fake_sni = Some(validated);
     } else if !ob.fake_sni_pool.is_empty() {
         let mut validated_first = None;
         for entry in &ob.fake_sni_pool {
@@ -1292,7 +1302,8 @@ pub fn resolve_desync_options(ob: &OutboundConfig) -> Result<ResolvedDesyncOptio
             }
         }
         if let Some(first) = validated_first {
-            tcp_cfg.fake_sni = first;
+            tcp_cfg.fake_sni = first.clone();
+            explicit_fake_sni = Some(first);
         }
     }
     if let Some(fh) = ob
@@ -1463,6 +1474,10 @@ pub fn resolve_desync_options(ob: &OutboundConfig) -> Result<ResolvedDesyncOptio
             quic_cfg.repeats = 2;
         }
         quic_enabled = true;
+    }
+
+    if quic_enabled && let Some(ref sni) = explicit_fake_sni {
+        quic_cfg.decoy_sni = sni.clone();
     }
 
     tcp_cfg
@@ -3309,7 +3324,12 @@ impl DesyncUdpInner {
         }
         for dg in datagrams {
             if let Err(e) = ps.send_to(dg, &self.target).await {
-                if let Some(ref l) = self.learner
+                let other_ready = self
+                    .foreign_pool
+                    .as_ref()
+                    .is_some_and(|pool| pool.has_ready_slot());
+                if !other_ready
+                    && let Some(ref l) = self.learner
                     && created_epoch.is_none_or(|ep| l.epoch() == ep)
                 {
                     l.mark_fallback_down();
@@ -3336,16 +3356,19 @@ impl DesyncUdpInner {
         }
         for dg in datagrams {
             if let Err(e) = sock.send_to(dg, self.dst).await {
-                if let (Some(pool), Some(idx)) = (
-                    &self.foreign_pool,
-                    *self
+                let mut other_ready = false;
+                if let Some(ref pool) = self.foreign_pool {
+                    if let Some(idx) = *self
                         .fallback_udp_dev_idx
                         .lock()
-                        .unwrap_or_else(|err| err.into_inner()),
-                ) {
-                    pool.record_fail(idx, ForeignIfacePool::is_hard_down_io_error(&e));
+                        .unwrap_or_else(|err| err.into_inner())
+                    {
+                        pool.record_fail(idx, ForeignIfacePool::is_hard_down_io_error(&e));
+                    }
+                    other_ready = pool.has_ready_slot();
                 }
-                if !self.has_healthy_tcp_only_fallback()
+                if !other_ready
+                    && !self.has_healthy_tcp_only_fallback()
                     && let Some(ref l) = self.learner
                     && created_epoch.is_none_or(|ep| l.epoch() == ep)
                 {
@@ -3472,7 +3495,12 @@ impl DesyncUdpInner {
                                             break;
                                         }
                                         Err(e) => {
-                                            if let Some(ref l) = self.learner
+                                            let other_ready = self
+                                                .foreign_pool
+                                                .as_ref()
+                                                .is_some_and(|pool| pool.has_ready_slot());
+                                            if !other_ready
+                                                && let Some(ref l) = self.learner
                                                 && start_epoch.is_none_or(|ep| l.epoch() == ep)
                                             {
                                                 l.mark_fallback_down();
@@ -3577,7 +3605,8 @@ impl DesyncUdpInner {
                                                     dev_idx,
                                                     ForeignIfacePool::is_hard_down_io_error(&e),
                                                 );
-                                                if !self.has_healthy_tcp_only_fallback()
+                                                if !pool.has_ready_slot()
+                                                    && !self.has_healthy_tcp_only_fallback()
                                                     && let Some(ref l) = self.learner
                                                     && start_epoch.is_none_or(|ep| l.epoch() == ep)
                                                 {
@@ -5774,5 +5803,51 @@ mod tests {
         assert_eq!(devs.len(), 2);
         assert_eq!(devs[0]["fail"].as_u64(), Some(1));
         assert_eq!(devs[1]["fail"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn resolve_desync_options_propagates_fake_sni_to_quic_decoy_and_pool_readiness() {
+        let mut ob: OutboundConfig = serde_json::from_str(
+            r#"{
+                "type": "desync",
+                "tag": "d-sni",
+                "mode": "split",
+                "udp_mode": "sni_decoy",
+                "fake_sni": "cdn.example.org"
+            }"#,
+        )
+        .unwrap();
+        let resolved = resolve_desync_options(&ob).unwrap();
+        assert_eq!(resolved.tcp_config.fake_sni, "cdn.example.org");
+        assert_eq!(resolved.quic_config.decoy_sni, "cdn.example.org");
+
+        ob.fake_sni = None;
+        ob.fake_sni_pool = vec![
+            "pool1.example.net".to_string(),
+            "pool2.example.net".to_string(),
+        ];
+        let resolved_pool = resolve_desync_options(&ob).unwrap();
+        assert_eq!(resolved_pool.tcp_config.fake_sni, "pool1.example.net");
+        assert_eq!(resolved_pool.quic_config.decoy_sni, "pool1.example.net");
+
+        // ForeignIfacePool::has_ready_slot stays true while a backup interface is healthy.
+        let pool = ForeignIfacePool::new(
+            &["nwg3".to_string(), "nwg2".to_string()],
+            None,
+            Duration::from_secs(1),
+        );
+        assert!(pool.has_ready_slot());
+        pool.record_fail(0, true);
+        assert!(
+            pool.has_ready_slot(),
+            "backup interface nwg2 is still healthy after nwg3 fails"
+        );
+        pool.record_fail(1, false);
+        assert!(
+            !pool.has_ready_slot(),
+            "no slot is ready once all interfaces are down or in cooldown"
+        );
+        pool.record_ok(1);
+        assert!(pool.has_ready_slot());
     }
 }
