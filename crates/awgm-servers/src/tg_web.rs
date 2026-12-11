@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
@@ -1215,6 +1215,9 @@ struct LaneState {
     unacked: Vec<u8>,
     unacked_bytes: usize,
     pending_frames: VecDeque<Frame>,
+    /// Per-stream coalesced `FrameType::Window` credit updates (at most one entry per open stream,
+    /// preventing alternating streams on lane 0 from growing `pending_frames` / `pending_bytes` unboundedly).
+    pending_windows: BTreeMap<u32, u32>,
     poll_gen: u64,
     notify: Arc<Notify>,
     ws_active: bool,
@@ -1231,6 +1234,7 @@ impl LaneState {
             unacked: Vec::new(),
             unacked_bytes: 0,
             pending_frames: VecDeque::new(),
+            pending_windows: BTreeMap::new(),
             poll_gen: 0,
             notify: Arc::new(Notify::new()),
             ws_active: false,
@@ -1364,6 +1368,7 @@ impl Session {
                 .map(|l| {
                     l.closed = true;
                     l.pending_frames.clear();
+                    l.pending_windows.clear();
                     l.unacked.clear();
                     l.unacked_bytes = 0;
                     Arc::clone(&l.notify)
@@ -1443,7 +1448,15 @@ impl Session {
         max_frame_payload: usize,
         metrics: &TgWebMetrics,
     ) -> Arc<Notify> {
-        Self::enqueue_downlink_locked_inner(g, lane_id, frame, max_frame_payload, metrics, false)
+        Self::enqueue_downlink_locked_inner(
+            g,
+            lane_id,
+            frame,
+            max_frame_payload,
+            metrics,
+            false,
+            false,
+        )
     }
 
     fn enqueue_downlink_locked_inner(
@@ -1452,31 +1465,44 @@ impl Session {
         frame: Frame,
         max_frame_payload: usize,
         metrics: &TgWebMetrics,
+        session_prereserved: bool,
         global_prereserved: bool,
     ) -> Arc<Notify> {
         let lane = g.lanes.entry(lane_id).or_insert_with(LaneState::new);
         let added_cost = frame.wire_len() + QUEUE_ITEM_COST;
 
-        // Coalesce consecutive Window or Data frames for the same stream_id.
-        let coalesced = if global_prereserved {
+        // Coalesce `FrameType::Window` strictly per `stream_id` in O(log N) so alternating streams
+        // on a shared lane can never accumulate more than one pending Window entry per open stream.
+        if !session_prereserved
+            && !global_prereserved
+            && frame.kind == FrameType::Window
+            && frame.payload.len() == 4
+        {
+            let inc = u32::from_be_bytes(frame.payload[..4].try_into().unwrap());
+            if inc > 0 {
+                match lane.pending_windows.entry(frame.stream_id) {
+                    std::collections::btree_map::Entry::Occupied(mut e) => {
+                        *e.get_mut() = e.get().saturating_add(inc);
+                    }
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        e.insert(inc);
+                        g.pending_bytes = g.pending_bytes.saturating_add(added_cost);
+                        g.pending_items = g.pending_items.saturating_add(1);
+                        metrics
+                            .pending_bytes
+                            .fetch_add(added_cost as u64, Ordering::Relaxed);
+                        metrics.pending_items.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            return Arc::clone(&lane.notify);
+        }
+
+        // Coalesce consecutive Data frames for the same stream_id when not pre-reserved.
+        let coalesced = if session_prereserved || global_prereserved {
             false
         } else {
             match (lane.pending_frames.back_mut(), &frame.kind) {
-                (Some(prev), FrameType::Window)
-                    if prev.kind == FrameType::Window
-                        && prev.stream_id == frame.stream_id
-                        && prev.payload.len() == 4
-                        && frame.payload.len() == 4 =>
-                {
-                    let a = u32::from_be_bytes(prev.payload[..4].try_into().unwrap());
-                    let b = u32::from_be_bytes(frame.payload[..4].try_into().unwrap());
-                    if let Some(sum) = a.checked_add(b) {
-                        prev.payload.copy_from_slice(&sum.to_be_bytes());
-                        true
-                    } else {
-                        false
-                    }
-                }
                 (Some(prev), FrameType::Data)
                     if prev.kind == FrameType::Data
                         && prev.stream_id == frame.stream_id
@@ -1496,7 +1522,9 @@ impl Session {
         };
 
         if !coalesced {
-            g.pending_bytes = g.pending_bytes.saturating_add(added_cost);
+            if !session_prereserved {
+                g.pending_bytes = g.pending_bytes.saturating_add(added_cost);
+            }
             g.pending_items = g.pending_items.saturating_add(1);
             if !global_prereserved {
                 metrics
@@ -1509,33 +1537,8 @@ impl Session {
         Arc::clone(&lane.notify)
     }
 
-    fn queue_downlink_frame(&self, frame: Frame) {
-        let lane_id = self.target_lane_for(frame.stream_id);
-        let notify = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let g = &mut *guard;
-            if g.closed {
-                return;
-            }
-            // Prevent closed/pruned lanes from being resurrected by racing stream data/window frames.
-            if frame.stream_id != 0
-                && frame.kind != FrameType::Close
-                && !g.streams.contains_key(&frame.stream_id)
-            {
-                return;
-            }
-            Self::enqueue_downlink_locked(
-                g,
-                lane_id,
-                frame,
-                self.limits.max_frame_payload,
-                &self.metrics,
-            )
-        };
-        notify.notify_waiters();
-    }
-
-    /// Wait until both per-session and global pending downlink budgets have room (backpressure).
+    /// Non-reserving backpressure wait before reading from the backend socket: stalls reads while
+    /// the downlink queue is already saturated without pinning `pending_bytes` across idle reads.
     async fn wait_downlink_budget(&self, stream_cancel: &CancellationToken) -> bool {
         loop {
             let s_notified = self.space_notify.notified();
@@ -1570,6 +1573,97 @@ impl Session {
         }
     }
 
+    /// Atomically reserve exact `actual_cost` against both per-session and global pending budgets
+    /// (in `u64`, safe on 32-bit targets) and enqueue `Frame::data` under the same session lock so
+    /// concurrent streams cannot overshoot router RAM caps while idle streams pin 0 bytes.
+    async fn enqueue_downlink_data_bounded(
+        &self,
+        stream_cancel: &CancellationToken,
+        stream_id: u32,
+        payload: Vec<u8>,
+    ) -> bool {
+        let frame = Frame::data(stream_id, payload);
+        let actual_cost = frame.wire_len() + QUEUE_ITEM_COST;
+        let actual_cost_u64 = actual_cost as u64;
+        let max_sess = self.limits.max_pending_per_session;
+        let max_global = self.limits.max_pending_global as u64;
+        let lane_id = self.target_lane_for(stream_id);
+        let mut pending_frame = Some(frame);
+
+        loop {
+            let s_notified = self.space_notify.notified();
+            tokio::pin!(s_notified);
+            s_notified.as_mut().enable();
+
+            let g_notified = self.global_space_notify.notified();
+            tokio::pin!(g_notified);
+            g_notified.as_mut().enable();
+
+            if stream_cancel.is_cancelled() || self.cancel.is_cancelled() {
+                return false;
+            }
+
+            let committed_notify: Option<Arc<Notify>> = {
+                let mut lock = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let g = &mut *lock;
+                if g.closed || !g.streams.contains_key(&stream_id) {
+                    return false;
+                }
+                let sess_ok =
+                    g.pending_bytes.saturating_add(actual_cost) <= max_sess || g.pending_bytes == 0;
+                if sess_ok {
+                    let mut cur_global = self.metrics.pending_bytes.load(Ordering::Acquire);
+                    let mut reserved_global = false;
+                    while cur_global.saturating_add(actual_cost_u64) <= max_global
+                        || cur_global == 0
+                    {
+                        match self.metrics.pending_bytes.compare_exchange_weak(
+                            cur_global,
+                            cur_global.saturating_add(actual_cost_u64),
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => {
+                                reserved_global = true;
+                                break;
+                            }
+                            Err(actual) => cur_global = actual,
+                        }
+                    }
+                    if reserved_global {
+                        let f = pending_frame.take().unwrap();
+                        Some(Self::enqueue_downlink_locked_inner(
+                            g,
+                            lane_id,
+                            f,
+                            self.limits.max_frame_payload,
+                            &self.metrics,
+                            false,
+                            true,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some(n) = committed_notify {
+                n.notify_waiters();
+                return true;
+            }
+
+            tokio::select! {
+                biased;
+                _ = stream_cancel.cancelled() => return false,
+                _ = self.cancel.cancelled() => return false,
+                _ = s_notified => {}
+                _ = g_notified => {}
+            }
+        }
+    }
+
     fn max_lanes(&self) -> usize {
         self.limits
             .max_streams_per_session
@@ -1585,6 +1679,7 @@ impl Session {
                 || lid == keep_lane
                 || !l.closed
                 || !l.pending_frames.is_empty()
+                || !l.pending_windows.is_empty()
                 || !l.unacked.is_empty()
                 || l.ws_active
         });
@@ -1593,14 +1688,24 @@ impl Session {
     /// Atomically remove `stream_id`, record tombstone, enqueue `Frame::close` BEFORE marking the
     /// lane closed (preventing dropped CLOSE frames in `https-lanes`), and avoid duplicate CLOSE.
     fn finish_stream(&self, stream_id: u32, emit_close: bool) {
-        let (removed, notifies) = {
+        let (removed, notifies, freed_win_cost) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let g = &mut *guard;
             let removed = g.streams.remove(&stream_id);
             Self::record_tombstone(g, stream_id);
             let mut notifies: Vec<Arc<Notify>> = Vec::new();
+            let target_lane = self.target_lane_for(stream_id);
+            let mut freed_win_cost = 0usize;
+            if !g.closed
+                && let Some(lane) = g.lanes.get_mut(&target_lane)
+                && lane.pending_windows.remove(&stream_id).is_some()
+            {
+                let win_cost = FRAME_HEADER_SIZE + 4 + QUEUE_ITEM_COST;
+                g.pending_bytes = g.pending_bytes.saturating_sub(win_cost);
+                g.pending_items = g.pending_items.saturating_sub(1);
+                freed_win_cost = win_cost;
+            }
             if emit_close && removed.is_some() && !g.closed {
-                let target_lane = self.target_lane_for(stream_id);
                 let n = Self::enqueue_downlink_locked(
                     g,
                     target_lane,
@@ -1619,8 +1724,16 @@ impl Session {
             if g.lanes.len() > self.max_lanes() {
                 Self::prune_drained_lanes_locked(g, stream_id);
             }
-            (removed, notifies)
+            (removed, notifies, freed_win_cost)
         };
+        if freed_win_cost > 0 {
+            self.metrics
+                .pending_bytes
+                .fetch_sub(freed_win_cost as u64, Ordering::Relaxed);
+            self.metrics.pending_items.fetch_sub(1, Ordering::Relaxed);
+            self.space_notify.notify_waiters();
+            self.global_space_notify.notify_waiters();
+        }
         if let Some(h) = removed {
             h.cancel.cancel();
             self.metrics.streams_live.fetch_sub(1, Ordering::Relaxed);
@@ -1962,6 +2075,7 @@ impl Session {
                     Frame::close(sid),
                     self.limits.max_frame_payload,
                     &self.metrics,
+                    false,
                     true,
                 );
                 lane_notifies.push(n);
@@ -2018,6 +2132,7 @@ impl Session {
                     pong,
                     self.limits.max_frame_payload,
                     &self.metrics,
+                    false,
                     true,
                 );
                 lane_notifies.push(n);
@@ -2148,7 +2263,7 @@ impl Session {
                 if lane.poll_gen != my_gen {
                     return Ok(PollResult::Empty(cursor));
                 }
-                if !lane.pending_frames.is_empty() {
+                if !lane.pending_windows.is_empty() || !lane.pending_frames.is_empty() {
                     let batch_limit = self
                         .profile
                         .carrier_batch_bytes
@@ -2156,6 +2271,18 @@ impl Session {
                     let mut body = Vec::new();
                     let mut count = 0usize;
                     let mut removed_cost = 0usize;
+                    let win_wlen = FRAME_HEADER_SIZE + 4;
+                    while !lane.pending_windows.is_empty() {
+                        if count > 0
+                            && (body.len() + win_wlen > batch_limit || count >= MAX_BATCH_FRAMES)
+                        {
+                            break;
+                        }
+                        let (sid, inc) = lane.pending_windows.pop_first().unwrap();
+                        Frame::window(sid, inc).encode_into(&mut body);
+                        removed_cost += win_wlen + QUEUE_ITEM_COST;
+                        count += 1;
+                    }
                     while let Some(front) = lane.pending_frames.front() {
                         let wlen = front.wire_len();
                         if count > 0
@@ -2390,9 +2517,16 @@ async fn run_logical_stream(
         let _ = cancel_or_timeout(Duration::from_secs(2), &sess_cancel_up, wr.shutdown()).await;
     });
 
-    let mut down_buf = vec![0u8; DATA_CHUNK_SIZE];
+    let max_budget_chunk = session
+        .limits
+        .max_pending_per_session
+        .min(session.limits.max_pending_global)
+        .saturating_sub(FRAME_HEADER_SIZE + QUEUE_ITEM_COST)
+        .clamp(1, DATA_CHUNK_SIZE);
+    let mut down_buf = vec![0u8; max_budget_chunk];
     'down: loop {
-        // Respect both per-session and global pending downlink memory budgets before reading more.
+        // Backpressure backend reads while queue is already full without pinning queue budget
+        // across idle reads (so idle Telegram streams pin 0 `pending_bytes`).
         if !session.wait_downlink_budget(&cancel).await {
             break 'down;
         }
@@ -2400,7 +2534,7 @@ async fn run_logical_stream(
         let credit = loop {
             let cur = send_credit.load(Ordering::Acquire);
             if cur > 0 {
-                break cur.min(DATA_CHUNK_SIZE as u64) as usize;
+                break cur.min(max_budget_chunk as u64) as usize;
             }
             let n = credit_notify.notified();
             tokio::pin!(n);
@@ -2423,6 +2557,12 @@ async fn run_logical_stream(
             Ok(0) | Err(_) => break 'down,
             Ok(n) => n,
         };
+        if !session
+            .enqueue_downlink_data_bounded(&cancel, stream_id, down_buf[..n].to_vec())
+            .await
+        {
+            break 'down;
+        }
         send_credit.fetch_sub(n as u64, Ordering::AcqRel);
         session
             .metrics
@@ -2431,7 +2571,6 @@ async fn run_logical_stream(
         if track_tcp_lease {
             session.record_lease_activity(0, n as u64);
         }
-        session.queue_downlink_frame(Frame::data(stream_id, down_buf[..n].to_vec()));
     }
 
     // Drop client read half before draining so any in-process backend writing replies exits promptly,
@@ -3328,16 +3467,23 @@ impl TgWebProxyServer {
             return Ok(());
         }
 
+        enum BridgeInsert {
+            Ok,
+            LimitHit,
+            Revoked,
+        }
         let (boot_token, boot_hash) = self.token_signer.issue(TokenClass::Bootstrap)?;
         let now = Instant::now();
-        let limit_hit = {
+        let insert_res = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             st.bootstraps.retain(|_, b| b.expires_at > now);
-            if st.bootstraps.len() >= self.limits.max_bootstraps_global {
+            if !st.profiles.iter().any(|p| p.matches_config(&profile)) {
+                BridgeInsert::Revoked
+            } else if st.bootstraps.len() >= self.limits.max_bootstraps_global {
                 self.metrics
                     .limit_hits_total
                     .fetch_add(1, Ordering::Relaxed);
-                true
+                BridgeInsert::LimitHit
             } else {
                 st.bootstraps.insert(
                     boot_hash,
@@ -3350,22 +3496,29 @@ impl TgWebProxyServer {
                         session_hash: None,
                     },
                 );
-                false
+                BridgeInsert::Ok
             }
         };
-        if limit_hit {
-            let _ = write_http_response(
-                &mut s,
-                503,
-                "Service Unavailable",
-                "text/plain; charset=utf-8",
-                &[("Cache-Control", "no-store"), ("Retry-After", "1")],
-                b"service unavailable\n",
-                false,
-                shutdown,
-            )
-            .await;
-            return Ok(());
+        match insert_res {
+            BridgeInsert::Revoked => {
+                let _ = write_internal_404(&mut s, shutdown).await;
+                return Ok(());
+            }
+            BridgeInsert::LimitHit => {
+                let _ = write_http_response(
+                    &mut s,
+                    503,
+                    "Service Unavailable",
+                    "text/plain; charset=utf-8",
+                    &[("Cache-Control", "no-store"), ("Retry-After", "1")],
+                    b"service unavailable\n",
+                    false,
+                    shutdown,
+                )
+                .await;
+                return Ok(());
+            }
+            BridgeInsert::Ok => {}
         }
 
         let rendered = render_bridge_page(
@@ -3479,6 +3632,9 @@ impl TgWebProxyServer {
                         PreCreateCheck::NotFound
                     }
                 }
+                Some(entry) if !st.profiles.iter().any(|p| p.matches_config(&entry.profile)) => {
+                    PreCreateCheck::NotFound
+                }
                 Some(entry) => {
                     if st.sessions.len() >= self.limits.max_sessions_global {
                         self.metrics
@@ -3573,6 +3729,9 @@ impl TgWebProxyServer {
             match st.bootstraps.get(&boot_hash) {
                 None => CommitOutcome::Rejected,
                 Some(entry) if entry.expires_at <= now_commit => CommitOutcome::Rejected,
+                Some(entry) if !st.profiles.iter().any(|p| p.matches_config(&entry.profile)) => {
+                    CommitOutcome::Rejected
+                }
                 Some(entry) if entry.used => {
                     if bool::from(entry.body_digest.ct_eq(&body_digest))
                         && let (Some(existing_tok), Some(sh)) =
@@ -4274,10 +4433,13 @@ impl TgWebProxyServer {
                 let mut g = session.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(mut lane) = g.lanes.remove(&lane_id) {
                     let mut bytes = lane.unacked_bytes;
-                    let items = lane.pending_frames.len();
+                    let win_count = lane.pending_windows.len();
+                    let items = lane.pending_frames.len() + win_count;
+                    bytes += win_count * (FRAME_HEADER_SIZE + 4 + QUEUE_ITEM_COST);
                     for f in &lane.pending_frames {
                         bytes += f.wire_len() + QUEUE_ITEM_COST;
                     }
+                    lane.pending_windows.clear();
                     lane.closed = true;
                     lane.notify.notify_waiters();
                     g.pending_bytes = g.pending_bytes.saturating_sub(bytes);

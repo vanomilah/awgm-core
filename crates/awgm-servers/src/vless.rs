@@ -1140,6 +1140,8 @@ impl VlessXhttpServer {
         let Ok(preauth_permit) = self.preauth_sem.clone().try_acquire_owned() else {
             return Ok(());
         };
+        let preauth_deadline = TokioInstant::now() + IO_HEADER_TIMEOUT;
+        const ERROR_STATUS_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
         enum HttpRoute {
             StreamOne {
@@ -1164,11 +1166,10 @@ impl VlessXhttpServer {
         // Scope HTTP head parsing & routing so `Http1Head` and path strings are dropped BEFORE any
         // long-lived stream/relay await (keeps per-connection async state tiny on 128 MiB routers).
         let route = {
-            let head_deadline = TokioInstant::now() + IO_HEADER_TIMEOUT;
             let req = match tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => return Ok(()),
-                res = timeout_at(head_deadline, parse_http1_request_head(&mut reader)) => res,
+                res = timeout_at(preauth_deadline, parse_http1_request_head(&mut reader)) => res,
             } {
                 Ok(Ok(r)) => Some(r),
                 Ok(Err(_)) => None,
@@ -1257,6 +1258,7 @@ impl VlessXhttpServer {
                     client_ip,
                     shutdown,
                     preauth_permit,
+                    preauth_deadline,
                 )
                 .await
             }
@@ -1268,6 +1270,7 @@ impl VlessXhttpServer {
                     client_ip,
                     shutdown,
                     preauth_permit,
+                    preauth_deadline,
                 )
                 .await
             }
@@ -1286,13 +1289,15 @@ impl VlessXhttpServer {
                     seq,
                     shutdown,
                     preauth_permit,
+                    preauth_deadline,
                 )
                 .await
             }
             HttpRoute::Error(code, reason, msg) => {
+                drop(preauth_permit);
                 let mut s = reader.into_inner();
                 let _ = cancel_or_timeout(
-                    IO_HEADER_TIMEOUT,
+                    ERROR_STATUS_WRITE_TIMEOUT,
                     &shutdown,
                     write_http_status(&mut s, code, reason, msg),
                 )
@@ -1302,6 +1307,7 @@ impl VlessXhttpServer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_stream_one<S>(
         &self,
         mut reader: BufReader<S>,
@@ -1310,22 +1316,24 @@ impl VlessXhttpServer {
         client_ip: String,
         shutdown: CancellationToken,
         preauth_permit: OwnedSemaphorePermit,
+        init_deadline: TokioInstant,
     ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        const ERROR_STATUS_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
         let mut init_buf = Vec::with_capacity(512);
         let mut body_reader = HttpBodyReader::new(transfer_chunked, content_length, true);
-        let init_deadline = TokioInstant::now() + IO_HEADER_TIMEOUT;
 
         let parsed = loop {
             match self.parse_vless_live(&init_buf) {
                 Ok(p) => break p,
                 Err(VlessParseError::NeedMoreData) => {
                     if init_buf.len() > 4096 {
+                        drop(preauth_permit);
                         let mut s = reader.into_inner();
                         let _ = cancel_or_timeout(
-                            IO_HEADER_TIMEOUT,
+                            ERROR_STATUS_WRITE_TIMEOUT,
                             &shutdown,
                             write_http_status(&mut s, 400, "Bad Request", "vless header too large"),
                         )
@@ -1339,9 +1347,10 @@ impl VlessXhttpServer {
                     } {
                         Ok(Ok(Some(c))) => c,
                         Ok(Ok(None)) | Ok(Err(_)) => {
+                            drop(preauth_permit);
                             let mut s = reader.into_inner();
                             let _ = cancel_or_timeout(
-                                IO_HEADER_TIMEOUT,
+                                ERROR_STATUS_WRITE_TIMEOUT,
                                 &shutdown,
                                 write_http_status(
                                     &mut s,
@@ -1358,9 +1367,10 @@ impl VlessXhttpServer {
                     init_buf.extend_from_slice(&chunk);
                 }
                 Err(VlessParseError::Unauthorized) => {
+                    drop(preauth_permit);
                     let mut s = reader.into_inner();
                     let _ = cancel_or_timeout(
-                        IO_HEADER_TIMEOUT,
+                        ERROR_STATUS_WRITE_TIMEOUT,
                         &shutdown,
                         write_http_status(&mut s, 403, "Forbidden", "unauthorized"),
                     )
@@ -1368,9 +1378,10 @@ impl VlessXhttpServer {
                     return Ok(());
                 }
                 Err(VlessParseError::InvalidHeader) => {
+                    drop(preauth_permit);
                     let mut s = reader.into_inner();
                     let _ = cancel_or_timeout(
-                        IO_HEADER_TIMEOUT,
+                        ERROR_STATUS_WRITE_TIMEOUT,
                         &shutdown,
                         write_http_status(&mut s, 400, "Bad Request", "invalid vless header"),
                     )
@@ -1391,9 +1402,10 @@ impl VlessXhttpServer {
             let host = parsed.target.host_string();
             if !live_acl.check_host(&host) {
                 drop(host);
+                drop(preauth_permit);
                 let mut s = reader.into_inner();
                 let _ = cancel_or_timeout(
-                    IO_HEADER_TIMEOUT,
+                    ERROR_STATUS_WRITE_TIMEOUT,
                     &shutdown,
                     write_http_status(&mut s, 403, "Forbidden", "destination blocked by ACL"),
                 )
@@ -1403,9 +1415,10 @@ impl VlessXhttpServer {
         }
 
         if !self.is_client_authorized(parsed.client_uuid) {
+            drop(preauth_permit);
             let mut s = reader.into_inner();
             let _ = cancel_or_timeout(
-                IO_HEADER_TIMEOUT,
+                ERROR_STATUS_WRITE_TIMEOUT,
                 &shutdown,
                 write_http_status(&mut s, 403, "Forbidden", "unauthorized"),
             )
@@ -1421,9 +1434,10 @@ impl VlessXhttpServer {
             match res {
                 Ok(l) => l,
                 Err(_) => {
+                    drop(preauth_permit);
                     let mut s = reader.into_inner();
                     let _ = cancel_or_timeout(
-                        IO_HEADER_TIMEOUT,
+                        ERROR_STATUS_WRITE_TIMEOUT,
                         &shutdown,
                         write_http_status(&mut s, 429, "Too Many Requests", "ip limit or blocked"),
                     )
@@ -1433,9 +1447,10 @@ impl VlessXhttpServer {
             }
         };
         if !self.is_client_authorized(parsed.client_uuid) {
+            drop(preauth_permit);
             let mut s = reader.into_inner();
             let _ = cancel_or_timeout(
-                IO_HEADER_TIMEOUT,
+                ERROR_STATUS_WRITE_TIMEOUT,
                 &shutdown,
                 write_http_status(&mut s, 403, "Forbidden", "unauthorized"),
             )
@@ -1643,16 +1658,19 @@ impl VlessXhttpServer {
         seq: u64,
         shutdown: CancellationToken,
         preauth_permit: OwnedSemaphorePermit,
+        preauth_deadline: TokioInstant,
     ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        const ERROR_STATUS_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
         if let Some(cl) = content_length
             && cl > MAX_PACKET_UP_BODY_BYTES as u64
         {
+            drop(preauth_permit);
             let mut s = reader.into_inner();
             let _ = cancel_or_timeout(
-                IO_HEADER_TIMEOUT,
+                ERROR_STATUS_WRITE_TIMEOUT,
                 &shutdown,
                 write_http_status(&mut s, 413, "Payload Too Large", "body too large"),
             )
@@ -1773,9 +1791,10 @@ impl VlessXhttpServer {
 
         let (expected_gen, is_authenticated, mut reservation) = match pre_check {
             Ok(PreCheck::Duplicate) => {
+                drop(preauth_permit);
                 let mut s = reader.into_inner();
                 let _ = cancel_or_timeout(
-                    IO_HEADER_TIMEOUT,
+                    ERROR_STATUS_WRITE_TIMEOUT,
                     &shutdown,
                     write_http_status(&mut s, 200, "OK", ""),
                 )
@@ -1788,9 +1807,10 @@ impl VlessXhttpServer {
                 reservation,
             }) => (expected_gen, is_authenticated, reservation),
             Err((code, reason, msg)) => {
+                drop(preauth_permit);
                 let mut s = reader.into_inner();
                 let _ = cancel_or_timeout(
-                    IO_HEADER_TIMEOUT,
+                    ERROR_STATUS_WRITE_TIMEOUT,
                     &shutdown,
                     write_http_status(&mut s, code, reason, msg),
                 )
@@ -1807,7 +1827,7 @@ impl VlessXhttpServer {
                 drop(reservation);
                 let mut s = reader.into_inner();
                 let _ = cancel_or_timeout(
-                    IO_HEADER_TIMEOUT,
+                    ERROR_STATUS_WRITE_TIMEOUT,
                     &shutdown,
                     write_http_status(&mut s, 503, "Service Unavailable", "too many uplinks"),
                 )
@@ -1820,10 +1840,15 @@ impl VlessXhttpServer {
         };
 
         // RFC 9112: POST without Content-Length and without Transfer-Encoding has a 0-byte body.
-        // Single overall deadline prevents 1-byte Slowloris trickles from resetting the timeout.
+        // Single overall deadline prevents 1-byte Slowloris trickles from resetting the timeout;
+        // unauthenticated uplinks share `preauth_deadline` from connection start.
         let mut body_reader = HttpBodyReader::new(transfer_chunked, content_length, false);
         let mut body = Vec::new();
-        let body_deadline = TokioInstant::now() + IO_HEADER_TIMEOUT;
+        let body_deadline = if is_authenticated {
+            TokioInstant::now() + IO_HEADER_TIMEOUT
+        } else {
+            preauth_deadline
+        };
         loop {
             let chunk = match tokio::select! {
                 biased;
@@ -1834,9 +1859,10 @@ impl VlessXhttpServer {
                 Ok(Ok(None)) => break,
                 Ok(Err(_)) => {
                     drop(reservation);
+                    drop(_body_permit);
                     let mut s = reader.into_inner();
                     let _ = cancel_or_timeout(
-                        IO_HEADER_TIMEOUT,
+                        ERROR_STATUS_WRITE_TIMEOUT,
                         &shutdown,
                         write_http_status(&mut s, 400, "Bad Request", "malformed body"),
                     )
@@ -1848,9 +1874,10 @@ impl VlessXhttpServer {
             let next_len = body.len().saturating_add(chunk.len());
             if next_len > MAX_PACKET_UP_BODY_BYTES {
                 drop(reservation);
+                drop(_body_permit);
                 let mut s = reader.into_inner();
                 let _ = cancel_or_timeout(
-                    IO_HEADER_TIMEOUT,
+                    ERROR_STATUS_WRITE_TIMEOUT,
                     &shutdown,
                     write_http_status(&mut s, 413, "Payload Too Large", "body too large"),
                 )
@@ -1859,9 +1886,10 @@ impl VlessXhttpServer {
             }
             if let Err((code, reason, msg)) = reservation.try_grow(chunk.len()) {
                 drop(reservation);
+                drop(_body_permit);
                 let mut s = reader.into_inner();
                 let _ = cancel_or_timeout(
-                    IO_HEADER_TIMEOUT,
+                    ERROR_STATUS_WRITE_TIMEOUT,
                     &shutdown,
                     write_http_status(&mut s, code, reason, msg),
                 )
@@ -1876,9 +1904,10 @@ impl VlessXhttpServer {
         if expected_gen.is_none() {
             if body.is_empty() {
                 drop(reservation);
+                drop(_body_permit);
                 let mut s = reader.into_inner();
                 let _ = cancel_or_timeout(
-                    IO_HEADER_TIMEOUT,
+                    ERROR_STATUS_WRITE_TIMEOUT,
                     &shutdown,
                     write_http_status(&mut s, 400, "Bad Request", "empty initial chunk"),
                 )
@@ -1888,9 +1917,10 @@ impl VlessXhttpServer {
             if seq == 0 {
                 if body[0] != 0x00 {
                     drop(reservation);
+                    drop(_body_permit);
                     let mut s = reader.into_inner();
                     let _ = cancel_or_timeout(
-                        IO_HEADER_TIMEOUT,
+                        ERROR_STATUS_WRITE_TIMEOUT,
                         &shutdown,
                         write_http_status(&mut s, 400, "Bad Request", "invalid vless header"),
                     )
@@ -1899,9 +1929,10 @@ impl VlessXhttpServer {
                 }
                 if body.len() >= 17 && !self.is_raw_uuid_authorized(&body[1..17]) {
                     drop(reservation);
+                    drop(_body_permit);
                     let mut s = reader.into_inner();
                     let _ = cancel_or_timeout(
-                        IO_HEADER_TIMEOUT,
+                        ERROR_STATUS_WRITE_TIMEOUT,
                         &shutdown,
                         write_http_status(&mut s, 403, "Forbidden", "unauthorized"),
                     )
@@ -2024,14 +2055,15 @@ impl VlessXhttpServer {
             })
         };
 
-        // Release any uncommitted reservation immediately before flushing the HTTP response.
+        // Release any uncommitted reservation and body/preauth permit before flushing HTTP status.
         drop(reservation);
+        drop(_body_permit);
 
         let mut s = reader.into_inner();
         match enqueue_res {
             Ok(()) => {
                 let _ = cancel_or_timeout(
-                    IO_HEADER_TIMEOUT,
+                    ERROR_STATUS_WRITE_TIMEOUT,
                     &shutdown,
                     write_http_status(&mut s, 200, "OK", ""),
                 )
@@ -2039,7 +2071,7 @@ impl VlessXhttpServer {
             }
             Err((code, reason, msg)) => {
                 let _ = cancel_or_timeout(
-                    IO_HEADER_TIMEOUT,
+                    ERROR_STATUS_WRITE_TIMEOUT,
                     &shutdown,
                     write_http_status(&mut s, code, reason, msg),
                 )
@@ -2056,6 +2088,7 @@ impl VlessXhttpServer {
         client_ip: String,
         shutdown: CancellationToken,
         preauth_permit: OwnedSemaphorePermit,
+        preauth_deadline: TokioInstant,
     ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -2089,8 +2122,9 @@ impl VlessXhttpServer {
         let (session_gen, notify) = match attach_res {
             Ok(v) => v,
             Err((code, reason, msg)) => {
+                drop(preauth_permit);
                 let _ = cancel_or_timeout(
-                    IO_HEADER_TIMEOUT,
+                    Duration::from_secs(2),
                     &shutdown,
                     write_http_status(&mut stream, code, reason, msg),
                 )
@@ -2119,18 +2153,21 @@ impl VlessXhttpServer {
         let (mut dl_rd, mut dl_wr) = tokio::io::split(stream);
 
         // Immediately send HTTP 200 chunked headers so XHTTP clients start sending seq=0 POSTs.
-        let hdr_res = cancel_or_timeout(RELAY_WRITE_TIMEOUT, &shutdown, async {
-            write_xhttp_stream_headers(&mut dl_wr).await?;
-            dl_wr.flush().await
-        })
-        .await;
-        if !matches!(hdr_res, Some(Ok(()))) {
+        let hdr_res = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return Ok(()),
+            r = timeout_at(preauth_deadline, async {
+                write_xhttp_stream_headers(&mut dl_wr).await?;
+                dl_wr.flush().await
+            }) => r,
+        };
+        if !matches!(hdr_res, Ok(Ok(()))) {
             return Ok(());
         }
 
         // Read VLESS header from incoming seq=0,1,... POST chunks under a single tight pre-auth deadline.
         let mut init_buf = Vec::with_capacity(512);
-        let init_deadline = TokioInstant::now() + PREAUTH_GET_TIMEOUT;
+        let init_deadline = (TokioInstant::now() + PREAUTH_GET_TIMEOUT).min(preauth_deadline);
         let parsed = loop {
             match self.parse_vless_live(&init_buf) {
                 Ok(p) => break p,

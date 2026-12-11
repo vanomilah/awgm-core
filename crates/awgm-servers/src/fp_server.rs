@@ -3152,6 +3152,7 @@ impl FpServer {
         if data.is_empty() {
             return UdpSendOutcome::Ok;
         }
+        let deadline = TokioInstant::now() + FP_WRITE_TIMEOUT;
         let has_buffered = {
             let st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.closed {
@@ -3176,12 +3177,13 @@ impl FpServer {
                     let res = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return UdpSendOutcome::Fatal,
-                        r = timeout(FP_WRITE_TIMEOUT, stream.send_to(pkt, target)) => r,
+                        r = tokio::time::timeout_at(deadline, stream.send_to(pkt, target)) => r,
                     };
-                    if let Ok(Err(e)) = res
-                        && is_fatal_udp_err(&e)
-                    {
-                        return UdpSendOutcome::Fatal;
+                    match res {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) if is_fatal_udp_err(&e) => return UdpSendOutcome::Fatal,
+                        Ok(Err(_)) => {}
+                        Err(_) => return UdpSendOutcome::Fatal,
                     }
                 }
                 pos += 2 + dlen;
@@ -3244,12 +3246,13 @@ impl FpServer {
                 let res = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return UdpSendOutcome::Fatal,
-                    r = timeout(FP_WRITE_TIMEOUT, stream.send_to(&pkt, target)) => r,
+                    r = tokio::time::timeout_at(deadline, stream.send_to(&pkt, target)) => r,
                 };
-                if let Ok(Err(e)) = res
-                    && is_fatal_udp_err(&e)
-                {
-                    return UdpSendOutcome::Fatal;
+                match res {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) if is_fatal_udp_err(&e) => return UdpSendOutcome::Fatal,
+                    Ok(Err(_)) => {}
+                    Err(_) => return UdpSendOutcome::Fatal,
                 }
             }
         }
@@ -3472,7 +3475,11 @@ enum WriteOutcome {
 fn is_fatal_udp_err(err: &io::Error) -> bool {
     matches!(
         err.kind(),
-        io::ErrorKind::PermissionDenied | io::ErrorKind::NotConnected
+        io::ErrorKind::PermissionDenied
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::UnexpectedEof
     )
 }
 
