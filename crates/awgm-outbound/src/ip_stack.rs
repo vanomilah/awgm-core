@@ -22,12 +22,18 @@ use awgm_proto::{BoxFuture, L3Channel, L3TunnelInfo, PacketStream, ProxyStream, 
 
 use crate::direct::{DialOptions, resolve_target_with_opts};
 
-const MAX_STACK_TCP_FLOWS: usize = 1024;
+#[cfg(target_pointer_width = "64")]
+const MAX_STACK_TCP_FLOWS: usize = 192;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_STACK_TCP_FLOWS: usize = 128;
 const MAX_STACK_UDP_PORTS: usize = 1024;
 #[cfg(target_pointer_width = "64")]
-const TCP_SOCKET_BUF_BYTES: usize = 256 * 1024;
-#[cfg(not(target_pointer_width = "64"))]
 const TCP_SOCKET_BUF_BYTES: usize = 128 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const TCP_SOCKET_BUF_BYTES: usize = 64 * 1024;
+const TCP_FLOW_CHANNEL_CAP: usize = 16;
+const TCP_SYN_TIMEOUT_SECS: u64 = 10;
+const TCP_ESTABLISHED_TIMEOUT_SECS: u64 = 60;
 const EPHEMERAL_PORT_MIN: u16 = 10_000;
 const EPHEMERAL_PORT_MAX: u16 = 39_999;
 const L3_NAT_PORT_BASE: u16 = 40_000;
@@ -603,8 +609,9 @@ async fn run_ip_stack_loop(
                     // Caller timed out or dropped the connect future
                     sock.abort();
                 } else if matches!(state, TcpState::Established | TcpState::CloseWait) {
-                    let (to_app_tx, to_app_rx) = mpsc::channel(64);
-                    let (from_app_tx, from_app_rx) = mpsc::channel(64);
+                    sock.set_timeout(Some(SmolDuration::from_secs(TCP_ESTABLISHED_TIMEOUT_SECS)));
+                    let (to_app_tx, to_app_rx) = mpsc::channel(TCP_FLOW_CHANNEL_CAP);
+                    let (from_app_tx, from_app_rx) = mpsc::channel(TCP_FLOW_CHANNEL_CAP);
                     let stream = VirtualTcpStream::new(
                         to_app_rx,
                         from_app_tx,
@@ -967,7 +974,7 @@ fn handle_stack_command(
             let tx_buf = tcp::SocketBuffer::new(vec![0u8; TCP_SOCKET_BUF_BYTES]);
             let mut sock = tcp::Socket::new(rx_buf, tx_buf);
             sock.set_keep_alive(Some(SmolDuration::from_secs(30)));
-            sock.set_timeout(Some(SmolDuration::from_secs(60)));
+            sock.set_timeout(Some(SmolDuration::from_secs(TCP_SYN_TIMEOUT_SECS)));
             if let Err(e) = sock.connect(iface.context(), remote_ep, (local_ip, local_port)) {
                 let _ = reply.send(Err(anyhow::anyhow!("smoltcp connect failed: {e:?}")));
                 return;

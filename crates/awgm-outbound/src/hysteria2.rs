@@ -118,13 +118,21 @@ impl Hysteria2Outbound {
         })
     }
 
-    async fn get_or_connect(&self) -> Result<Arc<Hy2Session>> {
+    async fn evict_session(&self, dead: &Arc<Hy2Session>) {
+        dead.conn.close(0u32.into(), b"evict");
+        let mut guard = self.conn.lock().await;
+        if guard.as_ref().is_some_and(|s| Arc::ptr_eq(s, dead)) {
+            *guard = None;
+        }
+    }
+
+    async fn get_or_connect(&self) -> Result<(Arc<Hy2Session>, bool)> {
         let dial_epoch = self.net_epoch.load(Ordering::Acquire);
         {
             let mut guard = self.conn.lock().await;
             if let Some(sess) = guard.as_ref() {
                 if sess.epoch == dial_epoch && sess.conn.close_reason().is_none() {
-                    return Ok(Arc::clone(sess));
+                    return Ok((Arc::clone(sess), true));
                 }
                 *guard = None;
             }
@@ -141,7 +149,7 @@ impl Hysteria2Outbound {
         let cur_epoch = self.net_epoch.load(Ordering::Acquire);
         if let Some(sess) = guard.as_ref() {
             if sess.epoch == cur_epoch && sess.conn.close_reason().is_none() {
-                return Ok(Arc::clone(sess));
+                return Ok((Arc::clone(sess), true));
             }
             *guard = None;
         }
@@ -155,7 +163,7 @@ impl Hysteria2Outbound {
         } else if guard.as_ref().is_some_and(|s| s.epoch != now_epoch) {
             *guard = None;
         }
-        Ok(sess)
+        Ok((sess, false))
     }
 
     async fn connect_fresh_addrs(
@@ -172,9 +180,22 @@ impl Hysteria2Outbound {
         let transport = Arc::new(transport);
         let label = format!("hysteria2 '{}'", self.tag);
 
+        let total_budget = self
+            .dial_opts
+            .connect_timeout
+            .saturating_mul(2)
+            .clamp(Duration::from_secs(10), Duration::from_secs(30));
+        let dial_deadline = Instant::now() + total_budget;
+
         let mut last_err = None;
         let mut connected = None;
         for &server_sa in addrs {
+            let remaining = dial_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                last_err = Some(anyhow::anyhow!("hysteria2 dial deadline exceeded"));
+                break;
+            }
+            let step_timeout = self.dial_opts.connect_timeout.min(remaining);
             let res = async {
                 let tokio_udp = bind_udp_with_opts(server_sa.is_ipv6(), &self.dial_opts)?;
                 let std_udp = tokio_udp.into_std()?;
@@ -196,7 +217,7 @@ impl Hysteria2Outbound {
                     Arc::clone(&transport),
                     server_sa,
                     &self.sni,
-                    self.dial_opts.connect_timeout,
+                    step_timeout,
                     &label,
                 )
                 .await?;
@@ -214,24 +235,39 @@ impl Hysteria2Outbound {
         let (endpoint, conn) = connected
             .ok_or_else(|| last_err.unwrap_or_else(|| anyhow::anyhow!("hysteria2 dial failed")))?;
 
+        let hs_timeout = self.dial_opts.connect_timeout;
         // 1. Open H3 unidirectional control stream with empty QPACK settings (stored in Hy2Session!)
-        let mut ctrl = conn.open_uni().await.context("hysteria2 open H3 ctrl")?;
-        ctrl.write_all(&[0x00, 0x04, 0x05, 0x06, 0x80, 0xa0, 0x00, 0x00])
-            .await?;
+        let mut ctrl = tokio::time::timeout(hs_timeout, async {
+            let mut ctrl = conn.open_uni().await.context("hysteria2 open H3 ctrl")?;
+            ctrl.write_all(&[0x00, 0x04, 0x05, 0x06, 0x80, 0xa0, 0x00, 0x00])
+                .await
+                .context("hysteria2 write H3 ctrl")?;
+            Ok::<quinn::SendStream, anyhow::Error>(ctrl)
+        })
+        .await
+        .context("hysteria2 H3 ctrl setup timeout")??;
 
         // 2. Open H3 request stream and send POST /auth
-        let (mut send, mut recv) = conn.open_bi().await.context("hysteria2 open H3 auth")?;
         let mut pad_rnd = [0u8; 32];
         random_bytes(&mut pad_rnd)?;
         let pad_str = alnum_pad(&pad_rnd);
         let auth_frame = build_hy2_auth_request(&self.password, self.down_bps, &pad_str);
-        send.write_all(&auth_frame).await?;
-        send.finish()?;
+        let mut recv = tokio::time::timeout(hs_timeout, async {
+            let (mut send, recv) = conn.open_bi().await.context("hysteria2 open H3 auth")?;
+            send.write_all(&auth_frame)
+                .await
+                .context("hysteria2 write H3 auth")?;
+            send.finish()?;
+            Ok::<quinn::RecvStream, anyhow::Error>(recv)
+        })
+        .await
+        .context("hysteria2 H3 auth send timeout")??;
 
-        let resp_bytes = tokio::time::timeout(Duration::from_secs(10), recv.read_to_end(8192))
+        let resp_bytes = tokio::time::timeout(hs_timeout, recv.read_to_end(8192))
             .await
             .context("hysteria2 auth response timeout")?
             .context("hysteria2 auth response read failed")?;
+        let _ = &mut ctrl;
         let (status, udp_enabled) = parse_hy2_auth_response(&resp_bytes)?;
         if status != HY2_AUTH_OK_STATUS {
             bail!(
@@ -380,58 +416,138 @@ impl Outbound for Hysteria2Outbound {
 
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
         Box::pin(async move {
-            let sess = self.get_or_connect().await?;
-            let (mut send, mut recv) = sess
-                .conn
-                .open_bi()
-                .await
-                .context("hysteria2 open TCP stream failed")?;
+            enum Hy2DialErr {
+                SessionDead(anyhow::Error),
+                StreamOnly(anyhow::Error),
+            }
 
             let addr_str = target.to_host_port();
             let mut pad_rnd = [0u8; 16];
             random_bytes(&mut pad_rnd)?;
             let pad = alnum_pad(&pad_rnd);
-
             let mut req = Vec::with_capacity(16 + addr_str.len() + pad.len());
             put_varint(&mut req, HY2_FRAME_TCP);
             put_varint(&mut req, addr_str.len() as u64);
             req.extend_from_slice(addr_str.as_bytes());
             put_varint(&mut req, pad.len() as u64);
             req.extend_from_slice(pad.as_bytes());
-            send.write_all(&req).await?;
 
-            // M6: Bound TCP response header read with connect_timeout so a stalled server cannot hang.
-            tokio::time::timeout(self.dial_opts.connect_timeout, async {
-                let mut hdr_buf = Vec::with_capacity(64);
-                let mut one = [0u8; 1];
-                loop {
-                    let n = recv.read(&mut one).await?.unwrap_or(0);
-                    if n == 0 {
-                        bail!("hysteria2 TCP response EOF");
-                    }
-                    hdr_buf.push(one[0]);
-                    if let Some((ok, msg, used)) = try_parse_tcp_response(&hdr_buf)? {
-                        if !ok {
-                            bail!("hysteria2 server rejected TCP connect to {target}: {msg}");
+            let timeout = self.dial_opts.connect_timeout;
+            for attempt in 0..2 {
+                let (sess, reused) = self.get_or_connect().await?;
+                let rx_before = sess.conn.stats().udp_rx.datagrams;
+                let res: std::result::Result<ProxyStream, Hy2DialErr> =
+                    match tokio::time::timeout(timeout, async {
+                        let (mut send, mut recv) = sess
+                            .conn
+                            .open_bi()
+                            .await
+                            .context("hysteria2 open TCP stream failed")
+                            .map_err(Hy2DialErr::SessionDead)?;
+                        if let Err(e) = send.write_all(&req).await {
+                            return match e {
+                                quinn::WriteError::ConnectionLost(_) => {
+                                    Err(Hy2DialErr::SessionDead(
+                                        anyhow::Error::from(e)
+                                            .context("hysteria2 write TCP request failed"),
+                                    ))
+                                }
+                                other => Err(if sess.conn.close_reason().is_some() {
+                                    Hy2DialErr::SessionDead(
+                                        anyhow::Error::from(other)
+                                            .context("hysteria2 write TCP request failed"),
+                                    )
+                                } else {
+                                    Hy2DialErr::StreamOnly(
+                                        anyhow::Error::from(other)
+                                            .context("hysteria2 write TCP request failed"),
+                                    )
+                                }),
+                            };
                         }
-                        let leftover = hdr_buf[used..].to_vec();
-                        return Ok(Box::new(Hy2TcpStream {
-                            inner: QuinnBiStream {
-                                send,
-                                recv,
-                                leftover,
-                                leftover_pos: 0,
-                            },
-                            _sess: sess,
-                        }) as ProxyStream);
-                    }
-                    if hdr_buf.len() > 8192 {
-                        bail!("hysteria2 TCP response header too large");
+
+                        let mut hdr_buf = Vec::with_capacity(64);
+                        let mut one = [0u8; 1];
+                        loop {
+                            let n = match recv.read(&mut one).await {
+                                Ok(opt) => opt.unwrap_or(0),
+                                Err(quinn::ReadError::ConnectionLost(e)) => {
+                                    return Err(Hy2DialErr::SessionDead(e.into()));
+                                }
+                                Err(e) => {
+                                    return Err(if sess.conn.close_reason().is_some() {
+                                        Hy2DialErr::SessionDead(e.into())
+                                    } else {
+                                        Hy2DialErr::StreamOnly(e.into())
+                                    });
+                                }
+                            };
+                            if n == 0 {
+                                let err = anyhow::anyhow!("hysteria2 TCP response EOF");
+                                return Err(if sess.conn.close_reason().is_some() {
+                                    Hy2DialErr::SessionDead(err)
+                                } else {
+                                    Hy2DialErr::StreamOnly(err)
+                                });
+                            }
+                            hdr_buf.push(one[0]);
+                            if let Some((ok, msg, used)) =
+                                try_parse_tcp_response(&hdr_buf).map_err(Hy2DialErr::StreamOnly)?
+                            {
+                                if !ok {
+                                    return Err(Hy2DialErr::StreamOnly(anyhow::anyhow!(
+                                        "hysteria2 server rejected TCP connect to {target}: {msg}"
+                                    )));
+                                }
+                                let leftover = hdr_buf[used..].to_vec();
+                                return Ok(Box::new(Hy2TcpStream {
+                                    inner: QuinnBiStream {
+                                        send,
+                                        recv,
+                                        leftover,
+                                        leftover_pos: 0,
+                                    },
+                                    _sess: Arc::clone(&sess),
+                                }) as ProxyStream);
+                            }
+                            if hdr_buf.len() > 8192 {
+                                return Err(Hy2DialErr::StreamOnly(anyhow::anyhow!(
+                                    "hysteria2 TCP response header too large"
+                                )));
+                            }
+                        }
+                    })
+                    .await
+                    {
+                        Ok(inner) => inner,
+                        Err(_) => {
+                            let err = anyhow::anyhow!("hysteria2 TCP dial timeout");
+                            // Only evict the shared QUIC session if the connection closed or made
+                            // zero QUIC RX progress (not even ACKing our STREAM frame), so a single
+                            // slow/blackholed TCP destination never tears down healthy sibling streams.
+                            if sess.conn.close_reason().is_some()
+                                || sess.conn.stats().udp_rx.datagrams == rx_before
+                            {
+                                Err(Hy2DialErr::SessionDead(err))
+                            } else {
+                                Err(Hy2DialErr::StreamOnly(err))
+                            }
+                        }
+                    };
+
+                match res {
+                    Ok(stream) => return Ok(stream),
+                    Err(Hy2DialErr::StreamOnly(e)) => return Err(e),
+                    Err(Hy2DialErr::SessionDead(e)) => {
+                        self.evict_session(&sess).await;
+                        if attempt == 0 && reused {
+                            continue;
+                        }
+                        return Err(e);
                     }
                 }
-            })
-            .await
-            .context("hysteria2 TCP response timeout")?
+            }
+            unreachable!()
         })
     }
 
@@ -440,7 +556,7 @@ impl Outbound for Hysteria2Outbound {
         _target: &'a TargetAddr,
     ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
         Box::pin(async move {
-            let sess = self.get_or_connect().await?;
+            let (sess, _) = self.get_or_connect().await?;
             if !sess.udp_enabled {
                 bail!("hysteria2 '{}' server disabled UDP relay", self.tag);
             }
@@ -845,16 +961,25 @@ fn parse_hy2_auth_response(data: &[u8]) -> Result<(u16, bool)> {
 }
 
 fn decode_qpack_auth_headers(sec: &[u8]) -> Result<(u16, bool)> {
-    if sec.len() < 2 {
-        bail!("short QPACK header section");
+    let mut pos = 0usize;
+    let ric = qpack_read_int(sec, &mut pos, 8)
+        .ok_or_else(|| anyhow::anyhow!("bad QPACK required insert count"))?;
+    if ric != 0 {
+        bail!("unsupported QPACK dynamic table reference (ric={ric})");
     }
-    let mut pos = 2usize;
+    let _delta_base =
+        qpack_read_int(sec, &mut pos, 7).ok_or_else(|| anyhow::anyhow!("bad QPACK delta base"))?;
+
     let mut status: Option<u16> = None;
     let mut udp = true;
 
     while pos < sec.len() {
         let b = sec[pos];
         if b & 0x80 != 0 {
+            let is_static = (b & 0x40) != 0;
+            if !is_static {
+                bail!("unexpected QPACK dynamic indexed reference with ric=0");
+            }
             let idx = qpack_read_int(sec, &mut pos, 6)
                 .ok_or_else(|| anyhow::anyhow!("bad QPACK indexed int"))?;
             match idx {
@@ -865,12 +990,20 @@ fn decode_qpack_auth_headers(sec: &[u8]) -> Result<(u16, bool)> {
                 28 => status = Some(503),
                 63 => status = Some(100),
                 64 => status = Some(204),
+                65 => status = Some(206),
+                66 => status = Some(302),
                 67 => status = Some(400),
                 68 => status = Some(403),
+                69 => status = Some(421),
+                70 => status = Some(425),
                 71 => status = Some(500),
                 _ => {}
             }
         } else if b & 0x40 != 0 {
+            let is_static = (b & 0x10) != 0;
+            if !is_static {
+                bail!("unexpected QPACK dynamic name reference with ric=0");
+            }
             let idx = qpack_read_int(sec, &mut pos, 4)
                 .ok_or_else(|| anyhow::anyhow!("bad QPACK name-ref int"))?;
             let val = qpack_read_str(sec, &mut pos, 7)
@@ -885,12 +1018,12 @@ fn decode_qpack_auth_headers(sec: &[u8]) -> Result<(u16, bool)> {
                 .ok_or_else(|| anyhow::anyhow!("bad QPACK literal name"))?;
             let val = qpack_read_str(sec, &mut pos, 7)
                 .ok_or_else(|| anyhow::anyhow!("bad QPACK literal val"))?;
-            if name == ":status" {
+            if name.eq_ignore_ascii_case(":status") {
                 if let Ok(code) = val.parse::<u16>() {
                     status = Some(code);
                 }
-            } else if name == "hysteria-udp" {
-                udp = val != "false";
+            } else if name.eq_ignore_ascii_case("hysteria-udp") {
+                udp = !val.eq_ignore_ascii_case("false");
             }
         } else {
             bail!("unsupported QPACK line prefix {b:#04x}");
@@ -902,108 +1035,7 @@ fn decode_qpack_auth_headers(sec: &[u8]) -> Result<(u16, bool)> {
 }
 
 fn hpack_huff_decode(src: &[u8]) -> Option<String> {
-    const SYMS: &[(u8, u32, u8)] = &[
-        (b'0', 0x0, 5),
-        (b'1', 0x1, 5),
-        (b'2', 0x2, 5),
-        (b'a', 0x3, 5),
-        (b'c', 0x4, 5),
-        (b'e', 0x5, 5),
-        (b'i', 0x6, 5),
-        (b'o', 0x7, 5),
-        (b's', 0x8, 5),
-        (b't', 0x9, 5),
-        (b' ', 0x14, 6),
-        (b'%', 0x15, 6),
-        (b'-', 0x16, 6),
-        (b'.', 0x17, 6),
-        (b'/', 0x18, 6),
-        (b'3', 0x19, 6),
-        (b'4', 0x1a, 6),
-        (b'5', 0x1b, 6),
-        (b'6', 0x1c, 6),
-        (b'7', 0x1d, 6),
-        (b'8', 0x1e, 6),
-        (b'9', 0x1f, 6),
-        (b'=', 0x20, 6),
-        (b'A', 0x21, 6),
-        (b'_', 0x22, 6),
-        (b'b', 0x23, 6),
-        (b'd', 0x24, 6),
-        (b'f', 0x25, 6),
-        (b'g', 0x26, 6),
-        (b'h', 0x27, 6),
-        (b'l', 0x28, 6),
-        (b'm', 0x29, 6),
-        (b'n', 0x2a, 6),
-        (b'p', 0x2b, 6),
-        (b'r', 0x2c, 6),
-        (b'u', 0x2d, 6),
-        (b':', 0x5c, 7),
-        (b'B', 0x5d, 7),
-        (b'C', 0x5e, 7),
-        (b'D', 0x5f, 7),
-        (b'E', 0x60, 7),
-        (b'F', 0x61, 7),
-        (b'G', 0x62, 7),
-        (b'H', 0x63, 7),
-        (b'I', 0x64, 7),
-        (b'J', 0x65, 7),
-        (b'K', 0x66, 7),
-        (b'L', 0x67, 7),
-        (b'M', 0x68, 7),
-        (b'N', 0x69, 7),
-        (b'O', 0x6a, 7),
-        (b'P', 0x6b, 7),
-        (b'Q', 0x6c, 7),
-        (b'R', 0x6d, 7),
-        (b'S', 0x6e, 7),
-        (b'T', 0x6f, 7),
-        (b'U', 0x70, 7),
-        (b'V', 0x71, 7),
-        (b'W', 0x72, 7),
-        (b'Y', 0x73, 7),
-        (b'j', 0x74, 7),
-        (b'k', 0x75, 7),
-        (b'q', 0x76, 7),
-        (b'v', 0x77, 7),
-        (b'w', 0x78, 7),
-        (b'x', 0x79, 7),
-        (b'y', 0x7a, 7),
-        (b'z', 0x7b, 7),
-        (b'&', 0xf8, 8),
-        (b'*', 0xf9, 8),
-        (b',', 0xfa, 8),
-        (b';', 0xfb, 8),
-        (b'X', 0xfc, 8),
-        (b'Z', 0xfd, 8),
-    ];
-    let mut out = Vec::with_capacity(src.len() * 2);
-    let mut acc = 0u64;
-    let mut bits = 0u8;
-    for &byte in src {
-        acc = (acc << 8) | (byte as u64);
-        bits += 8;
-        while bits >= 5 {
-            let mut matched = false;
-            for &(ch, code, len) in SYMS {
-                if bits >= len && ((acc >> (bits - len)) & ((1u64 << len) - 1)) == code as u64 {
-                    out.push(ch);
-                    bits -= len;
-                    acc &= (1u64 << bits) - 1;
-                    matched = true;
-                    break;
-                }
-            }
-            if !matched {
-                if bits >= 8 {
-                    return Some(String::from_utf8_lossy(&out).into_owned());
-                }
-                break;
-            }
-        }
-    }
-    Some(String::from_utf8_lossy(&out).into_owned())
+    crate::naive::hpack_huff_decode_ascii(src)
 }
 
 // ---- Salamander UDP obfuscation socket wrapper for quinn ----
@@ -1129,5 +1161,26 @@ mod tests {
         let bad = [0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f];
         let mut pos = 0;
         assert!(qpack_read_str(&bad, &mut pos, 7).is_none());
+    }
+
+    #[test]
+    fn decode_qpack_auth_headers_checks_ric_and_static_bit() {
+        // Valid static :status 200 (0x00, 0x00, 0xc0 | 25 = 0xd9)
+        let (code, udp) = decode_qpack_auth_headers(&[0x00, 0x00, 0xd9]).unwrap();
+        assert_eq!(code, 200);
+        assert!(udp);
+
+        // Non-zero Required Insert Count must be rejected.
+        assert!(decode_qpack_auth_headers(&[0x01, 0x00, 0xd9]).is_err());
+
+        // Dynamic indexed field line (T=0: 0x80 | 25 = 0x99) with ric=0 must be rejected.
+        assert!(decode_qpack_auth_headers(&[0x00, 0x00, 0x99]).is_err());
+
+        // Dynamic name-ref field line (T=0: 0x40 | 0x00 | 0x00) with ric=0 must be rejected.
+        assert!(decode_qpack_auth_headers(&[0x00, 0x00, 0x40, 0x03, b'2', b'3', b'3']).is_err());
+
+        // Multi-byte delta_base (0x7f, 0x01) followed by static :status 200 must parse cleanly.
+        let (code, _) = decode_qpack_auth_headers(&[0x00, 0x7f, 0x01, 0xd9]).unwrap();
+        assert_eq!(code, 200);
     }
 }

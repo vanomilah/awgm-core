@@ -5,12 +5,13 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::task::{Context as TaskContext, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use bytes::{Buf, Bytes, BytesMut};
 use h2::client::SendRequest;
 use h2::{RecvStream, SendStream};
+use portable_atomic::AtomicU64;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 
@@ -60,6 +61,11 @@ const YAMUX_MAX_PAYLOAD: usize = 32 * 1024;
 const H2_STREAM_WINDOW: u32 = 1024 * 1024;
 const H2_CONN_WINDOW: u32 = 4 * 1024 * 1024;
 const MUX_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const FRAMED_MUX_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const FRAMED_MUX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const FRAMED_MUX_KEEPALIVE_SECS: u64 = 30;
+const FRAMED_MUX_PING_TIMEOUT_SECS: u64 = 15;
+const SMUX_IDLE_CLOSE_SECS: u64 = 90;
 
 pub fn sing_mux_target() -> TargetAddr {
     TargetAddr::Domain(SING_MUX_HOST.to_string(), SING_MUX_PORT)
@@ -905,19 +911,43 @@ impl FramedMuxSession {
         let ping_notify_w = Arc::clone(&ping_ack_notify);
         tokio::spawn(async move {
             loop {
+                if *shutdown_rx_w.borrow() {
+                    let _ = tokio::time::timeout(FRAMED_MUX_SHUTDOWN_TIMEOUT, async {
+                        while let Ok(f) = rx_ctrl.try_recv() {
+                            if wr.write_all(&f).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = wr.flush().await;
+                    })
+                    .await;
+                    break;
+                }
                 // Coalesced Yamux PING(ACK) has highest priority and never drops under tx_ctrl burst.
                 let pending_ping = ping_slot_w.lock().unwrap_or_else(|e| e.into_inner()).take();
                 let frame = if let Some(val) = pending_ping {
                     encode_yamux_frame(YAMUX_TYPE_PING, YAMUX_FLAG_ACK, 0, val, &[])
                 } else {
                     // Priority order:
-                    // 1) Coalesced PING(ACK)
-                    // 2) Control frames (SYN, WINDOW_UPDATE, abort RST)
-                    // 3) Shutdown
+                    // 1) Shutdown (drains pending control frames like Yamux GO_AWAY under bounded timeout)
+                    // 2) Coalesced PING(ACK)
+                    // 3) Control frames (SYN, WINDOW_UPDATE, abort RST)
                     // 4) Ordered data & explicit FIN
                     // 5) Deferred Drop FIN (strictly AFTER queued data so Drop never truncates uploads)
                     tokio::select! {
                         biased;
+                        _ = shutdown_rx_w.changed() => {
+                            let _ = tokio::time::timeout(FRAMED_MUX_SHUTDOWN_TIMEOUT, async {
+                                while let Ok(f) = rx_ctrl.try_recv() {
+                                    if wr.write_all(&f).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                let _ = wr.flush().await;
+                            })
+                            .await;
+                            break;
+                        }
                         _ = ping_notify_w.notified() => {
                             if let Some(val) = ping_slot_w.lock().unwrap_or_else(|e| e.into_inner()).take() {
                                 encode_yamux_frame(YAMUX_TYPE_PING, YAMUX_FLAG_ACK, 0, val, &[])
@@ -929,15 +959,6 @@ impl FramedMuxSession {
                             Some(f) => f,
                             None => break,
                         },
-                        _ = shutdown_rx_w.changed() => {
-                            while let Ok(f) = rx_ctrl.try_recv() {
-                                if wr.write_all(&f).await.is_err() {
-                                    break;
-                                }
-                            }
-                            let _ = wr.flush().await;
-                            break;
-                        }
                         data = rx_data.recv() => match data {
                             Some(f) => f,
                             None => break,
@@ -948,11 +969,19 @@ impl FramedMuxSession {
                         },
                     }
                 };
-                if wr.write_all(&frame).await.is_err() || wr.flush().await.is_err() {
+                let write_ok = tokio::select! {
+                    biased;
+                    _ = shutdown_rx_w.changed() => false,
+                    timed = tokio::time::timeout(FRAMED_MUX_WRITE_TIMEOUT, async {
+                        wr.write_all(&frame).await?;
+                        wr.flush().await
+                    }) => matches!(timed, Ok(Ok(()))),
+                };
+                if !write_ok {
                     break;
                 }
             }
-            let _ = wr.shutdown().await;
+            let _ = tokio::time::timeout(FRAMED_MUX_SHUTDOWN_TIMEOUT, wr.shutdown()).await;
             closed_w.store(true, Ordering::Release);
             let _ = shutdown_tx_w.send(true);
             close_all_framed_streams(&streams_w);
@@ -961,13 +990,30 @@ impl FramedMuxSession {
         let closed_r = Arc::clone(&closed);
         let streams_r = Arc::clone(&streams);
         let tx_ctrl_r = tx_ctrl.clone();
+        let tx_ctrl_ka = tx_ctrl.clone();
         let shutdown_tx_r = shutdown_tx.clone();
         let ping_slot_r = Arc::clone(&ping_ack_slot);
         let ping_notify_r = Arc::clone(&ping_ack_notify);
+        let active_streams_r = Arc::clone(&active_streams);
+        let start_at = Instant::now();
+        let last_rx_sec = Arc::new(AtomicU64::new(0));
+        let rx_frames = Arc::new(AtomicU64::new(0));
+        let last_rx_ka = Arc::clone(&last_rx_sec);
+        let rx_frames_ka = Arc::clone(&rx_frames);
         tokio::spawn(async move {
             let reader_fut = async {
                 match proto {
-                    MuxProtocol::Smux => run_smux_reader(&mut rd, &streams_r, &tx_ctrl_r).await,
+                    MuxProtocol::Smux => {
+                        run_smux_reader(
+                            &mut rd,
+                            &streams_r,
+                            &tx_ctrl_r,
+                            start_at,
+                            &last_rx_sec,
+                            &rx_frames,
+                        )
+                        .await
+                    }
                     MuxProtocol::Yamux => {
                         run_yamux_reader(
                             &mut rd,
@@ -975,15 +1021,68 @@ impl FramedMuxSession {
                             &tx_ctrl_r,
                             &ping_slot_r,
                             &ping_notify_r,
+                            start_at,
+                            &last_rx_sec,
+                            &rx_frames,
                         )
                         .await
                     }
                     MuxProtocol::H2Mux => Ok(()),
                 }
             };
-            tokio::select! {
-                _ = shutdown_rx_r.changed() => {}
-                _ = reader_fut => {}
+            tokio::pin!(reader_fut);
+            let mut ka_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(10),
+                Duration::from_secs(10),
+            );
+            ka_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut pending_ping: Option<(u64, u64)> = None;
+            let mut ping_seq: u32 = 0;
+            let mut last_nop_sec: u64 = 0;
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx_r.changed() => break,
+                    _ = &mut reader_fut => break,
+                    _ = ka_tick.tick() => {
+                        let now_s = start_at.elapsed().as_secs();
+                        let rx_s = last_rx_ka.load(Ordering::Acquire);
+                        let frames = rx_frames_ka.load(Ordering::Acquire);
+                        match proto {
+                            MuxProtocol::Yamux => {
+                                if let Some((sent_s, frames_at_send)) = pending_ping {
+                                    if frames != frames_at_send {
+                                        pending_ping = None;
+                                    } else if now_s.saturating_sub(sent_s) >= FRAMED_MUX_PING_TIMEOUT_SECS {
+                                        break;
+                                    }
+                                } else if now_s.saturating_sub(rx_s) >= FRAMED_MUX_KEEPALIVE_SECS {
+                                    ping_seq = ping_seq.wrapping_add(1);
+                                    let _ = tx_ctrl_ka.try_send(encode_yamux_frame(
+                                        YAMUX_TYPE_PING,
+                                        YAMUX_FLAG_SYN,
+                                        0,
+                                        ping_seq,
+                                        &[],
+                                    ));
+                                    pending_ping = Some((now_s, frames));
+                                }
+                            }
+                            MuxProtocol::Smux => {
+                                if active_streams_r.load(Ordering::Acquire) == 0 {
+                                    if now_s.saturating_sub(rx_s) >= SMUX_IDLE_CLOSE_SECS {
+                                        break;
+                                    }
+                                } else if now_s.saturating_sub(rx_s) >= FRAMED_MUX_KEEPALIVE_SECS
+                                    && now_s.saturating_sub(last_nop_sec) >= FRAMED_MUX_KEEPALIVE_SECS
+                                {
+                                    let _ = tx_ctrl_ka.try_send(encode_smux_frame(SMUX_CMD_NOP, 0, &[]));
+                                    last_nop_sec = now_s;
+                                }
+                            }
+                            MuxProtocol::H2Mux => {}
+                        }
+                    }
+                }
             }
             closed_r.store(true, Ordering::Release);
             let _ = shutdown_tx_r.send(true);
@@ -1092,6 +1191,9 @@ async fn run_smux_reader<R: AsyncRead + Unpin>(
     rd: &mut R,
     streams: &Arc<std::sync::Mutex<HashMap<u32, FramedStreamEntry>>>,
     tx_ctrl: &mpsc::Sender<Vec<u8>>,
+    start_at: Instant,
+    last_rx_sec: &AtomicU64,
+    rx_frames: &AtomicU64,
 ) -> Result<()> {
     let mut hdr = [0u8; 8];
     loop {
@@ -1107,6 +1209,8 @@ async fn run_smux_reader<R: AsyncRead + Unpin>(
         if len > 0 {
             rd.read_exact(&mut payload).await?;
         }
+        last_rx_sec.store(start_at.elapsed().as_secs(), Ordering::Release);
+        rx_frames.fetch_add(1, Ordering::AcqRel);
         match cmd {
             SMUX_CMD_PSH => {
                 if len == 0 {
@@ -1147,12 +1251,16 @@ async fn run_smux_reader<R: AsyncRead + Unpin>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_yamux_reader<R: AsyncRead + Unpin>(
     rd: &mut R,
     streams: &Arc<std::sync::Mutex<HashMap<u32, FramedStreamEntry>>>,
     tx_ctrl: &mpsc::Sender<Vec<u8>>,
     ping_slot: &Arc<std::sync::Mutex<Option<u32>>>,
     ping_notify: &Arc<Notify>,
+    start_at: Instant,
+    last_rx_sec: &AtomicU64,
+    rx_frames: &AtomicU64,
 ) -> Result<()> {
     let mut hdr = [0u8; 12];
     let yamux_rx_cap = (YAMUX_INIT_WINDOW as usize).saturating_add(65_536);
@@ -1166,6 +1274,8 @@ async fn run_yamux_reader<R: AsyncRead + Unpin>(
         let flags = u16::from_be_bytes([hdr[2], hdr[3]]);
         let sid = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
         let length = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+        last_rx_sec.store(start_at.elapsed().as_secs(), Ordering::Release);
+        rx_frames.fetch_add(1, Ordering::AcqRel);
 
         match ftype {
             YAMUX_TYPE_DATA => {

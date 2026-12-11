@@ -12,7 +12,7 @@ use portable_atomic::AtomicU64;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{self, OwnedPermit};
-use tokio::sync::{Mutex, Notify, oneshot};
+use tokio::sync::{Mutex, oneshot, watch};
 
 use awgm_crypto::mieru_crypto::{
     MIERU_NONCE_LEN, MIERU_TAG_LEN, MieruCipher, derive_time_keys, hash_password, round_time_2min,
@@ -1062,34 +1062,61 @@ impl<W: AsyncWrite + Unpin> TcpUnderlayWriter<W> {
 async fn run_tcp_writer_loop<W: AsyncWrite + Unpin>(
     mut writer: TcpUnderlayWriter<W>,
     mut rx: mpsc::Receiver<TcpOutFrame>,
+    sessions: Arc<RwLock<HashMap<u32, mpsc::Sender<IncomingSeg>>>>,
     alive: Arc<AtomicBool>,
-    stop: Arc<Notify>,
+    stop_tx: watch::Sender<bool>,
+    mut stop_rx: watch::Receiver<bool>,
 ) {
+    const MIERU_TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+    const MIERU_TCP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
     loop {
+        if *stop_rx.borrow() {
+            break;
+        }
         let frame = tokio::select! {
-            _ = stop.notified() => break,
+            biased;
+            _ = stop_rx.changed() => break,
             f = rx.recv() => match f {
                 Some(frame) => frame,
                 None => break,
             }
         };
-        let res = match frame {
-            TcpOutFrame::Session(meta, payload) => writer.write_session_seg(meta, &payload).await,
-            TcpOutFrame::Data(meta, payload) => writer.write_data_seg(meta, &payload).await,
-            TcpOutFrame::Flush(done) => {
-                let r = writer.tx.flush().await.map_err(anyhow::Error::from);
-                if r.is_ok() {
-                    let _ = done.send(());
+        let mut flush_done = None;
+        let write_op = async {
+            match frame {
+                TcpOutFrame::Session(meta, payload) => {
+                    writer.write_session_seg(meta, &payload).await
                 }
-                r
+                TcpOutFrame::Data(meta, payload) => writer.write_data_seg(meta, &payload).await,
+                TcpOutFrame::Flush(done) => {
+                    flush_done = Some(done);
+                    writer.tx.flush().await.map_err(anyhow::Error::from)
+                }
             }
         };
-        if res.is_err() {
+        let ok = tokio::select! {
+            biased;
+            _ = stop_rx.changed() => false,
+            timed = tokio::time::timeout(MIERU_TCP_WRITE_TIMEOUT, write_op) => {
+                matches!(timed, Ok(Ok(())))
+            }
+        };
+        if !ok {
             break;
+        }
+        if let Some(done) = flush_done {
+            let _ = done.send(());
         }
     }
     alive.store(false, Ordering::Release);
-    let _ = writer.tx.shutdown().await;
+    drop(rx);
+    let _ = stop_tx.send(true);
+    {
+        let mut map = sessions.write().unwrap_or_else(|e| e.into_inner());
+        map.clear();
+    }
+    let _ = tokio::time::timeout(MIERU_TCP_SHUTDOWN_TIMEOUT, writer.tx.shutdown()).await;
 }
 
 struct SessionRegGuard {
@@ -1115,14 +1142,14 @@ struct TcpUnderlay {
     evicted: Arc<AtomicBool>,
     last_rx: Arc<AtomicU64>,
     rx_count: Arc<AtomicU64>,
-    stop_writer: Arc<Notify>,
+    stop_tx: watch::Sender<bool>,
     reader_task: tokio::task::JoinHandle<()>,
     writer_task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for TcpUnderlay {
     fn drop(&mut self) {
-        self.stop_writer.notify_one();
+        let _ = self.stop_tx.send(true);
         self.reader_task.abort();
         self.writer_task.abort();
     }
@@ -1177,7 +1204,8 @@ impl TcpUnderlay {
         let evicted = Arc::new(AtomicBool::new(false));
         let last_rx = Arc::new(AtomicU64::new(now));
         let rx_count = Arc::new(AtomicU64::new(0));
-        let stop_writer = Arc::new(Notify::new());
+        let (stop_tx, stop_rx_w) = watch::channel(false);
+        let mut stop_rx_r = stop_tx.subscribe();
 
         let writer_task = tokio::spawn(run_tcp_writer_loop(
             TcpUnderlayWriter {
@@ -1185,8 +1213,10 @@ impl TcpUnderlay {
                 cipher: tx_cipher,
             },
             writer_rx,
+            Arc::clone(&sessions),
             Arc::clone(&alive),
-            Arc::clone(&stop_writer),
+            stop_tx.clone(),
+            stop_rx_w,
         ));
 
         let writer_tx_bg = writer_tx.clone();
@@ -1194,20 +1224,23 @@ impl TcpUnderlay {
         let alive_bg = Arc::clone(&alive);
         let last_rx_bg = Arc::clone(&last_rx);
         let rx_count_bg = Arc::clone(&rx_count);
-        let stop_writer_bg = Arc::clone(&stop_writer);
+        let stop_tx_bg = stop_tx.clone();
         let reader_task = tokio::spawn(async move {
-            let _ = run_tcp_reader(
-                rx,
-                writer_tx_bg,
-                Arc::clone(&sessions_bg),
-                Arc::clone(&last_rx_bg),
-                Arc::clone(&rx_count_bg),
-                username,
-                hashed_password,
-            )
-            .await;
+            tokio::select! {
+                biased;
+                _ = stop_rx_r.changed() => {}
+                _ = run_tcp_reader(
+                    rx,
+                    writer_tx_bg,
+                    Arc::clone(&sessions_bg),
+                    Arc::clone(&last_rx_bg),
+                    Arc::clone(&rx_count_bg),
+                    username,
+                    hashed_password,
+                ) => {}
+            }
             alive_bg.store(false, Ordering::Release);
-            stop_writer_bg.notify_one();
+            let _ = stop_tx_bg.send(true);
             let mut map = sessions_bg.write().unwrap_or_else(|e| e.into_inner());
             map.clear();
         });
@@ -1220,7 +1253,7 @@ impl TcpUnderlay {
             evicted,
             last_rx,
             rx_count,
-            stop_writer,
+            stop_tx,
             reader_task,
             writer_task,
         })
@@ -1261,6 +1294,9 @@ impl TcpUnderlay {
         let (rx_tx, rx_rx) = mpsc::channel::<IncomingSeg>(256);
         {
             let mut map = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+            if !self.alive.load(Ordering::Acquire) {
+                bail!("mieru TCP underlay closed");
+            }
             map.insert(session_id, rx_tx);
         }
         // RAII guard ensures `session_id` is removed on enqueue timeout, error, or future cancellation.

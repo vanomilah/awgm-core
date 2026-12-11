@@ -1727,7 +1727,7 @@ fn parse_h3_connect_response(sec: &[u8]) -> Result<(u16, bool)> {
 }
 
 /// Full RFC 7541 Appendix B HPACK/QPACK Huffman decoder (all 256 byte symbols, 5..=30 bit codes).
-fn hpack_huff_decode_ascii(src: &[u8]) -> Option<String> {
+pub(crate) fn hpack_huff_decode_bytes(src: &[u8]) -> Option<Vec<u8>> {
     #[rustfmt::skip]
     const CODES: [u32; 256] = [
         0x1ff8, 0x7fffd8, 0xfffffe2, 0xfffffe3, 0xfffffe4, 0xfffffe5, 0xfffffe6, 0xfffffe7,
@@ -1815,7 +1815,11 @@ fn hpack_huff_decode_ascii(src: &[u8]) -> Option<String> {
     if bits > 7 || (bits > 0 && acc != (1u64 << bits) - 1) {
         return None;
     }
-    Some(String::from_utf8_lossy(&out).into_owned())
+    Some(out)
+}
+
+pub(crate) fn hpack_huff_decode_ascii(src: &[u8]) -> Option<String> {
+    hpack_huff_decode_bytes(src).map(|out| String::from_utf8_lossy(&out).into_owned())
 }
 
 #[cfg(test)]

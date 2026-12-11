@@ -135,13 +135,21 @@ impl TuicOutbound {
         })
     }
 
-    async fn get_or_connect(&self) -> Result<Arc<TuicSession>> {
+    async fn evict_session(&self, dead: &Arc<TuicSession>) {
+        dead.conn.close(0u32.into(), b"evict");
+        let mut guard = self.conn.lock().await;
+        if guard.as_ref().is_some_and(|s| Arc::ptr_eq(s, dead)) {
+            *guard = None;
+        }
+    }
+
+    async fn get_or_connect(&self) -> Result<(Arc<TuicSession>, bool)> {
         let dial_epoch = self.net_epoch.load(Ordering::Acquire);
         {
             let mut guard = self.conn.lock().await;
             if let Some(s) = guard.as_ref() {
                 if s.epoch == dial_epoch && s.conn.close_reason().is_none() {
-                    return Ok(Arc::clone(s));
+                    return Ok((Arc::clone(s), true));
                 }
                 *guard = None;
             }
@@ -158,7 +166,7 @@ impl TuicOutbound {
         let cur_epoch = self.net_epoch.load(Ordering::Acquire);
         if let Some(s) = guard.as_ref() {
             if s.epoch == cur_epoch && s.conn.close_reason().is_none() {
-                return Ok(Arc::clone(s));
+                return Ok((Arc::clone(s), true));
             }
             *guard = None;
         }
@@ -172,7 +180,7 @@ impl TuicOutbound {
         } else if guard.as_ref().is_some_and(|s| s.epoch != now_epoch) {
             *guard = None;
         }
-        Ok(fresh)
+        Ok((fresh, false))
     }
 
     async fn connect_fresh_addrs(
@@ -189,9 +197,22 @@ impl TuicOutbound {
         let transport = Arc::new(transport);
         let label = format!("tuic '{}'", self.tag);
 
+        let total_budget = self
+            .dial_opts
+            .connect_timeout
+            .saturating_mul(2)
+            .clamp(Duration::from_secs(10), Duration::from_secs(30));
+        let dial_deadline = Instant::now() + total_budget;
+
         let mut last_err = None;
         let mut connected = None;
         for &server_sa in addrs {
+            let remaining = dial_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                last_err = Some(anyhow::anyhow!("tuic dial deadline exceeded"));
+                break;
+            }
+            let step_timeout = self.dial_opts.connect_timeout.min(remaining);
             let res = async {
                 let tokio_udp = bind_udp_with_opts(server_sa.is_ipv6(), &self.dial_opts)?;
                 let endpoint = Endpoint::new(
@@ -206,7 +227,7 @@ impl TuicOutbound {
                     Arc::clone(&transport),
                     server_sa,
                     &self.sni,
-                    self.dial_opts.connect_timeout,
+                    step_timeout,
                     &label,
                 )
                 .await?;
@@ -234,9 +255,16 @@ impl TuicOutbound {
         auth_buf.extend_from_slice(&self.uuid);
         auth_buf.extend_from_slice(&token);
 
-        let mut uni = conn.open_uni().await.context("tuic open auth uni stream")?;
-        uni.write_all(&auth_buf).await?;
-        uni.finish()?;
+        tokio::time::timeout(self.dial_opts.connect_timeout, async {
+            let mut uni = conn.open_uni().await.context("tuic open auth uni stream")?;
+            uni.write_all(&auth_buf)
+                .await
+                .context("tuic write auth uni stream")?;
+            uni.finish()?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .context("tuic auth uni stream timeout")??;
 
         // H6 + M3: Per-session UDP demux for BOTH native datagrams and QUIC uni-streams
         let udp_demux: TuicDemuxMap = Arc::new(RwLock::new(HashMap::new()));
@@ -414,24 +442,82 @@ impl Outbound for TuicOutbound {
 
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
         Box::pin(async move {
-            let sess = self.get_or_connect().await?;
-            let (mut send, recv) = sess
-                .conn
-                .open_bi()
-                .await
-                .context("tuic open TCP stream failed")?;
             let mut hdr = Vec::with_capacity(64);
             hdr.push(TUIC_VERSION);
             hdr.push(TUIC_CMD_CONNECT);
             encode_tuic_addr(target, &mut hdr)?;
-            send.write_all(&hdr).await?;
+            let timeout = self.dial_opts.connect_timeout;
 
-            Ok(Box::new(QuinnBiStream {
-                send,
-                recv,
-                leftover: Vec::new(),
-                leftover_pos: 0,
-            }) as ProxyStream)
+            for attempt in 0..2 {
+                let (sess, reused) = self.get_or_connect().await?;
+                let rx_before = sess.conn.stats().udp_rx.datagrams;
+                enum TuicDialErr {
+                    SessionDead(anyhow::Error),
+                    StreamOnly(anyhow::Error),
+                }
+                let res: std::result::Result<ProxyStream, TuicDialErr> =
+                    match tokio::time::timeout(timeout, async {
+                        let (mut send, recv) = sess
+                            .conn
+                            .open_bi()
+                            .await
+                            .context("tuic open TCP stream failed")
+                            .map_err(TuicDialErr::SessionDead)?;
+                        if let Err(e) = send.write_all(&hdr).await {
+                            return match e {
+                                quinn::WriteError::ConnectionLost(_) => {
+                                    Err(TuicDialErr::SessionDead(
+                                        anyhow::Error::from(e)
+                                            .context("tuic write TCP header failed"),
+                                    ))
+                                }
+                                other => Err(if sess.conn.close_reason().is_some() {
+                                    TuicDialErr::SessionDead(
+                                        anyhow::Error::from(other)
+                                            .context("tuic write TCP header failed"),
+                                    )
+                                } else {
+                                    TuicDialErr::StreamOnly(
+                                        anyhow::Error::from(other)
+                                            .context("tuic write TCP header failed"),
+                                    )
+                                }),
+                            };
+                        }
+                        Ok(Box::new(QuinnBiStream {
+                            send,
+                            recv,
+                            leftover: Vec::new(),
+                            leftover_pos: 0,
+                        }) as ProxyStream)
+                    })
+                    .await
+                    {
+                        Ok(inner) => inner,
+                        Err(_) => {
+                            let err = anyhow::anyhow!("tuic TCP dial timeout");
+                            if sess.conn.close_reason().is_some()
+                                || sess.conn.stats().udp_rx.datagrams == rx_before
+                            {
+                                Err(TuicDialErr::SessionDead(err))
+                            } else {
+                                Err(TuicDialErr::StreamOnly(err))
+                            }
+                        }
+                    };
+                match res {
+                    Ok(stream) => return Ok(stream),
+                    Err(TuicDialErr::StreamOnly(e)) => return Err(e),
+                    Err(TuicDialErr::SessionDead(e)) => {
+                        self.evict_session(&sess).await;
+                        if attempt == 0 && reused {
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            unreachable!()
         })
     }
 
@@ -440,7 +526,7 @@ impl Outbound for TuicOutbound {
         _target: &'a TargetAddr,
     ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
         Box::pin(async move {
-            let sess = self.get_or_connect().await?;
+            let (sess, _) = self.get_or_connect().await?;
             let (tx, rx) = mpsc::channel(128);
             let assoc_gen = self.next_assoc_gen.fetch_add(1, Ordering::Relaxed);
             let assoc_id = {
@@ -552,16 +638,25 @@ impl PacketStream for TuicUdpStream {
                 pkt.extend_from_slice(&addr_bytes);
                 pkt.extend_from_slice(data);
 
-                let mut uni = self
-                    .sess
-                    .conn
-                    .open_uni()
-                    .await
-                    .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
-                uni.write_all(&pkt)
-                    .await
-                    .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
-                let _ = uni.finish();
+                const TUIC_UDP_STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+                tokio::time::timeout(TUIC_UDP_STREAM_SEND_TIMEOUT, async {
+                    let mut uni =
+                        self.sess.conn.open_uni().await.map_err(|e| {
+                            io::Error::new(io::ErrorKind::BrokenPipe, e.to_string())
+                        })?;
+                    uni.write_all(&pkt)
+                        .await
+                        .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
+                    let _ = uni.finish();
+                    Ok::<(), io::Error>(())
+                })
+                .await
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "TUIC UDP-over-stream send timed out",
+                    )
+                })??;
             } else {
                 let max_dgram = self.sess.conn.max_datagram_size().unwrap_or(1200);
                 let max_first_payload = max_dgram.saturating_sub(10 + addr_bytes.len());

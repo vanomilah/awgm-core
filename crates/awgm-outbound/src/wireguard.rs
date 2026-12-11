@@ -171,7 +171,8 @@ fn rand_below(limit: usize) -> usize {
 /// and content padding while keeping OS `OsRng` for Noise handshake ephemerals.
 struct FastCsprng {
     cipher: ChaCha20,
-    buf: [u8; CSPRNG_BUF_LEN],
+    // Heap-allocated so async worker futures stay small on 128 KiB MIPS32 stacks.
+    buf: Box<[u8; CSPRNG_BUF_LEN]>,
     pos: usize,
     refills: u32,
 }
@@ -191,9 +192,13 @@ impl FastCsprng {
         let mut nonce = [0u8; 12];
         key.copy_from_slice(&seed[..32]);
         nonce.copy_from_slice(&seed[32..44]);
+        let buf: Box<[u8; CSPRNG_BUF_LEN]> = vec![0u8; CSPRNG_BUF_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
         Self {
             cipher: ChaCha20::new((&key).into(), (&nonce).into()),
-            buf: [0u8; CSPRNG_BUF_LEN],
+            buf,
             pos: CSPRNG_BUF_LEN,
             refills: 0,
         }
@@ -211,7 +216,7 @@ impl FastCsprng {
             self.refills = 0;
         }
         self.buf.fill(0);
-        self.cipher.apply_keystream(&mut self.buf);
+        self.cipher.apply_keystream(&mut self.buf[..]);
         self.pos = 0;
         self.refills += 1;
     }
@@ -382,9 +387,13 @@ struct CpsChain {
 
 impl CpsChain {
     fn parse(spec: &str) -> Result<Self> {
+        const MAX_CPS_TAGS: usize = 256;
         let mut tags = Vec::new();
         let mut rem = spec;
         while let Some(start) = rem.find('<') {
+            if tags.len() >= MAX_CPS_TAGS {
+                bail!("AWG CPS chain exceeds max tag count ({MAX_CPS_TAGS})");
+            }
             let after = &rem[start + 1..];
             let Some(end) = after.find('>') else {
                 bail!("AWG CPS template missing '>'");
@@ -394,6 +403,9 @@ impl CpsChain {
             let Some(key) = parts.next() else {
                 bail!("empty AWG CPS tag");
             };
+            const MAX_CPS_TAG_BYTES: usize = 4096;
+            const MAX_CPS_PACKET_BYTES: usize = 65_507;
+            const MAX_CPS_WAIT_MS: u64 = 30_000;
             let val = parts.next().unwrap_or("");
             match key {
                 "b" => {
@@ -401,23 +413,104 @@ impl CpsChain {
                         .strip_prefix("0x")
                         .or_else(|| val.strip_prefix("0X"))
                         .unwrap_or(val);
+                    if h.len() > MAX_CPS_PACKET_BYTES * 2 {
+                        bail!("AWG CPS <b> tag too large");
+                    }
                     let bytes = hex::decode(h)
                         .map_err(|e| anyhow::anyhow!("invalid <b {val}> hex: {e}"))?;
                     tags.push(CpsTag::Bytes(bytes));
                 }
-                "r" => tags.push(CpsTag::Rand(val.parse()?)),
-                "rc" => tags.push(CpsTag::RandChars(val.parse()?)),
-                "rd" => tags.push(CpsTag::RandDigits(val.parse()?)),
+                "r" => {
+                    let n: usize = val.parse()?;
+                    if n > MAX_CPS_TAG_BYTES {
+                        bail!("AWG CPS <r {n}> exceeds limit ({MAX_CPS_TAG_BYTES})");
+                    }
+                    tags.push(CpsTag::Rand(n));
+                }
+                "rc" => {
+                    let n: usize = val.parse()?;
+                    if n > MAX_CPS_TAG_BYTES {
+                        bail!("AWG CPS <rc {n}> exceeds limit ({MAX_CPS_TAG_BYTES})");
+                    }
+                    tags.push(CpsTag::RandChars(n));
+                }
+                "rd" => {
+                    let n: usize = val.parse()?;
+                    if n > MAX_CPS_TAG_BYTES {
+                        bail!("AWG CPS <rd {n}> exceeds limit ({MAX_CPS_TAG_BYTES})");
+                    }
+                    tags.push(CpsTag::RandDigits(n));
+                }
                 "t" => tags.push(CpsTag::Timestamp),
                 "c" => tags.push(CpsTag::Counter),
-                "wt" => tags.push(CpsTag::WaitMs(val.parse()?)),
-                "dz" => tags.push(CpsTag::DataSize(val.parse()?)),
+                "wt" => {
+                    let ms: u64 = val.parse()?;
+                    if ms > MAX_CPS_WAIT_MS {
+                        bail!("AWG CPS <wt {ms}> exceeds limit ({MAX_CPS_WAIT_MS} ms)");
+                    }
+                    tags.push(CpsTag::WaitMs(ms));
+                }
+                "dz" => {
+                    let n: usize = val.parse()?;
+                    if n > MAX_CPS_TAG_BYTES {
+                        bail!("AWG CPS <dz {n}> exceeds limit ({MAX_CPS_TAG_BYTES})");
+                    }
+                    tags.push(CpsTag::DataSize(n));
+                }
                 "d" | "ds" => {
                     // Empty data for I1..I5 init imitation packets (ObfuscatedLen(0) == 0)
                 }
                 other => bail!("unsupported AWG CPS tag '<{other}>'"),
             }
             rem = &after[end + 1..];
+        }
+        // Validate per-packet byte budget, total chain byte/packet budget, and cumulative wait budget.
+        const MAX_CPS_CHAIN_BYTES: usize = 262_144;
+        const MAX_CPS_PACKETS: usize = 64;
+        let mut cur_pkt_bytes: usize = 0;
+        let mut total_chain_bytes: usize = 0;
+        let mut packet_count: usize = 0;
+        let mut total_wait_ms: u64 = 0;
+        for tag in &tags {
+            match tag {
+                CpsTag::WaitMs(ms) => {
+                    if cur_pkt_bytes > 0 {
+                        packet_count = packet_count.saturating_add(1);
+                        cur_pkt_bytes = 0;
+                    }
+                    total_wait_ms = total_wait_ms.saturating_add(*ms);
+                    if total_wait_ms > 30_000 {
+                        bail!("AWG CPS cumulative <wt> exceeds 30000 ms");
+                    }
+                }
+                CpsTag::Bytes(b) => {
+                    cur_pkt_bytes = cur_pkt_bytes.saturating_add(b.len());
+                    total_chain_bytes = total_chain_bytes.saturating_add(b.len());
+                }
+                CpsTag::Rand(n)
+                | CpsTag::RandChars(n)
+                | CpsTag::RandDigits(n)
+                | CpsTag::DataSize(n) => {
+                    cur_pkt_bytes = cur_pkt_bytes.saturating_add(*n);
+                    total_chain_bytes = total_chain_bytes.saturating_add(*n);
+                }
+                CpsTag::Timestamp | CpsTag::Counter => {
+                    cur_pkt_bytes = cur_pkt_bytes.saturating_add(4);
+                    total_chain_bytes = total_chain_bytes.saturating_add(4);
+                }
+            }
+            if cur_pkt_bytes > 65_507 {
+                bail!("AWG CPS packet exceeds max UDP payload (65507 bytes)");
+            }
+            if total_chain_bytes > MAX_CPS_CHAIN_BYTES {
+                bail!("AWG CPS chain exceeds max total size ({MAX_CPS_CHAIN_BYTES} bytes)");
+            }
+            if packet_count > MAX_CPS_PACKETS {
+                bail!("AWG CPS chain exceeds max packet count ({MAX_CPS_PACKETS})");
+            }
+        }
+        if cur_pkt_bytes > 0 && packet_count.saturating_add(1) > MAX_CPS_PACKETS {
+            bail!("AWG CPS chain exceeds max packet count ({MAX_CPS_PACKETS})");
         }
         Ok(Self { tags })
     }
@@ -2246,6 +2339,19 @@ async fn send_udp_batch(udp: &UdpPair, bufs: &[Vec<u8>], addrs: &[SocketAddr]) {
 }
 
 #[cfg(target_os = "linux")]
+fn alloc_zeroed_sockaddr_batch() -> Box<[libc::sockaddr_storage; WG_BATCH_SIZE]> {
+    // Allocate directly on the heap via Vec to avoid materializing an 8 KiB temporary
+    // `[sockaddr_storage; 64]` on 128 KiB MIPS32 stacks.
+    let mut v: Vec<libc::sockaddr_storage> = Vec::with_capacity(WG_BATCH_SIZE);
+    for _ in 0..WG_BATCH_SIZE {
+        v.push(unsafe { std::mem::zeroed() });
+    }
+    v.into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!())
+}
+
+#[cfg(target_os = "linux")]
 struct RxBatchBuffers {
     pkts: Vec<Vec<u8>>,
     lens: [usize; WG_BATCH_SIZE],
@@ -2260,7 +2366,7 @@ impl RxBatchBuffers {
         for _ in 0..WG_BATCH_SIZE {
             pkts.push(vec![0u8; pkt_cap]);
         }
-        let raw_addrs = Box::new(unsafe { std::mem::zeroed() });
+        let raw_addrs = alloc_zeroed_sockaddr_batch();
         Self {
             pkts,
             lens: [0; WG_BATCH_SIZE],
@@ -3050,8 +3156,7 @@ async fn run_tx_worker(
         .collect();
     let mut wire_addrs: Vec<SocketAddr> = Vec::with_capacity(WG_BATCH_SIZE);
     #[cfg(target_os = "linux")]
-    let mut scratch_addrs: Box<[libc::sockaddr_storage; WG_BATCH_SIZE]> =
-        Box::new(unsafe { std::mem::zeroed() });
+    let mut scratch_addrs = alloc_zeroed_sockaddr_batch();
     let pool = WgCryptoPool::global();
 
     while let Some(first_pkt) = rx_from_stack.recv().await {
@@ -4442,7 +4547,7 @@ async fn initiate_peer_handshake(
     for chain in &obf.ipackets {
         for step in chain.materialize(cps_counter) {
             if let CpsStep::Sleep(d) = step {
-                total_wait += d;
+                total_wait = total_wait.saturating_add(d);
             }
             cps_steps.push(step);
         }
@@ -4451,7 +4556,7 @@ async fn initiate_peer_handshake(
     let init_pkt = peers[peer_idx].build_handshake_initiation(local_pub, clock, obf)?;
     if !total_wait.is_zero() {
         // Account for `<wt N>` delays so retransmit timer does not fire before init leaves.
-        peers[peer_idx].hs_retry_delay += total_wait;
+        peers[peer_idx].hs_retry_delay = peers[peer_idx].hs_retry_delay.saturating_add(total_wait);
     }
     // Publish `any_pending_hs = true` BEFORE sending initiation onto the wire so the RX
     // worker never misses a sub-millisecond loopback/LAN handshake response.
@@ -6039,5 +6144,18 @@ mod tests {
         }
         let expected_seqs: Vec<u32> = (0u32..24).collect();
         assert_eq!(got_seqs, expected_seqs);
+    }
+
+    #[test]
+    fn cps_chain_parse_rejects_oversized_tags_and_waits() {
+        assert!(CpsChain::parse("<r 200000000>").is_err());
+        assert!(CpsChain::parse("<rc 5000>").is_err());
+        assert!(CpsChain::parse("<rd 5000>").is_err());
+        assert!(CpsChain::parse("<dz 5000>").is_err());
+        assert!(CpsChain::parse("<wt 30001>").is_err());
+        assert!(CpsChain::parse("<wt 20000><wt 20000>").is_err());
+        let wt0_bomb = "<r 4096><wt 0>".repeat(80);
+        assert!(CpsChain::parse(&wt0_bomb).is_err());
+        assert!(CpsChain::parse("<r 64><wt 500><b 0xdeadbeef>").is_ok());
     }
 }

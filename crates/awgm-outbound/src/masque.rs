@@ -878,9 +878,16 @@ async fn connect_masque_h3_once(
     };
 
     // 1. Open H3 unidirectional control stream and advertise Extended CONNECT + H3 Datagrams
-    let mut ctrl = conn.open_uni().await.context("masque open H3 ctrl")?;
     let ctrl_frame = build_h3_masque_settings();
-    ctrl.write_all(&ctrl_frame).await?;
+    let ctrl = tokio::time::timeout(cfg.dial_opts.connect_timeout, async {
+        let mut ctrl = conn.open_uni().await.context("masque open H3 ctrl")?;
+        ctrl.write_all(&ctrl_frame)
+            .await
+            .context("masque write H3 ctrl")?;
+        Ok::<quinn::SendStream, anyhow::Error>(ctrl)
+    })
+    .await
+    .context("masque H3 ctrl setup timeout")??;
 
     // 2. Receive and validate server H3 control stream SETTINGS before sending Extended CONNECT
     // or H3 Datagrams (RFC 9220 §3, RFC 9297 §2.1.1, RFC 9114 §6.2.1).
@@ -903,24 +910,53 @@ async fn connect_masque_h3_once(
         );
     }
 
-    // Drain any subsequent server unidirectional streams (QPACK / GREASE) in background.
+    // Drain any subsequent server unidirectional streams (QPACK / GREASE) in a bounded JoinSet
+    // so teardown deterministically aborts all child drain tasks and peers cannot spawn unbounded tasks.
     let conn_uni = conn.clone();
     cleanup.bg_tasks.push(tokio::spawn(async move {
-        while let Ok(mut uni) = conn_uni.accept_uni().await {
-            tokio::spawn(async move {
-                let mut sink = [0u8; 512];
-                while let Ok(Some(_)) = uni.read(&mut sink).await {}
-            });
+        const MAX_UNI_DRAIN_TASKS: usize = 16;
+        let mut drain_set = tokio::task::JoinSet::new();
+        loop {
+            while drain_set.len() >= MAX_UNI_DRAIN_TASKS {
+                if drain_set.join_next().await.is_none() {
+                    break;
+                }
+            }
+            tokio::select! {
+                _ = drain_set.join_next(), if !drain_set.is_empty() => {}
+                res = conn_uni.accept_uni() => {
+                    let Ok(mut uni) = res else {
+                        break;
+                    };
+                    drain_set.spawn(async move {
+                        let mut sink = [0u8; 512];
+                        while let Ok(Some(_)) = uni.read(&mut sink).await {}
+                    });
+                }
+            }
         }
     }));
 
     // 3. Open bidi Extended CONNECT request stream
-    let (mut req_send, mut req_recv) = conn.open_bi().await.context("masque open H3 CONNECT")?;
-    let stream_id: u64 = req_send.id().into();
-    let quarter_stream_id = stream_id / 4;
-
     let hdr_frame = build_h3_connect_ip_headers(cfg);
-    req_send.write_all(&hdr_frame).await?;
+    let (req_send, mut req_recv, quarter_stream_id) =
+        tokio::time::timeout(cfg.dial_opts.connect_timeout, async {
+            let (mut req_send, req_recv) =
+                conn.open_bi().await.context("masque open H3 CONNECT")?;
+            let stream_id: u64 = req_send.id().into();
+            let quarter_stream_id = stream_id / 4;
+            req_send
+                .write_all(&hdr_frame)
+                .await
+                .context("masque write H3 CONNECT headers")?;
+            Ok::<(quinn::SendStream, quinn::RecvStream, u64), anyhow::Error>((
+                req_send,
+                req_recv,
+                quarter_stream_id,
+            ))
+        })
+        .await
+        .context("masque H3 CONNECT send timeout")??;
 
     // 4. Read H3 response HEADERS frame and verify 2xx
     let status = tokio::time::timeout(
@@ -1777,16 +1813,22 @@ fn decode_qpack_status(block: &[u8]) -> Result<u16> {
         if (b & 0x80) != 0 {
             // Indexed Field Line (`1Txxxxxx`)
             let is_static = (b & 0x40) != 0;
+            if !is_static {
+                bail!("unexpected QPACK dynamic indexed reference with ric=0");
+            }
             let idx = qpack_read_prefixed_int(block, &mut pos, 6)?;
-            if is_static && let Some(code) = qpack_static_status(idx) {
+            if let Some(code) = qpack_static_status(idx) {
                 return Ok(code);
             }
         } else if (b & 0x40) != 0 {
             // Literal Field Line With Name Reference (`01NTxxxx`)
             let is_static = (b & 0x10) != 0;
+            if !is_static {
+                bail!("unexpected QPACK dynamic name reference with ric=0");
+            }
             let idx = qpack_read_prefixed_int(block, &mut pos, 4)?;
             let val = qpack_read_string(block, &mut pos, 7)?;
-            if is_static && matches!(idx, 24..=28 | 63..=71) {
+            if matches!(idx, 24..=28 | 63..=71) {
                 let s = std::str::from_utf8(&val).context("non-UTF8 :status")?;
                 return s.parse::<u16>().context("invalid :status code");
             }
@@ -1825,105 +1867,10 @@ fn qpack_static_status(idx: usize) -> Option<u16> {
     }
 }
 
-/// Minimal RFC 7541 Appendix B Huffman decoder covering ASCII digits/status codes & common header chars.
+/// Full RFC 7541 Appendix B Huffman decoder shared with `naive`.
 fn hpack_huffman_decode(src: &[u8]) -> Result<Vec<u8>> {
-    // Full RFC 7541 Huffman table for ASCII 0x20..=0x7e (digits 0-9 + status/header tokens)
-    const SYMBOLS: &[(u32, u8, u8)] = &[
-        (0x0, 5, b'0'),
-        (0x1, 5, b'1'),
-        (0x2, 5, b'2'),
-        (0x3, 5, b'a'),
-        (0x4, 5, b'c'),
-        (0x5, 5, b'e'),
-        (0x6, 5, b'i'),
-        (0x7, 5, b'o'),
-        (0x8, 5, b's'),
-        (0x9, 5, b't'),
-        (0x14, 6, b' '),
-        (0x15, 6, b'%'),
-        (0x16, 6, b'-'),
-        (0x17, 6, b'.'),
-        (0x18, 6, b'/'),
-        (0x19, 6, b'3'),
-        (0x1a, 6, b'4'),
-        (0x1b, 6, b'5'),
-        (0x1c, 6, b'6'),
-        (0x1d, 6, b'7'),
-        (0x1e, 6, b'8'),
-        (0x1f, 6, b'9'),
-        (0x20, 6, b'='),
-        (0x21, 6, b'A'),
-        (0x22, 6, b'_'),
-        (0x23, 6, b'b'),
-        (0x24, 6, b'd'),
-        (0x25, 6, b'f'),
-        (0x26, 6, b'g'),
-        (0x27, 6, b'h'),
-        (0x28, 6, b'l'),
-        (0x29, 6, b'm'),
-        (0x2a, 6, b'n'),
-        (0x2b, 6, b'p'),
-        (0x2c, 6, b'r'),
-        (0x2d, 6, b'u'),
-        (0x5c, 7, b':'),
-        (0x5d, 7, b'B'),
-        (0x5e, 7, b'C'),
-        (0x5f, 7, b'D'),
-        (0x60, 7, b'E'),
-        (0x61, 7, b'F'),
-        (0x62, 7, b'G'),
-        (0x63, 7, b'H'),
-        (0x64, 7, b'I'),
-        (0x65, 7, b'J'),
-        (0x66, 7, b'K'),
-        (0x67, 7, b'L'),
-        (0x68, 7, b'M'),
-        (0x69, 7, b'N'),
-        (0x6a, 7, b'O'),
-        (0x6b, 7, b'P'),
-        (0x6c, 7, b'Q'),
-        (0x6d, 7, b'R'),
-        (0x6e, 7, b'S'),
-        (0x6f, 7, b'T'),
-        (0x70, 7, b'U'),
-        (0x71, 7, b'V'),
-        (0x72, 7, b'W'),
-        (0x73, 7, b'Y'),
-        (0x74, 7, b'j'),
-        (0x75, 7, b'k'),
-        (0x76, 7, b'q'),
-        (0x77, 7, b'v'),
-        (0x78, 7, b'w'),
-        (0x79, 7, b'x'),
-        (0x7a, 7, b'y'),
-        (0x7b, 7, b'z'),
-        (0xf8, 8, b'&'),
-        (0xf9, 8, b'*'),
-        (0xfa, 8, b','),
-        (0xfb, 8, b';'),
-        (0xfc, 8, b'X'),
-        (0xfd, 8, b'Z'),
-    ];
-    let mut out = Vec::with_capacity(src.len() * 2);
-    let mut acc: u32 = 0;
-    let mut bits: u8 = 0;
-    for &byte in src {
-        for bit_idx in (0..8).rev() {
-            acc = (acc << 1) | u32::from((byte >> bit_idx) & 1);
-            bits += 1;
-            if bits >= 5
-                && let Some(&(_, _, ch)) = SYMBOLS.iter().find(|&&(c, l, _)| l == bits && c == acc)
-            {
-                out.push(ch);
-                acc = 0;
-                bits = 0;
-            } else if bits > 8 {
-                // Skip non-status Huffman headers gracefully without failing status lookup
-                return Ok(out);
-            }
-        }
-    }
-    Ok(out)
+    crate::naive::hpack_huff_decode_bytes(src)
+        .ok_or_else(|| anyhow::anyhow!("invalid HPACK/QPACK Huffman string"))
 }
 
 #[cfg(test)]
