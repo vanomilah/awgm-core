@@ -376,6 +376,12 @@ impl TcpDesyncConfig {
                 "TCP desync delay must be <= 500ms".into(),
             ));
         }
+        if self.fake_tls_pad > 4096 {
+            return Err(DesyncError::InvalidProfile(format!(
+                "fake_tls_pad {} exceeds maximum 4096",
+                self.fake_tls_pad
+            )));
+        }
         let sni = self.fake_sni.trim();
         if !sni.is_empty() && !crate::parser::is_valid_hostname_bytes(sni.as_bytes()) {
             return Err(DesyncError::InvalidProfile(format!(
@@ -1741,5 +1747,31 @@ pub async fn execute_tcp_plan_tokio(
             .unwrap_or_else(|| std::time::Instant::now() + Duration::from_secs(3600));
         let eff_plan = apply_observed_ttl(plan, obs);
         execute_stream_with_deadline(stream, &eff_plan, send_deadline).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tcp_desync_config_validate_rejects_oversized_fake_tls_pad() {
+        let mut cfg = TcpDesyncConfig {
+            fake_tls_pad: 4096,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_ok());
+
+        cfg.fake_tls_pad = 4097;
+        assert!(matches!(
+            cfg.validate(),
+            Err(DesyncError::InvalidProfile(_))
+        ));
+
+        cfg.fake_tls_pad = 100_000_000;
+        assert!(matches!(
+            cfg.validate(),
+            Err(DesyncError::InvalidProfile(_))
+        ));
     }
 }

@@ -381,8 +381,9 @@ pub fn build_fake_tls_handshake(sni: &str, pad_size: usize) -> Result<Vec<u8>> {
         )));
     }
     let sni_bytes = sni_clean.as_bytes();
+    let clamped_pad = pad_size.min(4096);
 
-    let mut exts = Vec::with_capacity(256 + pad_size);
+    let mut exts = Vec::with_capacity(256 + clamped_pad);
 
     // 1. server_name (0x0000)
     let list_len = 3 + sni_bytes.len();
@@ -418,8 +419,7 @@ pub fn build_fake_tls_handshake(sni: &str, pad_size: usize) -> Result<Vec<u8>> {
     ]);
 
     // 7. Optional padding extension (0x0015)
-    if pad_size > 0 {
-        let clamped_pad = pad_size.min(4096);
+    if clamped_pad > 0 {
         exts.extend_from_slice(&0x0015u16.to_be_bytes());
         exts.extend_from_slice(&(clamped_pad as u16).to_be_bytes());
         exts.resize(exts.len() + clamped_pad, 0u8);
@@ -667,4 +667,17 @@ pub fn pad_stun_packet(buf: &[u8], extra_bytes: usize) -> Result<Vec<u8>> {
         out[fp_new + 4..fp_new + 8].copy_from_slice(&fp_val.to_be_bytes());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_fake_tls_handshake_clamps_extreme_pad_size_without_overflow() {
+        let hs = build_fake_tls_handshake("example.com", usize::MAX).unwrap();
+        let hs_max = build_fake_tls_handshake("example.com", 4096).unwrap();
+        assert_eq!(hs.len(), hs_max.len());
+        assert!(hs.len() < 4500);
+    }
 }
