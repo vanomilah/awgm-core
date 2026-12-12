@@ -35,6 +35,33 @@ const MAX_EVENTS_PER_SUSPECT_CAP: usize = 128;
 /// wall-clock TTL calculations during snapshot import.
 const MIN_SYNCED_UNIX_SECS: u64 = 1_577_836_800;
 
+/// Hard upper bounds on LRU capacities (all `<= u16::MAX` and sized so even a 100%-full
+/// worst-case snapshot fits well within `MAX_AUTOLIST_SNAPSHOT_BYTES` on 64 MiB MIPS32 routers).
+pub const MAX_AUTOLIST_ACTIVE_DOMAINS: usize = 4_096;
+pub const MAX_AUTOLIST_ACTIVE_IPS: usize = 2_048;
+pub const MAX_AUTOLIST_SUSPECTS: usize = 4_096;
+pub const MAX_AUTOLIST_COOLDOWNS: usize = 4_096;
+
+/// Maximum length of an outbound tag string stored in autolist config or active entries.
+pub const MAX_AUTOLIST_OUTBOUND_TAG_LEN: usize = 128;
+
+/// Maximum JSON snapshot byte length accepted by `import_snapshot_json` (8 MiB; strictly above
+/// worst-case serialized size at `MAX_AUTOLIST_*` caps with 253-byte domains and 128-byte tags).
+pub const MAX_AUTOLIST_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+
+fn validate_outbound_tag(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_AUTOLIST_OUTBOUND_TAG_LEN {
+        bail!(
+            "autolist outbound tag exceeds maximum length of {MAX_AUTOLIST_OUTBOUND_TAG_LEN} bytes"
+        );
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        bail!("autolist outbound tag contains invalid control characters");
+    }
+    Ok(trimmed)
+}
+
 fn default_enabled() -> bool {
     true
 }
@@ -531,14 +558,18 @@ impl SanitizedConfig {
         }
 
         let target_outbound = cfg.target_outbound.trim().to_string();
-        if strict && target_outbound.is_empty() {
-            bail!("autolist target_outbound cannot be empty");
+        if strict {
+            if target_outbound.is_empty() {
+                bail!("autolist target_outbound cannot be empty");
+            }
+            validate_outbound_tag(&target_outbound)?;
         }
-        let target_outbound = if target_outbound.is_empty() {
-            default_target_outbound()
-        } else {
-            target_outbound
-        };
+        let target_outbound =
+            if target_outbound.is_empty() || validate_outbound_tag(&target_outbound).is_err() {
+                default_target_outbound()
+            } else {
+                target_outbound
+            };
 
         let max_thresh = MAX_EVENTS_PER_SUSPECT_CAP as u32;
         if strict {
@@ -581,12 +612,29 @@ impl SanitizedConfig {
             if cfg.success_demote_threshold == 0 {
                 bail!("autolist success_demote_threshold must be >= 1");
             }
-            if cfg.max_active_domains == 0
-                || cfg.max_active_ips == 0
-                || cfg.max_suspects == 0
-                || cfg.max_cooldowns == 0
-            {
-                bail!("autolist LRU capacities must all be >= 1");
+            if cfg.max_active_domains == 0 || cfg.max_active_domains > MAX_AUTOLIST_ACTIVE_DOMAINS {
+                bail!(
+                    "autolist max_active_domains ({}) must be in 1..={MAX_AUTOLIST_ACTIVE_DOMAINS}",
+                    cfg.max_active_domains
+                );
+            }
+            if cfg.max_active_ips == 0 || cfg.max_active_ips > MAX_AUTOLIST_ACTIVE_IPS {
+                bail!(
+                    "autolist max_active_ips ({}) must be in 1..={MAX_AUTOLIST_ACTIVE_IPS}",
+                    cfg.max_active_ips
+                );
+            }
+            if cfg.max_suspects == 0 || cfg.max_suspects > MAX_AUTOLIST_SUSPECTS {
+                bail!(
+                    "autolist max_suspects ({}) must be in 1..={MAX_AUTOLIST_SUSPECTS}",
+                    cfg.max_suspects
+                );
+            }
+            if cfg.max_cooldowns == 0 || cfg.max_cooldowns > MAX_AUTOLIST_COOLDOWNS {
+                bail!(
+                    "autolist max_cooldowns ({}) must be in 1..={MAX_AUTOLIST_COOLDOWNS}",
+                    cfg.max_cooldowns
+                );
             }
         }
 
@@ -605,10 +653,10 @@ impl SanitizedConfig {
         let manual_default_ttl_secs = cfg.manual_default_ttl_secs.min(MAX_AUTOLIST_TTL_SECS);
         let antiflap_cooldown_secs = cfg.antiflap_cooldown_secs.min(MAX_ANTIFLAP_COOLDOWN_SECS);
         let success_demote_threshold = cfg.success_demote_threshold.max(1);
-        let max_active_domains = cfg.max_active_domains.max(1);
-        let max_active_ips = cfg.max_active_ips.max(1);
-        let max_suspects = cfg.max_suspects.max(1);
-        let max_cooldowns = cfg.max_cooldowns.max(1);
+        let max_active_domains = cfg.max_active_domains.clamp(1, MAX_AUTOLIST_ACTIVE_DOMAINS);
+        let max_active_ips = cfg.max_active_ips.clamp(1, MAX_AUTOLIST_ACTIVE_IPS);
+        let max_suspects = cfg.max_suspects.clamp(1, MAX_AUTOLIST_SUSPECTS);
+        let max_cooldowns = cfg.max_cooldowns.clamp(1, MAX_AUTOLIST_COOLDOWNS);
 
         let excluded_suffixes: Vec<String> = cfg
             .excluded_suffixes
@@ -1150,8 +1198,8 @@ impl AutolistEngine {
             return AutolistRouteCheck::NotMatched { needs_sniff: false };
         }
 
-        let (now_mono_ms, _) = self.clock.now();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (now_mono_ms, _) = self.clock.now();
         let g = &mut *guard;
 
         // 1. Check domain (exact first, then parent suffixes when `match_subdomains` is enabled).
@@ -1417,8 +1465,8 @@ impl AutolistEngine {
             return FailureOutcome::Ignored;
         };
 
-        let (now_mono_ms, now_unix_secs) = self.clock.now();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (now_mono_ms, now_unix_secs) = self.clock.now();
 
         match &key {
             TargetKey::Domain(d) => {
@@ -1763,8 +1811,8 @@ impl AutolistEngine {
             return SuccessOutcome::Ignored;
         };
 
-        let (now_mono_ms, _) = self.clock.now();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (now_mono_ms, _) = self.clock.now();
 
         if let Some(st) = g.suspects.pop(&key) {
             let cutoff = now_mono_ms.saturating_sub(g.cfg.window_ms);
@@ -1859,8 +1907,11 @@ impl AutolistEngine {
         {
             bail!("ttl_secs ({t}) exceeds maximum allowed ({MAX_AUTOLIST_TTL_SECS})");
         }
-        let (now_mono_ms, now_unix_secs) = self.clock.now();
+        if let Some(ob) = outbound {
+            validate_outbound_tag(ob)?;
+        }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (now_mono_ms, now_unix_secs) = self.clock.now();
         let outbound_opt = g.normalize_entry_outbound(outbound);
 
         let key = TargetKey::Domain(norm.clone());
@@ -1924,8 +1975,11 @@ impl AutolistEngine {
         {
             bail!("ttl_secs ({t}) exceeds maximum allowed ({MAX_AUTOLIST_TTL_SECS})");
         }
-        let (now_mono_ms, now_unix_secs) = self.clock.now();
+        if let Some(ob) = outbound {
+            validate_outbound_tag(ob)?;
+        }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (now_mono_ms, now_unix_secs) = self.clock.now();
         if g.cfg.is_poison_ip(norm_ip) {
             bail!("refusing to add configured poison-stub IP '{norm_ip}' to autolist");
         }
@@ -1977,8 +2031,8 @@ impl AutolistEngine {
     /// Removing an active entry engages the anti-flapping cooldown so it does not immediately flap back.
     pub fn remove_domain(&self, domain: &str) -> Result<bool> {
         let norm = normalize_and_validate_domain(domain)?;
-        let (now_mono_ms, _) = self.clock.now();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (now_mono_ms, _) = self.clock.now();
         let key = TargetKey::Domain(norm.clone());
         g.suspects.pop(&key);
 
@@ -2002,8 +2056,8 @@ impl AutolistEngine {
     /// Returns `true` if an unexpired entry was removed, `false` if not found.
     pub fn remove_ip(&self, ip: IpAddr) -> bool {
         let norm_ip = unwrap_v4_mapped(ip);
-        let (now_mono_ms, _) = self.clock.now();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (now_mono_ms, _) = self.clock.now();
         let key = TargetKey::Ip(norm_ip);
         g.suspects.pop(&key);
 
@@ -2025,8 +2079,8 @@ impl AutolistEngine {
 
     /// Removes all active domains, active IPs, tracked suspects, and anti-flapping cooldowns.
     pub fn clear(&self) -> AutolistClearResult {
-        let (now_mono_ms, _) = self.clock.now();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (now_mono_ms, _) = self.clock.now();
         g.purge_expired_domains(now_mono_ms);
         g.purge_expired_ips(now_mono_ms);
         g.purge_expired_suspects(now_mono_ms);
@@ -2051,8 +2105,8 @@ impl AutolistEngine {
 
     /// Purges all expired active entries, stale sliding-window suspects, and expired cooldowns.
     pub fn purge_expired(&self) {
-        let (now_mono_ms, _) = self.clock.now();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (now_mono_ms, _) = self.clock.now();
         g.purge_expired_domains(now_mono_ms);
         g.purge_expired_ips(now_mono_ms);
         g.purge_expired_suspects(now_mono_ms);
@@ -2063,8 +2117,8 @@ impl AutolistEngine {
     /// Produces a full, deterministically sorted snapshot of current engine status, counters,
     /// active entries, and sliding-window suspects.
     pub fn snapshot(&self) -> AutolistSnapshot {
-        let (now_mono_ms, now_unix_secs) = self.clock.now();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (now_mono_ms, now_unix_secs) = self.clock.now();
         g.purge_expired_domains(now_mono_ms);
         g.purge_expired_ips(now_mono_ms);
         g.purge_expired_suspects(now_mono_ms);
@@ -2162,8 +2216,8 @@ impl AutolistEngine {
             );
         }
 
-        let (now_mono_ms, now_unix_secs) = self.clock.now();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (now_mono_ms, now_unix_secs) = self.clock.now();
         if replace {
             g.clear_active_domains();
             g.active_ips.clear();
@@ -2178,6 +2232,14 @@ impl AutolistEngine {
                 report.skipped_invalid += 1;
                 continue;
             };
+            if item.source == EntrySource::Auto && g.cfg.is_excluded_domain(&norm) {
+                report.skipped_invalid += 1;
+                continue;
+            }
+            let Ok(trimmed_ob) = validate_outbound_tag(&item.outbound) else {
+                report.skipped_invalid += 1;
+                continue;
+            };
             let Some(expires_at_mono_ms) = compute_imported_deadline_ms(
                 now_mono_ms,
                 now_unix_secs,
@@ -2188,13 +2250,10 @@ impl AutolistEngine {
                 report.skipped_expired += 1;
                 continue;
             };
-            let outbound = {
-                let trimmed = item.outbound.trim();
-                if trimmed.is_empty() || trimmed == g.cfg.target_outbound {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                }
+            let outbound = if trimmed_ob.is_empty() || trimmed_ob == g.cfg.target_outbound {
+                None
+            } else {
+                Some(trimmed_ob.to_string())
             };
             let entry = ActiveEntry {
                 source: item.source,
@@ -2221,6 +2280,10 @@ impl AutolistEngine {
                 report.skipped_invalid += 1;
                 continue;
             }
+            let Ok(trimmed_ob) = validate_outbound_tag(&item.outbound) else {
+                report.skipped_invalid += 1;
+                continue;
+            };
             let Some(expires_at_mono_ms) = compute_imported_deadline_ms(
                 now_mono_ms,
                 now_unix_secs,
@@ -2231,13 +2294,10 @@ impl AutolistEngine {
                 report.skipped_expired += 1;
                 continue;
             };
-            let outbound = {
-                let trimmed = item.outbound.trim();
-                if trimmed.is_empty() || trimmed == g.cfg.target_outbound {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                }
+            let outbound = if trimmed_ob.is_empty() || trimmed_ob == g.cfg.target_outbound {
+                None
+            } else {
+                Some(trimmed_ob.to_string())
             };
             let entry = ActiveEntry {
                 source: item.source,
@@ -2264,6 +2324,12 @@ impl AutolistEngine {
 
     /// Parses a JSON snapshot string and imports it into the engine.
     pub fn import_snapshot_json(&self, raw: &str, replace: bool) -> Result<AutolistImportReport> {
+        if raw.len() > MAX_AUTOLIST_SNAPSHOT_BYTES {
+            bail!(
+                "autolist snapshot JSON exceeds maximum size of {} bytes",
+                MAX_AUTOLIST_SNAPSHOT_BYTES
+            );
+        }
         let snap: AutolistSnapshot = serde_json::from_str(raw)?;
         self.import_snapshot(&snap, replace)
     }
@@ -2299,10 +2365,13 @@ fn compute_imported_deadline_ms(
     match (expires_at_unix, ttl_remaining_secs) {
         (None, None) => Some(None),
         (Some(exp), rem_opt) => {
-            let clocks_synced = now_unix_secs >= MIN_SYNCED_UNIX_SECS
-                && generated_at_unix >= MIN_SYNCED_UNIX_SECS
-                && now_unix_secs >= generated_at_unix;
-            let rem_secs = if clocks_synced {
+            let now_synced = now_unix_secs >= MIN_SYNCED_UNIX_SECS;
+            let exp_synced = exp >= MIN_SYNCED_UNIX_SECS;
+            let gen_synced = generated_at_unix >= MIN_SYNCED_UNIX_SECS;
+            let rem_secs = if now_synced
+                && exp_synced
+                && (!gen_synced || now_unix_secs >= generated_at_unix)
+            {
                 if exp <= now_unix_secs {
                     return None;
                 }
@@ -2313,8 +2382,21 @@ fn compute_imported_deadline_ms(
                 }
             } else {
                 // Either exported or imported before router NTP sync (1970 epoch) or clock stepped
-                // backward: fall back to relative `ttl_remaining_secs` or `exp - generated_at_unix`.
-                rem_opt.unwrap_or_else(|| exp.saturating_sub(generated_at_unix))
+                // backward: only subtract `exp - generated_at_unix` when both share the same clock
+                // domain, preventing a 10-year TTL fabrication when `generated_at_unix == 0`.
+                let same_domain = exp_synced == gen_synced;
+                match (rem_opt, same_domain) {
+                    (Some(r), true) => {
+                        let wall_delta = exp.saturating_sub(generated_at_unix);
+                        if wall_delta == 0 {
+                            return None;
+                        }
+                        r.min(wall_delta)
+                    }
+                    (Some(r), false) => r,
+                    (None, true) => exp.saturating_sub(generated_at_unix),
+                    (None, false) => return None,
+                }
             };
             if rem_secs == 0 {
                 return None;
@@ -3212,5 +3294,167 @@ mod tests {
             0,
             "peek_route must not increment total_route_hits"
         );
+    }
+
+    #[test]
+    fn autolist_hardening_lru_bounds_clock_domains_excluded_import_and_tag_caps() {
+        // 1. Unbounded LRU capacities rejected by try_new and clamped safely by new (no OOM/panic).
+        for bad_cfg in [
+            {
+                let mut c = test_cfg();
+                c.max_active_domains = usize::MAX;
+                c
+            },
+            {
+                let mut c = test_cfg();
+                c.max_active_ips = MAX_AUTOLIST_ACTIVE_IPS + 1;
+                c
+            },
+            {
+                let mut c = test_cfg();
+                c.max_suspects = MAX_AUTOLIST_SUSPECTS + 1;
+                c
+            },
+            {
+                let mut c = test_cfg();
+                c.max_cooldowns = MAX_AUTOLIST_COOLDOWNS + 1;
+                c
+            },
+        ] {
+            assert!(AutolistEngine::try_new(bad_cfg.clone()).is_err());
+            let clamped = AutolistEngine::new(bad_cfg);
+            {
+                let g = clamped.inner.lock().unwrap();
+                assert!(g.cfg.max_active_domains <= MAX_AUTOLIST_ACTIVE_DOMAINS);
+                assert!(g.cfg.max_active_ips <= MAX_AUTOLIST_ACTIVE_IPS);
+                assert!(g.cfg.max_suspects <= MAX_AUTOLIST_SUSPECTS);
+                assert!(g.cfg.max_cooldowns <= MAX_AUTOLIST_COOLDOWNS);
+            }
+        }
+
+        // Unmasked `target_outbound` validation on otherwise valid configs:
+        // `try_new` rejects overlong or control-char tags; `new` falls back to `"proxy"`.
+        for bad_target in [
+            "x".repeat(MAX_AUTOLIST_OUTBOUND_TAG_LEN + 1),
+            "bad\ntag".to_string(),
+        ] {
+            let mut c = test_cfg();
+            c.target_outbound = bad_target;
+            assert!(AutolistEngine::try_new(c.clone()).is_err());
+            let fallback = AutolistEngine::new(c);
+            assert_eq!(fallback.target_outbound(), "proxy");
+        }
+
+        // Worst-case cap alignment: a 100%-full engine at `MAX_AUTOLIST_*` caps with max-length
+        // 128-byte outbound tags must serialize under `MAX_AUTOLIST_SNAPSHOT_BYTES` and round-trip.
+        let max_cfg = AutolistConfig {
+            max_active_domains: MAX_AUTOLIST_ACTIVE_DOMAINS,
+            max_active_ips: MAX_AUTOLIST_ACTIVE_IPS,
+            max_suspects: MAX_AUTOLIST_SUSPECTS,
+            max_cooldowns: MAX_AUTOLIST_COOLDOWNS,
+            ..test_cfg()
+        };
+        let full_eng = AutolistEngine::with_manual_clock(max_cfg.clone(), 1_000, 1_750_000_000);
+        let max_tag = "t".repeat(MAX_AUTOLIST_OUTBOUND_TAG_LEN);
+        for i in 0..MAX_AUTOLIST_ACTIVE_DOMAINS {
+            let dom = format!("d{i:04}.{}.example.com", "a".repeat(60));
+            full_eng
+                .add_domain(&dom, Some(3600), Some(&max_tag))
+                .unwrap();
+        }
+        for i in 0..MAX_AUTOLIST_ACTIVE_IPS {
+            let ip = IpAddr::V4(Ipv4Addr::new(
+                198,
+                51,
+                ((i >> 8) as u8).saturating_add(1),
+                (i & 0xFF) as u8,
+            ));
+            full_eng.add_ip(ip, Some(3600), Some(&max_tag)).unwrap();
+        }
+        for i in 0..MAX_AUTOLIST_SUSPECTS {
+            let dom = format!("s{i:04}.{}.suspect.test", "b".repeat(60));
+            full_eng.record_failure(Some(&dom), None, DpiFailureKind::TcpRstAfterClientHello);
+        }
+        let full_json = full_eng.export_snapshot_json().unwrap();
+        assert!(
+            full_json.len() <= MAX_AUTOLIST_SNAPSHOT_BYTES,
+            "full snapshot ({} bytes) must fit within MAX_AUTOLIST_SNAPSHOT_BYTES ({})",
+            full_json.len(),
+            MAX_AUTOLIST_SNAPSHOT_BYTES
+        );
+        let reloaded = AutolistEngine::with_manual_clock(max_cfg, 1_000, 1_750_000_000);
+        let rep_full = reloaded.import_snapshot_json(&full_json, true).unwrap();
+        assert_eq!(rep_full.imported_domains, MAX_AUTOLIST_ACTIVE_DOMAINS);
+        assert_eq!(rep_full.imported_ips, MAX_AUTOLIST_ACTIVE_IPS);
+
+        // 2. Clock-domain mismatch in `compute_imported_deadline_ms` never fabricates 10-year TTL.
+        // Expired wall-clock entry with `generated_at_unix == 0` and `rem == None` -> skipped (`None`).
+        assert_eq!(
+            compute_imported_deadline_ms(1_000, 1_750_000_000, 0, Some(1_700_000_000), None),
+            None
+        );
+        // Live wall-clock entry with `generated_at_unix == 0` and `rem == None` -> exact 60s remaining.
+        assert_eq!(
+            compute_imported_deadline_ms(1_000, 1_750_000_000, 0, Some(1_750_000_060), None),
+            Some(Some(1_000 + 60_000))
+        );
+        // Unsynced router (`now < MIN_SYNCED`) + mismatched `gen == 0` & synced `exp` + `rem == None` -> `None`.
+        assert_eq!(
+            compute_imported_deadline_ms(1_000, 120, 0, Some(1_750_000_060), None),
+            None
+        );
+        // Same clock domain (`now < MIN_SYNCED`, both `gen` and `exp` synced): `rem_opt` capped by `exp - gen`.
+        assert_eq!(
+            compute_imported_deadline_ms(
+                1_000,
+                120,
+                1_750_000_000,
+                Some(1_750_000_045),
+                Some(9999)
+            ),
+            Some(Some(1_000 + 45_000))
+        );
+
+        // 3. `import_snapshot` skips `Auto` entries matching `excluded_suffixes`, keeps `Manual`.
+        let mut cfg_excl = test_cfg();
+        cfg_excl.excluded_suffixes = vec!["corp.internal".to_string()];
+        let eng_src = AutolistEngine::with_manual_clock(test_cfg(), 1_000, 1_750_000_000);
+        for _ in 0..3 {
+            eng_src.record_failure(
+                Some("app.corp.internal"),
+                None,
+                DpiFailureKind::TcpRstAfterClientHello,
+            );
+        }
+        eng_src
+            .add_domain("manual.corp.internal", Some(600), None)
+            .unwrap();
+        let snap = eng_src.snapshot();
+        let eng_dst = AutolistEngine::with_manual_clock(cfg_excl, 1_000, 1_750_000_000);
+        let rep = eng_dst.import_snapshot(&snap, true).unwrap();
+        assert_eq!(rep.imported_domains, 1);
+        assert_eq!(rep.skipped_invalid, 1);
+        assert!(!eng_dst.contains_domain("app.corp.internal"));
+        assert!(eng_dst.contains_domain("manual.corp.internal"));
+
+        // 4. Outbound tag length cap & snapshot JSON size cap.
+        let long_ob = "o".repeat(MAX_AUTOLIST_OUTBOUND_TAG_LEN + 1);
+        assert!(
+            eng_dst
+                .add_domain("ok.example.com", None, Some(&long_ob))
+                .is_err()
+        );
+        assert!(
+            eng_dst
+                .add_ip("93.184.216.34".parse().unwrap(), None, Some(&long_ob))
+                .is_err()
+        );
+        assert!(
+            eng_dst
+                .add_domain("ok.example.com", None, Some("bad\ntag"))
+                .is_err()
+        );
+        let oversized_json = " ".repeat(MAX_AUTOLIST_SNAPSHOT_BYTES + 1);
+        assert!(eng_dst.import_snapshot_json(&oversized_json, true).is_err());
     }
 }

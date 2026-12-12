@@ -218,8 +218,27 @@ fn parse_fwmark(raw: &str) -> Result<u32> {
     }
 }
 
+const MAX_CONFIG_FILE_BYTES: u64 = 256 * 1024;
+const MAX_STATE_FILE_BYTES: u64 = awgm_router::autolist::MAX_AUTOLIST_SNAPSHOT_BYTES as u64;
+
+fn read_file_to_string_bounded(path: &Path, max_bytes: u64) -> Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    let mut buf = Vec::new();
+    limited.read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        bail!(
+            "file '{}' exceeds maximum size of {} bytes",
+            path.display(),
+            max_bytes
+        );
+    }
+    String::from_utf8(buf).with_context(|| format!("file '{}' is not valid UTF-8", path.display()))
+}
+
 fn parse_autolist_config_file(path: &Path) -> Result<AutolistConfig> {
-    let raw = std::fs::read_to_string(path)
+    let raw = read_file_to_string_bounded(path, MAX_CONFIG_FILE_BYTES)
         .with_context(|| format!("read autolist config '{}'", path.display()))?;
     let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     let cfg: AutolistConfig = serde_json::from_str(trimmed)
@@ -1078,7 +1097,7 @@ async fn cmd_serve(args: &[String], version: &str) -> Result<()> {
     if let Some(sp) = state_path.as_ref()
         && sp.exists()
     {
-        match std::fs::read_to_string(sp) {
+        match read_file_to_string_bounded(sp, MAX_STATE_FILE_BYTES) {
             Ok(raw) => {
                 let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
                 match serde_json::from_str::<awgm_router::autolist::AutolistSnapshot>(trimmed) {
