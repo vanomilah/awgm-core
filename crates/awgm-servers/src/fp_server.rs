@@ -5443,10 +5443,10 @@ mod tests {
                 allow_private: true,
                 allow_fakeip: false,
             },
-            max_global_buf_bytes: 32,
             ..Default::default()
         };
         let srv = FpServer::new(cfg, guard, Arc::new(DirectTestOutbound)).unwrap();
+        srv.budget.set_max(32);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let srv_addr = listener.local_addr().unwrap();
         let stop = CancellationToken::new();
@@ -5657,7 +5657,7 @@ mod tests {
                     max_ips: 0,
                 },
             ],
-            trusted_proxies: vec!["127.0.0.0/8".parse().unwrap()],
+            trusted_proxies: vec!["127.0.0.1".parse().unwrap()],
             acl: DestinationAcl {
                 allow_private: true,
                 allow_fakeip: false,
@@ -5782,7 +5782,7 @@ mod tests {
                 uuid: uuid_a,
                 max_ips: 0,
             }],
-            trusted_proxies: vec!["127.0.0.0/8".parse().unwrap()],
+            trusted_proxies: vec!["127.0.0.1".parse().unwrap()],
             acl: DestinationAcl {
                 allow_private: true,
                 allow_fakeip: false,
@@ -5838,7 +5838,7 @@ mod tests {
                 uuid: uuid_a,
                 max_ips: 0,
             }],
-            trusted_proxies: vec!["127.0.0.0/8".parse().unwrap()],
+            trusted_proxies: vec!["127.0.0.1".parse().unwrap()],
             acl: DestinationAcl {
                 allow_private: true,
                 allow_fakeip: false,
@@ -5902,10 +5902,10 @@ mod tests {
                 allow_private: true,
                 allow_fakeip: false,
             },
-            max_global_buf_bytes: 20,
             ..Default::default()
         };
         let srv = FpServer::new(cfg, guard, Arc::new(DirectTestOutbound)).unwrap();
+        srv.budget.set_max(20);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let srv_addr = listener.local_addr().unwrap();
         let stop = CancellationToken::new();

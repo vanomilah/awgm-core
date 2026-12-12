@@ -6135,7 +6135,7 @@ mod tests {
         // 2 complete records ending within 2 bytes of MAX_S2C_DEST_BYTES + 2 partial header bytes
         // -> must complete immediately instead of returning NeedMore and dropping at the 17 KiB cap.
         let prefix_len = 5 + sh.len() + 6;
-        let first_payload = 40usize;
+        let first_payload = 8_000usize;
         let second_payload = MAX_S2C_DEST_BYTES - prefix_len - (5 + first_payload) - 5 - 2;
         let mut near_cap = make_flight(&[first_payload, second_payload]);
         near_cap.extend_from_slice(&[TLS_REC_APPDATA, 0x03]);
