@@ -261,7 +261,7 @@ fn build_wg_target_meta(
     }
     if !cfg.targets.is_empty() {
         let mut included = 0usize;
-        for t in &cfg.targets {
+        for t in cfg.targets.iter() {
             if cfg.is_excluded(t.endpoint) {
                 continue;
             }

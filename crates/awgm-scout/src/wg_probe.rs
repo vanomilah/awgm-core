@@ -358,11 +358,16 @@ async fn send_handshake_burst(
             let _ = sock.send(pkt).await;
         }
     }
-    if awg.jc > 0 && awg.jmax > 0 {
+    let mut jmin = awg.jmin.min(1280);
+    let mut jmax = awg.jmax.min(1280);
+    if jmax < jmin {
+        std::mem::swap(&mut jmin, &mut jmax);
+    }
+    if awg.jc > 0 && jmax > 0 {
         let mut junk = [0u8; 1280];
-        let span = u64::from(awg.jmax - awg.jmin) + 1;
+        let span = u64::from(jmax - jmin) + 1;
         for _ in 0..awg.jc {
-            let len = usize::from(awg.jmin) + (rng.next_u64() % span) as usize;
+            let len = usize::from(jmin) + (rng.next_u64() % span) as usize;
             if len == 0 {
                 continue;
             }
@@ -492,49 +497,71 @@ async fn probe_single_wg(
     let mut tx_buf = Vec::with_capacity(1536);
 
     // ---- Stage 1: CS_HS ----
-    send_handshake_burst(&sock, &ctx.awg, &init_pkt, &mut rng).await;
-    let mut t_hs_sent = Instant::now();
-    let hs_deadline = TokioInstant::now() + timeout;
-    let mut hs_retx_at = Some(TokioInstant::now() + timeout / 2);
-    let handshake_ms: i64;
+    let handshake_ms: i64 = {
+        send_handshake_burst(&sock, &ctx.awg, &init_pkt, &mut rng).await;
+        let mut t_hs_sent = Instant::now();
+        let mut prev_hs: Option<(WgHandshake, Instant)> = None;
+        let hs_deadline = TokioInstant::now() + timeout;
+        let mut hs_retx_at = Some(TokioInstant::now() + timeout / 2);
 
-    loop {
-        let next_wake = match hs_retx_at {
-            Some(r) if r < hs_deadline => r,
-            _ => hs_deadline,
-        };
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return ProbeResult::Cancelled,
-            _ = sleep_until(next_wake) => {
-                let now = TokioInstant::now();
-                if now >= hs_deadline {
-                    return ProbeResult::HandshakeFailed;
+        loop {
+            let next_wake = match hs_retx_at {
+                Some(r) if r < hs_deadline => r,
+                _ => hs_deadline,
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return ProbeResult::Cancelled,
+                _ = sleep_until(next_wake) => {
+                    let now = TokioInstant::now();
+                    if now >= hs_deadline {
+                        return ProbeResult::HandshakeFailed;
+                    }
+                    if let Some(r) = hs_retx_at
+                        && now >= r
+                    {
+                        hs_retx_at = None;
+                        // Build a fresh Message 1 with a strictly newer TAI64N timestamp so strict
+                        // WireGuard responders do not drop the retry as a timestamp replay, while
+                        // retaining the prior handshake state + timestamp for a delayed first reply.
+                        let retry_tai = ctx.tai64n.now();
+                        if let Ok((retry_hs, retry_init_pkt)) = WgHandshake::initiate(
+                            &cand.identity,
+                            idx_guard.idx,
+                            cand.reserved,
+                            &retry_tai,
+                        ) {
+                            prev_hs = Some((std::mem::replace(&mut hs, retry_hs), t_hs_sent));
+                            send_handshake_burst(&sock, &ctx.awg, &retry_init_pkt, &mut rng).await;
+                            t_hs_sent = Instant::now();
+                        } else {
+                            send_handshake_burst(&sock, &ctx.awg, &init_pkt, &mut rng).await;
+                        }
+                    }
                 }
-                if let Some(r) = hs_retx_at
-                    && now >= r
-                {
-                    hs_retx_at = None;
-                    send_handshake_burst(&sock, &ctx.awg, &init_pkt, &mut rng).await;
-                    t_hs_sent = Instant::now();
-                }
-            }
-            res = sock.recv(&mut rx_buf) => {
-                match res {
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(_) => return ProbeResult::HandshakeFailed,
-                    Ok(n) => {
-                        if n == WG_RESP_SIZE && rx_buf[0] == 2
-                            && hs.consume_response(&cand.identity, &rx_buf[..n]).is_ok()
-                        {
-                            handshake_ms = t_hs_sent.elapsed().as_millis() as i64;
-                            break;
+                res = sock.recv(&mut rx_buf) => {
+                    match res {
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => return ProbeResult::HandshakeFailed,
+                        Ok(n) => {
+                            if n == WG_RESP_SIZE && rx_buf[0] == 2 {
+                                if hs.consume_response(&cand.identity, &rx_buf[..n]).is_ok() {
+                                    break t_hs_sent.elapsed().as_millis() as i64;
+                                }
+                                if let Some((mut old_hs, old_t)) = prev_hs.take() {
+                                    if old_hs.consume_response(&cand.identity, &rx_buf[..n]).is_ok() {
+                                        hs = old_hs;
+                                        break old_t.elapsed().as_millis() as i64;
+                                    }
+                                    prev_hs = Some((old_hs, old_t));
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-    }
+    };
 
     // ---- Stage 2: CS_PING ----
     let mut ping_seq: u16 = 0;
@@ -815,8 +842,14 @@ async fn probe_single_wg(
                         && pi.sport == trace_tcp.dport
                     {
                         if (pi.flags & TCPF_RST) != 0 {
+                            if let Some(r) = reasm.as_ref()
+                                && let Some(parsed) = parse_cf_trace_http(r.contiguous())
+                            {
+                                trace = parsed;
+                            }
                             trace_tcp.state = TcpState::Done;
                             trace_done = true;
+                            trace_ok = !trace.colo.is_empty();
                         } else if trace_tcp.state == TcpState::SynSent {
                             if (pi.flags & (TCPF_SYN | TCPF_ACK)) == (TCPF_SYN | TCPF_ACK)
                                 && pi.ack == trace_tcp.iss.wrapping_add(1)
@@ -1485,6 +1518,8 @@ mod tests {
         tg_accept: bool,
         drop_durability_after: Option<usize>,
         drop_round0_tail: bool,
+        drop_first_init_require_newer_tai: bool,
+        rst_after_trace_body: bool,
     }
 
     /// Minimal Noise_IKpsk2 WireGuard responder for deterministic localhost end-to-end tests.
@@ -1504,10 +1539,16 @@ mod tests {
             let mut send_ctr = 0u64;
             let mut established = false;
             let mut dur_replied = 0usize;
+            let mut dropped_first_tai: Option<[u8; 12]> = None;
 
+            let warp_line = if cfg.warp.is_empty() {
+                String::new()
+            } else {
+                format!("warp={}\n", cfg.warp)
+            };
             let trace_body = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nfl=1f1\nh=cp.cloudflare.com\ncolo={}\nloc={}\nwarp={}\n",
-                cfg.colo, cfg.loc, cfg.warp
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nfl=1f1\nh=cp.cloudflare.com\ncolo={}\nloc={}\n{warp_line}",
+                cfg.colo, cfg.loc
             );
 
             loop {
@@ -1557,6 +1598,19 @@ mod tests {
                     let mut tai = [0u8; 12];
                     if aead_open_nonce(&k2, &wg_nonce(0), &init[88..116], &h, &mut tai).is_err() {
                         continue;
+                    }
+                    if cfg.drop_first_init_require_newer_tai {
+                        match dropped_first_tai {
+                            None => {
+                                dropped_first_tai = Some(tai);
+                                continue;
+                            }
+                            Some(first_tai) if tai <= first_tai => {
+                                // Strict WireGuard replay check: drop duplicate/stale TAI64N.
+                                continue;
+                            }
+                            Some(_) => {}
+                        }
                     }
                     let h = blake2s256_pair(&h, &init[88..116]);
 
@@ -1678,6 +1732,11 @@ mod tests {
                             let body = trace_body.as_bytes();
                             let mid = body.len() / 2;
                             let mut seg2 = vec![0u8; 512];
+                            let tail_flags = if cfg.rst_after_trace_body {
+                                TCPF_PSH | TCPF_ACK
+                            } else {
+                                TCPF_PSH | TCPF_ACK | TCPF_FIN
+                            };
                             let l2 = build_tcp(
                                 &mut seg2,
                                 pi.dst,
@@ -1687,7 +1746,7 @@ mod tests {
                                 pi.sport,
                                 7001 + mid as u32,
                                 pi.seq.wrapping_add(pi.data.len() as u32),
-                                TCPF_PSH | TCPF_ACK | TCPF_FIN,
+                                tail_flags,
                                 0,
                                 &body[mid..],
                             );
@@ -1709,6 +1768,24 @@ mod tests {
                             seg1.truncate(l1);
                             replies.push(seg2);
                             replies.push(seg1);
+                            if cfg.rst_after_trace_body {
+                                let mut rst = vec![0u8; 64];
+                                let lr = build_tcp(
+                                    &mut rst,
+                                    pi.dst,
+                                    pi.src,
+                                    6,
+                                    pi.dport,
+                                    pi.sport,
+                                    7001 + body.len() as u32,
+                                    pi.seq.wrapping_add(pi.data.len() as u32),
+                                    TCPF_RST | TCPF_ACK,
+                                    0,
+                                    &[],
+                                );
+                                rst.truncate(lr);
+                                replies.push(rst);
+                            }
                         }
                     }
 
@@ -1756,6 +1833,8 @@ mod tests {
             tg_accept: true,
             drop_durability_after: None,
             drop_round0_tail: false,
+            drop_first_init_require_newer_tai: false,
+            rst_after_trace_body: false,
         })
         .await;
         let (addr_dme, h2) = spawn_mock_wg_server(MockResponderConfig {
@@ -1768,6 +1847,8 @@ mod tests {
             tg_accept: true,
             drop_durability_after: None,
             drop_round0_tail: false,
+            drop_first_init_require_newer_tai: false,
+            rst_after_trace_body: false,
         })
         .await;
         let (addr_torn, h3) = spawn_mock_wg_server(MockResponderConfig {
@@ -1780,6 +1861,8 @@ mod tests {
             tg_accept: true,
             drop_durability_after: Some(0),
             drop_round0_tail: false,
+            drop_first_init_require_newer_tai: false,
+            rst_after_trace_body: false,
         })
         .await;
 
@@ -1888,6 +1971,8 @@ mod tests {
             tg_accept: true,
             drop_durability_after: None,
             drop_round0_tail: true,
+            drop_first_init_require_newer_tai: false,
+            rst_after_trace_body: false,
         })
         .await;
         let (addr2, h2) = spawn_mock_wg_server(MockResponderConfig {
@@ -1900,6 +1985,8 @@ mod tests {
             tg_accept: true,
             drop_durability_after: None,
             drop_round0_tail: false,
+            drop_first_init_require_newer_tai: false,
+            rst_after_trace_body: false,
         })
         .await;
 
@@ -1997,5 +2084,122 @@ mod tests {
         assert_eq!(done["type"], "done");
         assert_eq!(done["aborted"], true);
         assert_eq!(done["scanned"], 0);
+    }
+
+    #[tokio::test]
+    async fn send_handshake_burst_clamps_out_of_range_and_inverted_jmin_jmax() {
+        let srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = srv.local_addr().unwrap();
+        let cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        cli.connect(addr).await.unwrap();
+
+        // 1. Both > 1280 -> clamped to 1280
+        let awg_clamped = AwgConfig {
+            jc: 2,
+            jmin: 2000,
+            jmax: 1500,
+            init_pkts: Default::default(),
+        };
+        let init_pkt = [0x5Au8; WG_INIT_SIZE];
+        let mut rng = SplitMix64::new(9);
+        send_handshake_burst(&cli, &awg_clamped, &init_pkt, &mut rng).await;
+
+        let mut buf = [0u8; 2048];
+        for i in 0..3 {
+            let n = tokio::time::timeout(Duration::from_secs(1), srv.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            if i < 2 {
+                assert_eq!(n, 1280);
+            } else {
+                assert_eq!(n, WG_INIT_SIZE);
+                assert_eq!(&buf[..n], &init_pkt);
+            }
+        }
+
+        // 2. Inverted after clamping (jmin=2000 -> 1280, jmax=100 -> 100) exercises the swap branch
+        let awg_inverted = AwgConfig {
+            jc: 4,
+            jmin: 2000,
+            jmax: 100,
+            init_pkts: Default::default(),
+        };
+        send_handshake_burst(&cli, &awg_inverted, &init_pkt, &mut rng).await;
+        for i in 0..5 {
+            let n = tokio::time::timeout(Duration::from_secs(1), srv.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            if i < 4 {
+                assert!((100..=1280).contains(&n), "unexpected junk len {n}");
+            } else {
+                assert_eq!(n, WG_INIT_SIZE);
+                assert_eq!(&buf[..n], &init_pkt);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stage1_retry_uses_fresh_tai64n_and_stage3_rst_preserves_trace() {
+        let client_priv = [0x81u8; 32];
+        let client_pub = x25519_public(&client_priv);
+        let server_priv = [0x82u8; 32];
+        let server_pub = x25519_public(&server_priv);
+        let psk = [0x83u8; 32];
+
+        // Omit `warp=` so `trace.has_all()` stays false on body arrival and ONLY the
+        // `TCPF_RST` finalization branch sets `trace_done = true; trace_ok = true;`.
+        let (addr, h_srv) = spawn_mock_wg_server(MockResponderConfig {
+            server_priv,
+            client_pub,
+            psk,
+            colo: "HEL".into(),
+            loc: "FI".into(),
+            warp: String::new(),
+            tg_accept: false,
+            drop_durability_after: None,
+            drop_round0_tail: false,
+            drop_first_init_require_newer_tai: true,
+            rst_after_trace_body: true,
+        })
+        .await;
+
+        let b64 = |k: &[u8; 32]| base64::engine::general_purpose::STANDARD.encode(k);
+        let json_cfg = format!(
+            r#"{{
+                "private_key": "{}",
+                "peer_public_key": "{}",
+                "preshared_key": "{}",
+                "endpoints": ["{}"],
+                "timeout_ms": 600,
+                "probe_trace": true,
+                "require_trace": true,
+                "probe_tg": false,
+                "durability_pings": 0
+            }}"#,
+            b64(&client_priv),
+            b64(&server_pub),
+            b64(&psk),
+            addr,
+        );
+        let cfg = parse_config_bytes(json_cfg.as_bytes()).unwrap();
+        let sink_buf = Arc::new(Mutex::new(Vec::new()));
+        let writer = ScoutEventWriter::new(Box::new(SharedSink(Arc::clone(&sink_buf))));
+        assert_eq!(
+            run_wg_scan(&cfg, &writer, CancellationToken::new()).await,
+            ScoutExitCode::Ok
+        );
+        h_srv.abort();
+
+        let raw = String::from_utf8(sink_buf.lock().unwrap().clone()).unwrap();
+        let events: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let hits: Vec<&serde_json::Value> = events.iter().filter(|e| e["type"] == "hit").collect();
+        assert_eq!(hits.len(), 1, "events: {raw}");
+        assert_eq!(hits[0]["colo"], "HEL");
+        assert_eq!(hits[0]["loc"], "FI");
     }
 }

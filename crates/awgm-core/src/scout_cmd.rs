@@ -9,13 +9,14 @@ use awgm_scout::events::ScoutEventWriter;
 use awgm_scout::run_scout;
 use awgm_scout::selftest::run_selftest;
 
-fn print_scout_help() {
+fn print_scout_help() -> std::io::Result<()> {
     let mut out = std::io::stdout().lock();
-    let _ = writeln!(
+    writeln!(
         out,
         "usage: awgm-warpscout [--version|--selftest] < config.json\n\
          Reads the scan configuration as one JSON object from stdin; emits JSON Lines."
-    );
+    )?;
+    out.flush()
 }
 
 /// Install OS termination signal handlers synchronously inside the Tokio runtime BEFORE
@@ -153,6 +154,26 @@ async fn read_bounded_stdin(cancel: &CancellationToken) -> StdinReadOutcome {
 /// Entry point for both `awgm-core scout [...]` and direct `awgm-warpscout` symlink invocation.
 pub fn cmd_scout_sync(args: &[String]) -> ScoutExitCode {
     if let Some(arg) = args.first() {
+        let recognized = matches!(
+            arg.as_str(),
+            "--version" | "-v" | "--selftest" | "--help" | "-h"
+        );
+        if !recognized {
+            let mut err = std::io::stderr().lock();
+            let _ = writeln!(
+                err,
+                "unknown argument: {arg} (configuration is read from stdin only)"
+            );
+            return ScoutExitCode::ConfigErr;
+        }
+        if let Some(extra) = args.get(1) {
+            let mut err = std::io::stderr().lock();
+            let _ = writeln!(
+                err,
+                "unexpected extra argument: {extra} (configuration is read from stdin only)"
+            );
+            return ScoutExitCode::ConfigErr;
+        }
         match arg.as_str() {
             "--version" | "-v" => {
                 let mut out = std::io::stdout().lock();
@@ -173,17 +194,12 @@ pub fn cmd_scout_sync(args: &[String]) -> ScoutExitCode {
                 };
             }
             "--help" | "-h" => {
-                print_scout_help();
+                if print_scout_help().is_err() {
+                    return ScoutExitCode::StdoutErr;
+                }
                 return ScoutExitCode::Ok;
             }
-            other => {
-                let mut err = std::io::stderr().lock();
-                let _ = writeln!(
-                    err,
-                    "unknown argument: {other} (configuration is read from stdin only)"
-                );
-                return ScoutExitCode::ConfigErr;
-            }
+            _ => unreachable!(),
         }
     }
 
@@ -283,6 +299,18 @@ mod tests {
         assert_eq!(cmd_scout_sync(&s(&["--help"])), ScoutExitCode::Ok);
         assert_eq!(cmd_scout_sync(&s(&["-h"])), ScoutExitCode::Ok);
         assert_eq!(cmd_scout_sync(&s(&["--unknown"])), ScoutExitCode::ConfigErr);
+        assert_eq!(
+            cmd_scout_sync(&s(&["--version", "--extra"])),
+            ScoutExitCode::ConfigErr
+        );
+        assert_eq!(
+            cmd_scout_sync(&s(&["--selftest", "extra"])),
+            ScoutExitCode::ConfigErr
+        );
+        assert_eq!(
+            cmd_scout_sync(&s(&["--help", "extra"])),
+            ScoutExitCode::ConfigErr
+        );
     }
 
     #[test]

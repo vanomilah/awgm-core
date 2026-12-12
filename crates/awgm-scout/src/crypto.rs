@@ -335,6 +335,7 @@ pub struct WgIdentity {
     psk: [u8; 32],
     static_shared: [u8; 32],
     mac1_key: [u8; 32],
+    local_mac1_key: [u8; 32],
     c0: [u8; 32],
     h0: [u8; 32],
 }
@@ -345,9 +346,21 @@ impl Drop for WgIdentity {
         zeroize_bytes(&mut self.psk);
         zeroize_bytes(&mut self.static_shared);
         zeroize_bytes(&mut self.mac1_key);
+        zeroize_bytes(&mut self.local_mac1_key);
         zeroize_bytes(&mut self.c0);
         zeroize_bytes(&mut self.h0);
     }
+}
+
+fn ct_eq_16(a: &[u8; 16], b: &[u8]) -> bool {
+    if b.len() != 16 {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= a[i] ^ b[i];
+    }
+    std::hint::black_box(diff) == 0
 }
 
 impl WgIdentity {
@@ -357,6 +370,7 @@ impl WgIdentity {
             bail!("degenerate X25519 static shared secret");
         };
         let mac1_key = blake2s256_pair(WG_LABEL_MAC1, peer_pub);
+        let local_mac1_key = blake2s256_pair(WG_LABEL_MAC1, &static_pub);
         let c0 = blake2s256(WG_CONSTRUCTION);
         let h_id = blake2s256_pair(&c0, WG_IDENTIFIER);
         let h0 = blake2s256_pair(&h_id, peer_pub);
@@ -367,6 +381,7 @@ impl WgIdentity {
             psk: *psk,
             static_shared,
             mac1_key,
+            local_mac1_key,
             c0,
             h0,
         })
@@ -482,12 +497,28 @@ impl WgHandshake {
 
     /// Consume a 92-byte WireGuard Message 2 (Handshake Response) and derive transport keys.
     pub fn consume_response(&mut self, id: &WgIdentity, raw_pkt: &[u8]) -> Result<()> {
+        if self.established {
+            bail!("WG handshake already completed");
+        }
         if raw_pkt.len() != WG_RESP_SIZE || raw_pkt[0] != 2 {
             bail!("not a valid WG response frame");
         }
         let receiver = u32::from_le_bytes([raw_pkt[8], raw_pkt[9], raw_pkt[10], raw_pkt[11]]);
         if receiver != self.local_idx {
             bail!("WG response receiver index mismatch");
+        }
+        // Verify WireGuard Message 2 `mac1` before performing X25519 DH, normalizing
+        // non-zero WARP `reserved` bytes [1..4] to zero before MAC calculation.
+        let expected_mac1 = if raw_pkt[1..4] != [0, 0, 0] {
+            let mut normalized = [0u8; 60];
+            normalized.copy_from_slice(&raw_pkt[..60]);
+            normalized[1..4].fill(0);
+            blake2s128_mac(&id.local_mac1_key, &normalized)
+        } else {
+            blake2s128_mac(&id.local_mac1_key, &raw_pkt[..60])
+        };
+        if !ct_eq_16(&expected_mac1, &raw_pkt[60..76]) {
+            bail!("WG response mac1 verification failed");
         }
         let sender = u32::from_le_bytes([raw_pkt[4], raw_pkt[5], raw_pkt[6], raw_pkt[7]]);
         let mut resp_e_pub = [0u8; 32];
@@ -648,5 +679,71 @@ mod tests {
         );
         assert!(decode_hex_lenient("abc", 16).is_err());
         assert!(decode_hex_lenient("aabbcc", 2).is_err());
+    }
+
+    #[test]
+    fn consume_response_verifies_mac1_with_reserved_and_rejects_reuse() {
+        let client_priv = [0x11u8; 32];
+        let server_priv = [0x22u8; 32];
+        let server_pub = x25519_public(&server_priv);
+        let psk = [0x33u8; 32];
+        let id = WgIdentity::new(&client_priv, &server_pub, &psk).unwrap();
+        let tai = Tai64nClock::new().now();
+        let (mut hs, init_pkt) =
+            WgHandshake::initiate_with_ephemeral(&id, 0x1122_3344, [0, 0, 0], &tai, [0x44u8; 32])
+                .unwrap();
+
+        // Build matching Message 2 as responder
+        let mut e_pub = [0u8; 32];
+        e_pub.copy_from_slice(&init_pkt[8..40]);
+        let c0 = blake2s256(WG_CONSTRUCTION);
+        let h0 = blake2s256_pair(&blake2s256_pair(&c0, WG_IDENTIFIER), &server_pub);
+        let c = wg_kdf1(&c0, &e_pub);
+        let h = blake2s256_pair(&h0, &e_pub);
+        let es = x25519_dh(&server_priv, &e_pub).unwrap();
+        let (c, _) = wg_kdf2(&c, &es);
+        let h = blake2s256_pair(&h, &init_pkt[40..88]);
+        let ss = x25519_dh(&server_priv, id.static_pub()).unwrap();
+        let (c, _) = wg_kdf2(&c, &ss);
+        let h = blake2s256_pair(&h, &init_pkt[88..116]);
+
+        let resp_e_priv = [0x55u8; 32];
+        let resp_e_pub = x25519_public(&resp_e_priv);
+        let c = wg_kdf1(&c, &resp_e_pub);
+        let h = blake2s256_pair(&h, &resp_e_pub);
+        let ee = x25519_dh(&resp_e_priv, &e_pub).unwrap();
+        let c = wg_kdf1(&c, &ee);
+        let se = x25519_dh(&resp_e_priv, id.static_pub()).unwrap();
+        let c = wg_kdf1(&c, &se);
+        let (_, tau, k) = wg_kdf3(&c, &psk);
+        let h = blake2s256_pair(&h, &tau);
+
+        let mut resp = [0u8; WG_RESP_SIZE];
+        resp[0] = 2;
+        resp[4..8].copy_from_slice(&0x5566_7788u32.to_le_bytes());
+        resp[8..12].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        resp[12..44].copy_from_slice(&resp_e_pub);
+        aead_seal_nonce(&k, &wg_nonce(0), &[], &h, &mut resp[44..60]).unwrap();
+        let mac1_client = blake2s256_pair(WG_LABEL_MAC1, id.static_pub());
+        let m1 = blake2s128_mac(&mac1_client, &resp[..60]);
+        resp[60..76].copy_from_slice(&m1);
+        // Simulate WARP non-zero reserved bytes written after mac1
+        resp[1..4].copy_from_slice(&[0xAA, 0xBB, 0xCC]);
+
+        // Corrupted mac1 must be rejected BEFORE completing handshake
+        let mut bad_mac = resp;
+        bad_mac[60] ^= 0x01;
+        let err = hs.consume_response(&id, &bad_mac).unwrap_err();
+        assert!(err.to_string().contains("mac1"), "unexpected err: {err}");
+
+        // Valid response with non-zero reserved succeeds
+        hs.consume_response(&id, &resp).unwrap();
+
+        // Second call on an already-established handshake must fail immediately
+        let err2 = hs.consume_response(&id, &resp).unwrap_err();
+        assert!(
+            err2.to_string().contains("already completed"),
+            "unexpected err2: {err2}"
+        );
     }
 }
