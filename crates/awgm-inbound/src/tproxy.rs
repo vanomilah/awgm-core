@@ -541,10 +541,11 @@ async fn serve_tproxy_udp(
                         _ = &mut evict_rx => break,
                         r = dns.handle_query_with_client(&pkt, Some(peer.ip())) => r,
                     };
-                    if let Some(reply) = reply_opt
-                        && reply_sock.send(&reply).await.is_err()
-                    {
-                        break;
+                    if let Some(reply) = reply_opt {
+                        let wire = awgm_router::dns::truncate_dns_reply_for_udp(&pkt, &reply);
+                        if reply_sock.send(&wire).await.is_err() {
+                            break;
+                        }
                     }
                 }
                 return;

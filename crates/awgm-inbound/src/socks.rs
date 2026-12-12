@@ -449,11 +449,18 @@ async fn handle_socks5_udp_associate(
                             if let Some(reply) =
                                 dns.handle_query_with_client(&query, Some(client_ip)).await
                             {
-                                let mut frame = Vec::with_capacity(32 + reply.len());
+                                let mut frame = Vec::with_capacity(32 + reply.len().min(4096));
                                 frame.extend_from_slice(&[0x00, 0x00, 0x00]);
                                 if reply_target.encode_socks5(&mut frame).is_ok() {
+                                    let max_payload = 65_507usize.saturating_sub(frame.len());
+                                    let wire =
+                                        awgm_router::dns::truncate_dns_reply_for_udp_with_limit(
+                                            &query,
+                                            &reply,
+                                            max_payload,
+                                        );
                                     let _ = act_tx.try_send(());
-                                    frame.extend_from_slice(&reply);
+                                    frame.extend_from_slice(&wire);
                                     let _ = sock_tx.send_to(&frame, src).await;
                                 }
                             }

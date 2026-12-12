@@ -99,12 +99,17 @@ impl FakeIpPool {
         }
     }
 
-    pub fn allocate_v4(&self, domain: &str) -> Ipv4Addr {
+    /// Allocates or returns the cached FakeIPv4 for `domain`, returning `None` for empty,
+    /// overlong (`> 253` bytes), or control-character hostnames so LRU memory stays bounded.
+    pub fn try_allocate_v4(&self, domain: &str) -> Option<Ipv4Addr> {
         let key = normalize_domain(domain);
+        if key.is_empty() || key.len() > 253 || key.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return None;
+        }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&ip) = g.domain_to_v4.get(&key) {
             g.v4_to_domain.get(&ip);
-            return ip;
+            return Some(ip);
         }
         // L11: When at capacity, recycle the true LRU IP (never overwriting MRU slots on wrap).
         let ip = if g.v4_to_domain.len() >= g.v4_to_domain.cap().get() {
@@ -139,15 +144,25 @@ impl FakeIpPool {
             g.v4_to_domain.pop(&evicted_ip);
         }
         let _ = g.v4_net;
-        ip
+        Some(ip)
     }
 
-    pub fn allocate_v6(&self, domain: &str) -> Ipv6Addr {
+    pub fn allocate_v4(&self, domain: &str) -> Ipv4Addr {
+        self.try_allocate_v4(domain)
+            .unwrap_or_else(|| Ipv4Addr::from(u32::from(self.v4_net.network()).wrapping_add(1)))
+    }
+
+    /// Allocates or returns the cached FakeIPv6 for `domain`, returning `None` for empty,
+    /// overlong (`> 253` bytes), or control-character hostnames so LRU memory stays bounded.
+    pub fn try_allocate_v6(&self, domain: &str) -> Option<Ipv6Addr> {
         let key = normalize_domain(domain);
+        if key.is_empty() || key.len() > 253 || key.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return None;
+        }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&ip) = g.domain_to_v6.get(&key) {
             g.v6_to_domain.get(&ip);
-            return ip;
+            return Some(ip);
         }
         let ip = if g.v6_to_domain.len() >= g.v6_to_domain.cap().get() {
             let (lru_ip, lru_domain) = g.v6_to_domain.pop_lru().unwrap();
@@ -182,7 +197,12 @@ impl FakeIpPool {
             g.v6_to_domain.pop(&evicted_ip);
         }
         let _ = g.v6_net;
-        ip
+        Some(ip)
+    }
+
+    pub fn allocate_v6(&self, domain: &str) -> Ipv6Addr {
+        self.try_allocate_v6(domain)
+            .unwrap_or_else(|| Ipv6Addr::from(u128::from(self.v6_net.network()).wrapping_add(1)))
     }
 
     pub fn lookup_domain(&self, ip: IpAddr) -> Option<String> {
@@ -287,5 +307,33 @@ mod tests {
             inet6_range: "fc00::/126".to_string(),
         });
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn fakeip_rejects_empty_and_overlong_domains_without_storing() {
+        let pool = FakeIpPool::from_config(&FakeIpConfig {
+            enabled: true,
+            inet4_range: "198.18.0.0/15".to_string(),
+            inet6_range: "fc00::/18".to_string(),
+        })
+        .unwrap();
+        let overlong = format!("{}.test", "a".repeat(255));
+        assert!(pool.try_allocate_v4("").is_none());
+        assert!(pool.try_allocate_v4(".").is_none());
+        assert!(pool.try_allocate_v4(&overlong).is_none());
+        assert!(pool.try_allocate_v6("").is_none());
+        assert!(pool.try_allocate_v6(&overlong).is_none());
+
+        // Fallback `allocate_v4`/`allocate_v6` must not insert invalid domains into reverse maps
+        // and must not alias an active valid allocation (cursor starts at +2, fallback uses +1).
+        let valid_v4 = pool.allocate_v4("valid.example.com");
+        let fallback_v4 = pool.allocate_v4(&overlong);
+        assert_ne!(fallback_v4, valid_v4);
+        assert!(pool.lookup_domain(IpAddr::V4(fallback_v4)).is_none());
+
+        let valid_v6 = pool.allocate_v6("valid.example.com");
+        let fallback_v6 = pool.allocate_v6("");
+        assert_ne!(fallback_v6, valid_v6);
+        assert!(pool.lookup_domain(IpAddr::V6(fallback_v6)).is_none());
     }
 }

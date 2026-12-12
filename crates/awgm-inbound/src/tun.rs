@@ -1873,13 +1873,21 @@ fn handle_incoming_ip_packet(
                             {
                                 if let Some(reply) =
                                     dns.handle_query_with_client(&data, Some(src_ip)).await
-                                    && reply.len() <= max_udp_payload
-                                    && let Some(ip_pkt) = build_ip_udp_packet(
-                                        dst_ip, dst_port, src_ip, src_port, &reply,
-                                    )
-                                    && reply_tx.send(ip_pkt).await.is_err()
                                 {
-                                    break;
+                                    let wire =
+                                        awgm_router::dns::truncate_dns_reply_for_udp_with_limit(
+                                            &data,
+                                            &reply,
+                                            max_udp_payload,
+                                        );
+                                    if wire.len() <= max_udp_payload
+                                        && let Some(ip_pkt) = build_ip_udp_packet(
+                                            dst_ip, dst_port, src_ip, src_port, &wire,
+                                        )
+                                        && reply_tx.send(ip_pkt).await.is_err()
+                                    {
+                                        break;
+                                    }
                                 }
                             }
                         }
