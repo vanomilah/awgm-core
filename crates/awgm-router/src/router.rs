@@ -14,8 +14,8 @@ use awgm_proto::{Network, TargetAddr};
 use crate::autolist::{AutolistEngine, AutolistRouteCheck, unwrap_v4_mapped};
 use crate::fakeip::FakeIpPool;
 use crate::ruleset::{
-    RuleSetData, RuleSetMap, matches_suffix_set, normalize_host, normalize_suffix,
-    parse_ip_or_cidr, parse_port_range,
+    RuleSetData, RuleSetMap, matches_strict_subdomain_set, matches_suffix_set, normalize_host,
+    normalize_suffix, parse_ip_or_cidr, parse_port_range,
 };
 
 #[derive(Debug, Clone)]
@@ -79,6 +79,9 @@ struct SimplePredicate {
     protocols: HashSet<String>,
     domains: HashSet<String>,
     domain_suffixes: HashSet<String>,
+    /// Strict subdomain-only suffixes (leading `.example.com`, matching `*.example.com`
+    /// but not bare `example.com`), aligned with sing-box and `ruleset.rs`.
+    domain_subdomains: HashSet<String>,
     domain_keywords: Vec<String>,
     domain_regexes: Vec<Regex>,
     ip_cidrs: Vec<IpNet>,
@@ -137,7 +140,6 @@ const KNOWN_ROUTE_NON_MATCHER_KEYS: &[&str] = &[
     "override_address",
     "override_port",
     "network_strategy",
-    "network_type",
     "fallback_network_type",
     "fallback_delay",
     "udp_disable_domain_unmapping",
@@ -228,6 +230,7 @@ impl SimplePredicate {
         if !self.protocols.is_empty()
             || !self.domains.is_empty()
             || !self.domain_suffixes.is_empty()
+            || !self.domain_subdomains.is_empty()
             || !self.domain_keywords.is_empty()
             || !self.domain_regexes.is_empty()
         {
@@ -453,23 +456,46 @@ impl CompiledRule {
             }
             let mut domains = HashSet::new();
             for d in &r.domain.0 {
-                domains.insert(normalize_host(d));
+                let norm = normalize_host(d);
+                if norm.is_empty() {
+                    bail!("empty domain matcher '{d}' in route rule");
+                }
+                domains.insert(norm);
             }
             let mut domain_suffixes = HashSet::new();
+            let mut domain_subdomains = HashSet::new();
             for s in &r.domain_suffix.0 {
-                domain_suffixes.insert(normalize_suffix(s));
+                let trimmed = s.trim();
+                if let Some(sub) = trimmed.strip_prefix('.') {
+                    let norm = normalize_suffix(sub);
+                    if norm.is_empty() {
+                        bail!("empty domain_suffix matcher '{s}' in route rule");
+                    }
+                    domain_subdomains.insert(norm);
+                } else {
+                    let norm = normalize_suffix(trimmed);
+                    if norm.is_empty() {
+                        bail!("empty domain_suffix matcher '{s}' in route rule");
+                    }
+                    domain_suffixes.insert(norm);
+                }
             }
-            let domain_keywords: Vec<String> = r
-                .domain_keyword
-                .0
-                .iter()
-                .map(|k| k.trim().to_ascii_lowercase())
-                .filter(|k| !k.is_empty())
-                .collect();
+            let mut domain_keywords = Vec::with_capacity(r.domain_keyword.0.len());
+            for k in &r.domain_keyword.0 {
+                let norm = k.trim().to_ascii_lowercase();
+                if norm.is_empty() {
+                    bail!("empty domain_keyword matcher in route rule");
+                }
+                domain_keywords.push(norm);
+            }
             const MAX_ROUTE_REGEX_SIZE: usize = 256 * 1024;
             let mut domain_regexes = Vec::with_capacity(r.domain_regex.0.len());
             for pat in &r.domain_regex.0 {
-                let re = RegexBuilder::new(pat)
+                let trimmed = pat.trim();
+                if trimmed.is_empty() {
+                    bail!("empty domain_regex matcher in route rule");
+                }
+                let re = RegexBuilder::new(trimmed)
                     .case_insensitive(true)
                     .size_limit(MAX_ROUTE_REGEX_SIZE)
                     .build()
@@ -514,6 +540,7 @@ impl CompiledRule {
                 protocols,
                 domains,
                 domain_suffixes,
+                domain_subdomains,
                 domain_keywords,
                 domain_regexes,
                 ip_cidrs,
@@ -532,9 +559,10 @@ impl CompiledRule {
             .map(|s| s.trim().to_ascii_lowercase())
             .as_deref()
         {
+            None | Some("") | Some("route") => RouteAction::Route,
             Some("reject") => RouteAction::Reject,
             Some("hijack-dns") => RouteAction::HijackDns,
-            _ => RouteAction::Route,
+            Some(other) => bail!("unsupported route rule action '{other}'"),
         };
         let outbound = r
             .outbound
@@ -621,6 +649,7 @@ impl CompiledRule {
                 // Domain criteria (OR across domain, domain_suffix, domain_keyword, domain_regex)
                 let has_domain_cond = !p.domains.is_empty()
                     || !p.domain_suffixes.is_empty()
+                    || !p.domain_subdomains.is_empty()
                     || !p.domain_keywords.is_empty()
                     || !p.domain_regexes.is_empty();
                 if ok && has_domain_cond {
@@ -629,6 +658,8 @@ impl CompiledRule {
                             p.domains.contains(d)
                                 || (!p.domain_suffixes.is_empty()
                                     && matches_suffix_set(&p.domain_suffixes, d))
+                                || (!p.domain_subdomains.is_empty()
+                                    && matches_strict_subdomain_set(&p.domain_subdomains, d))
                                 || p.domain_keywords.iter().any(|kw| d.contains(kw.as_str()))
                                 || p.domain_regexes.iter().any(|re| re.is_match(d))
                         }
@@ -917,10 +948,12 @@ impl Router {
 
     /// Hot-swaps a compiled rule-set live (used by background remote `rule_set` fetchers).
     pub fn update_rule_set(&self, tag: String, data: RuleSetData) {
-        self.rule_sets
+        let old = self
+            .rule_sets
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(tag, data);
+        drop(old);
     }
 
     pub fn fakeip(&self) -> Option<&Arc<FakeIpPool>> {
@@ -1080,10 +1113,18 @@ impl Router {
         let mut out: Vec<RuleInfo> = self
             .rules
             .iter()
-            .map(|r| RuleInfo {
-                rule_type: r.summary_type.clone(),
-                payload: r.summary_payload.clone(),
-                proxy: r.outbound.clone(),
+            .filter(|r| !r.never_matches)
+            .map(|r| {
+                let proxy = match r.action {
+                    RouteAction::Route => r.outbound.clone(),
+                    RouteAction::Reject => "reject".to_string(),
+                    RouteAction::HijackDns => "hijack-dns".to_string(),
+                };
+                RuleInfo {
+                    rule_type: r.summary_type.clone(),
+                    payload: r.summary_payload.clone(),
+                    proxy,
+                }
             })
             .collect();
         out.push(RuleInfo {
@@ -1754,5 +1795,125 @@ mod tests {
             parse_sniff_timeout(Some("1.5s")),
             Duration::from_millis(1500)
         );
+    }
+
+    #[test]
+    fn route_hardening_leading_dot_suffix_network_type_actions_blank_matchers_and_rules_info() {
+        // 1. Leading-dot `domain_suffix: ".example.com"` matches subdomains ONLY, not bare apex.
+        // 2. `network_type` is an unsupported matcher and must fail closed (never widen to catch-all).
+        // 3. `rules_info()` omits disabled `never_matches` rules and reports `reject`/`hijack-dns`.
+        let cfg = Config::from_json_str(
+            r#"{
+                "outbounds": [
+                    {"type": "direct", "tag": "direct"},
+                    {"type": "block", "tag": "block"}
+                ],
+                "route": {
+                    "rules": [
+                        {"network_type": ["wifi"], "outbound": "block"},
+                        {"protocol": ["dns"], "action": "hijack-dns"},
+                        {"port": [9999], "action": "reject"},
+                        {"domain_suffix": [".strict.test", "both.test"], "outbound": "block"}
+                    ],
+                    "final": "direct"
+                }
+            }"#,
+        )
+        .unwrap();
+        let router = Router::from_config(&cfg, None).unwrap();
+
+        // Bare apex does NOT match `.strict.test`, subdomain DOES match.
+        let apex = router.route(&MatchContext {
+            inbound: "tun-in".to_string(),
+            network: Network::Tcp,
+            source_ip: None,
+            target: TargetAddr::Domain("strict.test".to_string(), 443),
+            protocol: None,
+            sniffed_domain: None,
+        });
+        assert_eq!(apex.outbound, "direct");
+        let sub = router.route(&MatchContext {
+            inbound: "tun-in".to_string(),
+            network: Network::Tcp,
+            source_ip: None,
+            target: TargetAddr::Domain("a.strict.test".to_string(), 443),
+            protocol: None,
+            sniffed_domain: None,
+        });
+        assert_eq!(sub.outbound, "block");
+
+        // Non-dotted `both.test` matches both apex and subdomain.
+        let both_apex = router.route(&MatchContext {
+            inbound: "tun-in".to_string(),
+            network: Network::Tcp,
+            source_ip: None,
+            target: TargetAddr::Domain("both.test".to_string(), 443),
+            protocol: None,
+            sniffed_domain: None,
+        });
+        assert_eq!(both_apex.outbound, "block");
+        let both_sub = router.route(&MatchContext {
+            inbound: "tun-in".to_string(),
+            network: Network::Tcp,
+            source_ip: None,
+            target: TargetAddr::Domain("sub.both.test".to_string(), 443),
+            protocol: None,
+            sniffed_domain: None,
+        });
+        assert_eq!(both_sub.outbound, "block");
+
+        // `needs_sniff` is true when `.strict.test` is the only domain rule.
+        let strict_only = Config::from_json_str(
+            r#"{
+                "outbounds": [{"type": "direct", "tag": "direct"}, {"type": "block", "tag": "block"}],
+                "route": {
+                    "rules": [{"domain_suffix": [".onlysub.test"], "outbound": "block"}],
+                    "final": "direct"
+                }
+            }"#,
+        )
+        .unwrap();
+        let r_strict = Router::from_config(&strict_only, None).unwrap();
+        let dec_ip = r_strict.route(&MatchContext {
+            inbound: "tun-in".to_string(),
+            network: Network::Tcp,
+            source_ip: None,
+            target: TargetAddr::Ip("93.184.216.34:443".parse().unwrap()),
+            protocol: None,
+            sniffed_domain: None,
+        });
+        assert!(dec_ip.needs_sniff);
+
+        // `rules_info()` omits disabled `network_type` rule and reports action names cleanly.
+        let info = router.rules_info();
+        assert_eq!(info.len(), 4); // hijack-dns, reject, domain_suffix, Match
+        assert_eq!(info[0].proxy, "hijack-dns");
+        assert_eq!(info[1].proxy, "reject");
+        assert_eq!(info[2].proxy, "block");
+        assert_eq!(info[3].proxy, "direct");
+
+        // 4. Unrecognized action must be rejected.
+        let bad_action = Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[{"port":[443],"action":"bogus-action"}]}}"#,
+        )
+        .unwrap();
+        assert!(Router::from_config(&bad_action, None).is_err());
+
+        // 5. Blank domain / domain_suffix / domain_keyword / domain_regex must be rejected.
+        for bad_rule in [
+            r#"{"domain":[""],"outbound":"direct"}"#,
+            r#"{"domain_suffix":["."],"outbound":"direct"}"#,
+            r#"{"domain_keyword":["   "],"outbound":"direct"}"#,
+            r#"{"domain_regex":["  "],"outbound":"direct"}"#,
+        ] {
+            let raw = format!(
+                r#"{{"outbounds":[{{"type":"direct","tag":"direct"}}],"route":{{"rules":[{bad_rule}]}}}}"#
+            );
+            let cfg = Config::from_json_str(&raw).unwrap();
+            assert!(
+                Router::from_config(&cfg, None).is_err(),
+                "expected blank matcher rule {bad_rule} to fail"
+            );
+        }
     }
 }

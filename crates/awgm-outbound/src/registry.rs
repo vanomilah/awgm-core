@@ -718,6 +718,155 @@ pub async fn probe_outbound_delay(ob: OutboundRef, url: &str, timeout_ms: u64) -
         .map(|(_, ttfb_ms)| ttfb_ms)
 }
 
+/// Parses legacy POSIX `inet_aton` / WHATWG IPv4 shorthand literals (`127.1`, `2130706433`,
+/// `0x7f000001`, `0177.0.0.1`, `192.168.1`, `0`) that OS `getaddrinfo` resolves directly
+/// without DNS.
+fn parse_legacy_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut vals = [0u64; 4];
+    for (i, p) in parts.iter().enumerate() {
+        if p.is_empty() {
+            return None;
+        }
+        let val = if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u64::from_str_radix(hex, 16).ok()?
+        } else if p.len() > 1 && p.starts_with('0') {
+            if !p.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                return None;
+            }
+            u64::from_str_radix(&p[1..], 8).ok()?
+        } else {
+            if !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            p.parse::<u64>().ok()?
+        };
+        vals[i] = val;
+    }
+    let raw: u32 = match parts.len() {
+        1 => u32::try_from(vals[0]).ok()?,
+        2 => {
+            if vals[0] > 0xFF || vals[1] > 0x00FF_FFFF {
+                return None;
+            }
+            ((vals[0] as u32) << 24) | (vals[1] as u32)
+        }
+        3 => {
+            if vals[0] > 0xFF || vals[1] > 0xFF || vals[2] > 0xFFFF {
+                return None;
+            }
+            ((vals[0] as u32) << 24) | ((vals[1] as u32) << 16) | (vals[2] as u32)
+        }
+        4 => {
+            if vals[0] > 0xFF || vals[1] > 0xFF || vals[2] > 0xFF || vals[3] > 0xFF {
+                return None;
+            }
+            ((vals[0] as u32) << 24)
+                | ((vals[1] as u32) << 16)
+                | ((vals[2] as u32) << 8)
+                | (vals[3] as u32)
+        }
+        _ => unreachable!(),
+    };
+    Some(std::net::Ipv4Addr::from(raw))
+}
+
+fn is_local_or_private_host(host: &str) -> bool {
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.to_ascii_lowercase().ends_with(".localhost")
+    {
+        return true;
+    }
+    let ip = match trimmed.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip,
+        Err(_) => match parse_legacy_ipv4(trimmed) {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => return false,
+        },
+    };
+    let ip = match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(v6),
+        },
+        other => other,
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 0
+                || o[0] >= 224
+                || v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || (o[0] == 100 && (o[1] & 0xC0) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xFE00) == 0xFC00
+                || (s[0] & 0xFFC0) == 0xFE80
+        }
+    }
+}
+
+fn validate_redirect_hop(
+    redirect_hop: usize,
+    is_https: bool,
+    host: &str,
+    current_url: &str,
+    seen_https: &mut bool,
+    initial_is_local: &mut bool,
+) -> Result<()> {
+    if redirect_hop == 0 {
+        *seen_https = is_https;
+        *initial_is_local = is_local_or_private_host(host);
+    } else {
+        if *seen_https && !is_https {
+            bail!("refusing HTTPS-to-HTTP redirect downgrade to {current_url}");
+        }
+        if !*initial_is_local && is_local_or_private_host(host) {
+            bail!("refusing redirect from public URL to local/private host '{host}'");
+        }
+        *seen_https |= is_https;
+    }
+    Ok(())
+}
+
+fn resolve_redirect_location(
+    is_https: bool,
+    host_hdr: &str,
+    current_url: &str,
+    loc: &str,
+) -> Result<String> {
+    let scheme = if is_https { "https" } else { "http" };
+    let loc_lower = loc.to_ascii_lowercase();
+    if loc_lower.starts_with("http://") || loc_lower.starts_with("https://") {
+        Ok(loc.to_string())
+    } else if loc.starts_with("//") {
+        Ok(format!("{scheme}:{loc}"))
+    } else if loc.starts_with('/') {
+        Ok(format!("{scheme}://{host_hdr}{loc}"))
+    } else {
+        bail!("unsupported relative redirect '{loc}' from {current_url}");
+    }
+}
+
 /// Downloads an HTTP/HTTPS URL through `ob` (supporting up to 3 redirects, `Content-Length`,
 /// chunked transfer-encoding, and a strict `max_bytes` cap) for remote `rule_set` updates.
 pub async fn fetch_http_bytes_via_outbound(
@@ -730,8 +879,18 @@ pub async fn fetch_http_bytes_via_outbound(
 
     let deadline = tokio::time::Instant::now() + timeout;
     let mut current_url = url.to_string();
-    for _redirect in 0..=3 {
+    let mut seen_https = false;
+    let mut initial_is_local = false;
+    for redirect_hop in 0..=3 {
         let (is_https, host, port, path) = parse_probe_url(&current_url)?;
+        validate_redirect_hop(
+            redirect_hop,
+            is_https,
+            &host,
+            &current_url,
+            &mut seen_https,
+            &mut initial_is_local,
+        )?;
         let default_port = if is_https { 443 } else { 80 };
         let target = TargetAddr::from_host_port(&host, port);
         let base_host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
@@ -821,16 +980,7 @@ pub async fn fetch_http_bytes_via_outbound(
         if matches!(status_code, 301 | 302 | 303 | 307 | 308)
             && let Some(loc) = location
         {
-            let scheme = if is_https { "https" } else { "http" };
-            current_url = if loc.starts_with("http://") || loc.starts_with("https://") {
-                loc
-            } else if loc.starts_with("//") {
-                format!("{scheme}:{loc}")
-            } else if loc.starts_with('/') {
-                format!("{scheme}://{host_hdr}{loc}")
-            } else {
-                bail!("unsupported relative redirect '{loc}' from {current_url}");
-            };
+            current_url = resolve_redirect_location(is_https, &host_hdr, &current_url, &loc)?;
             continue;
         }
         if !(200..300).contains(&status_code) {
@@ -930,6 +1080,9 @@ fn parse_probe_url(url: &str) -> Result<(bool, String, u16, String)> {
         Some(idx) => (&rest[..idx], rest[idx..].to_string()),
         None => (rest, "/".to_string()),
     };
+    if authority.contains('@') {
+        bail!("userinfo is not allowed in probe URL: {url}");
+    }
     let default_port = if is_https { 443 } else { 80 };
     let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
         let Some((ipv6, tail)) = after_open.split_once(']') else {
@@ -960,7 +1113,7 @@ fn parse_probe_url(url: &str) -> Result<(bool, String, u16, String)> {
     } else {
         (authority.to_string(), default_port)
     };
-    if host.is_empty() || port == 0 {
+    if host.is_empty() || port == 0 || host.contains(['[', ']']) {
         bail!("invalid probe URL: {url}");
     }
     Ok((is_https, host, port, path))
@@ -1176,5 +1329,195 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_http_bytes_rejects_redirect_to_local_and_https_downgrade() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct MockHttpOutbound {
+            response: Vec<u8>,
+        }
+        impl awgm_proto::Outbound for MockHttpOutbound {
+            fn tag(&self) -> &str {
+                "mock"
+            }
+            fn kind(&self) -> &'static str {
+                "Mock"
+            }
+            fn dial_tcp<'a>(
+                &'a self,
+                _target: &'a TargetAddr,
+            ) -> awgm_proto::BoxFuture<'a, Result<awgm_proto::ProxyStream>> {
+                let resp = self.response.clone();
+                Box::pin(async move {
+                    let (client, mut server) = tokio::io::duplex(4096);
+                    tokio::spawn(async move {
+                        let mut req_buf = [0u8; 512];
+                        let _ = server.read(&mut req_buf).await;
+                        let _ = server.write_all(&resp).await;
+                        let _ = server.shutdown().await;
+                    });
+                    Ok(Box::new(client) as awgm_proto::ProxyStream)
+                })
+            }
+        }
+
+        // Redirect from public HTTP URL to loopback/private/localhost/legacy-inet_aton IPv4 must be rejected.
+        for target_loc in [
+            "http://127.0.0.1:8080/secret",
+            "http://127.1:8080/secret",
+            "http://2130706433/secret",
+            "http://0x7f000001/secret",
+            "http://0177.0.0.1/secret",
+            "http://192.168.1/admin",
+            "http://3232258561/admin",
+            "http://0/secret",
+            "http://192.168.1.1/admin",
+            "http://localhost/internal",
+            "http://[::ffff:127.0.0.1]/secret",
+            "//10.0.0.1/private",
+        ] {
+            let ob: OutboundRef = Arc::new(MockHttpOutbound {
+                response: format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {target_loc}\r\nContent-Length: 0\r\n\r\n"
+                )
+                .into_bytes(),
+            });
+            let err = fetch_http_bytes_via_outbound(
+                ob,
+                "http://93.184.216.34/rules.json",
+                1024,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect_err("redirect to local/private host must fail");
+            assert!(
+                err.to_string().contains("local/private"),
+                "unexpected error for {target_loc}: {err}"
+            );
+        }
+
+        // HTTPS-to-HTTP downgrade (both lowercase and uppercase `HTTP://`) and mid-chain
+        // `http -> https -> http` downgrade must be rejected.
+        let mut seen_https = false;
+        let mut init_local = false;
+        let (h0_https, h0_host, _, _) = parse_probe_url("https://example.com/rules.srs").unwrap();
+        validate_redirect_hop(
+            0,
+            h0_https,
+            &h0_host,
+            "https://example.com/rules.srs",
+            &mut seen_https,
+            &mut init_local,
+        )
+        .unwrap();
+        for downgrade_loc in [
+            "http://example.com/rules.srs",
+            "HTTP://example.com/rules.srs",
+        ] {
+            let next_url = resolve_redirect_location(
+                true,
+                "example.com",
+                "https://example.com/rules.srs",
+                downgrade_loc,
+            )
+            .unwrap();
+            let (h1_https, h1_host, _, _) = parse_probe_url(&next_url).unwrap();
+            let err = validate_redirect_hop(
+                1,
+                h1_https,
+                &h1_host,
+                &next_url,
+                &mut seen_https,
+                &mut init_local,
+            )
+            .expect_err("https -> http downgrade must be rejected");
+            assert!(err.to_string().contains("downgrade"), "unexpected: {err}");
+        }
+
+        // Mid-chain `http -> https -> http` downgrade must also be rejected.
+        let mut chain_https = false;
+        let mut chain_local = false;
+        validate_redirect_hop(
+            0,
+            false,
+            "example.com",
+            "http://example.com/a",
+            &mut chain_https,
+            &mut chain_local,
+        )
+        .unwrap();
+        validate_redirect_hop(
+            1,
+            true,
+            "example.com",
+            "https://example.com/b",
+            &mut chain_https,
+            &mut chain_local,
+        )
+        .unwrap();
+        assert!(
+            validate_redirect_hop(
+                2,
+                false,
+                "example.com",
+                "http://example.com/c",
+                &mut chain_https,
+                &mut chain_local,
+            )
+            .is_err()
+        );
+
+        // Userinfo `@` and stray brackets `[` / `]` in URL authority must be rejected.
+        assert!(parse_probe_url("http://public.example@127.0.0.1/").is_err());
+        assert!(parse_probe_url("http://127.0.0.1]:8080/secret").is_err());
+        assert!(parse_probe_url("http://192.168.1.1]/admin").is_err());
+        assert!(parse_probe_url("http://localhost]/internal").is_err());
+        assert!(parse_probe_url("http://127.0.0.1[/secret").is_err());
+
+        // Redirects carrying stray brackets must also fail before dialing.
+        for bracket_loc in [
+            "http://127.0.0.1]:8080/secret",
+            "http://192.168.1.1]/admin",
+            "http://localhost]/internal",
+        ] {
+            let ob: OutboundRef = Arc::new(MockHttpOutbound {
+                response: format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {bracket_loc}\r\nContent-Length: 0\r\n\r\n"
+                )
+                .into_bytes(),
+            });
+            assert!(
+                fetch_http_bytes_via_outbound(
+                    ob,
+                    "http://93.184.216.34/rules.json",
+                    1024,
+                    Duration::from_secs(2),
+                )
+                .await
+                .is_err(),
+                "redirect with stray bracket {bracket_loc} must fail"
+            );
+        }
+
+        // `is_local_or_private_host` recognizes loopback, RFC 1918, CGNAT, ULA, IPv4-mapped,
+        // localhost, stray brackets, and legacy POSIX `inet_aton` IPv4 shorthand forms.
+        assert!(is_local_or_private_host("localhost"));
+        assert!(is_local_or_private_host("localhost]"));
+        assert!(is_local_or_private_host("sub.localhost."));
+        assert!(is_local_or_private_host("127.0.0.1"));
+        assert!(is_local_or_private_host("127.0.0.1]"));
+        assert!(is_local_or_private_host("127.1"));
+        assert!(is_local_or_private_host("2130706433"));
+        assert!(is_local_or_private_host("0x7f000001"));
+        assert!(is_local_or_private_host("0177.0.0.1"));
+        assert!(is_local_or_private_host("192.168.1"));
+        assert!(is_local_or_private_host("10.1"));
+        assert!(is_local_or_private_host("0"));
+        assert!(is_local_or_private_host("::ffff:192.168.1.1"));
+        assert!(is_local_or_private_host("fc00::1"));
+        assert!(!is_local_or_private_host("93.184.216.34"));
+        assert!(!is_local_or_private_host("example.com"));
     }
 }

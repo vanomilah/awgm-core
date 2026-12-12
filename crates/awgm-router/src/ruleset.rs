@@ -15,10 +15,12 @@ use awgm_proto::config::{InlineRuleSetEntry, PortOrVec, RuleSetConfig, StringOrV
 
 const MAX_SRS_UNCOMPRESSED_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB cap against zlib bombs
 const MAX_SRS_ITEMS: usize = 500_000;
+const MAX_RULESET_RULES: usize = 65_536;
 const MAX_SRS_IP_CIDRS: usize = 500_000;
 const MAX_SRS_TRIE_LABELS: usize = 2_000_000;
 const MAX_SRS_TRIE_NODES: usize = 1_000_000;
 const MAX_SRS_DEPTH: usize = 16;
+const MAX_SRS_DOMAIN_BYTES: usize = 253;
 const MAX_RULE_REGEX_SIZE: usize = 256 * 1024;
 const MAX_RULESET_REGEX_COUNT: usize = 512;
 #[cfg(target_pointer_width = "64")]
@@ -28,6 +30,7 @@ const MAX_RULESET_STRING_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
 struct RuleSetBudget {
+    total_rules: usize,
     total_cidrs: usize,
     total_items: usize,
     total_string_bytes: usize,
@@ -35,19 +38,35 @@ struct RuleSetBudget {
 }
 
 impl RuleSetBudget {
-    fn charge_string(&mut self, bytes: usize) -> Result<()> {
+    fn charge_rule(&mut self) -> Result<()> {
+        self.total_rules = self.total_rules.saturating_add(1);
+        if self.total_rules > MAX_RULESET_RULES {
+            bail!("rule-set rule count exceeds {MAX_RULESET_RULES} limit");
+        }
+        self.charge_item(128)
+    }
+
+    fn charge_item(&mut self, approx_bytes: usize) -> Result<()> {
         self.total_items = self.total_items.saturating_add(1);
         if self.total_items > MAX_SRS_ITEMS {
             bail!("rule-set item count exceeds {MAX_SRS_ITEMS} limit");
         }
+        self.charge_bytes(approx_bytes.max(8))
+    }
+
+    fn charge_bytes(&mut self, bytes: usize) -> Result<()> {
         self.total_string_bytes = self.total_string_bytes.saturating_add(bytes);
         if self.total_string_bytes > MAX_RULESET_STRING_BYTES {
             bail!(
-                "rule-set string memory exceeds {} MiB limit",
+                "rule-set memory budget exceeds {} MiB limit",
                 MAX_RULESET_STRING_BYTES / (1024 * 1024)
             );
         }
         Ok(())
+    }
+
+    fn charge_string(&mut self, bytes: usize) -> Result<()> {
+        self.charge_item(bytes)
     }
 
     fn charge_regex(&mut self) -> Result<()> {
@@ -131,6 +150,7 @@ impl DefaultRuleSet {
     }
 
     pub fn matches_ip(&self, ip: IpAddr) -> bool {
+        let ip = crate::autolist::unwrap_v4_mapped(ip);
         self.ip_cidrs.iter().any(|net| net.contains(&ip))
     }
 
@@ -303,10 +323,22 @@ impl SourceRuleEntry {
             || !self.package_name.0.is_empty()
     }
 
+    fn has_leaf_match_fields(&self) -> bool {
+        self.has_unsupported_runtime_and_constraints()
+            || !self.domain.0.is_empty()
+            || !self.domain_suffix.0.is_empty()
+            || !self.domain_keyword.0.is_empty()
+            || !self.domain_regex.0.is_empty()
+            || !self.ip_cidr.0.is_empty()
+            || !self.port.0.is_empty()
+            || !self.port_range.0.is_empty()
+    }
+
     fn to_rule(&self, depth: usize, budget: &mut RuleSetBudget) -> Result<(RuleSetRule, bool)> {
         if depth > MAX_SRS_DEPTH {
             bail!("rule-set logical nesting exceeds maximum depth {MAX_SRS_DEPTH}");
         }
+        budget.charge_rule()?;
         self.reject_unknown_fields()?;
         let is_logical = match self
             .rule_type
@@ -319,6 +351,9 @@ impl SourceRuleEntry {
             Some(other) => bail!("unsupported rule type '{other}' in rule-set"),
         };
         if is_logical {
+            if self.has_leaf_match_fields() {
+                bail!("logical rule-set entry cannot combine leaf match fields with 'rules'");
+            }
             let is_and = match self
                 .mode
                 .as_deref()
@@ -329,7 +364,7 @@ impl SourceRuleEntry {
                 Some("or") => false,
                 Some(other) => bail!("unsupported logical mode '{other}' in rule-set"),
             };
-            let mut sub = Vec::with_capacity(self.rules.len());
+            let mut sub = Vec::with_capacity(self.rules.len().min(64));
             let mut any_skipped = false;
             for child in &self.rules {
                 let (child_rule, child_skipped) = child.to_rule(depth + 1, budget)?;
@@ -347,6 +382,9 @@ impl SourceRuleEntry {
                 },
                 any_skipped,
             ));
+        }
+        if !self.rules.is_empty() || self.mode.as_deref().is_some_and(|m| !m.trim().is_empty()) {
+            bail!("rule-set entry sets 'rules' or 'mode' without type='logical'");
         }
         let mut rule = DefaultRuleSet::default();
         let mut had_skipped_and = false;
@@ -422,49 +460,54 @@ impl SourceRuleEntry {
         }
         for d in &self.domain.0 {
             let n = normalize_host(d);
-            if !n.is_empty() {
-                budget.charge_string(n.len())?;
-                rule.domains.insert(n);
+            if n.is_empty() {
+                bail!("empty domain matcher '{d}' in source rule-set");
             }
+            budget.charge_string(n.len())?;
+            rule.domains.insert(n);
         }
         for s in &self.domain_suffix.0 {
             let trimmed = s.trim();
             if let Some(sub) = trimmed.strip_prefix('.') {
                 let n = normalize_suffix(sub);
-                if !n.is_empty() {
-                    budget.charge_string(n.len())?;
-                    rule.domain_subdomains.insert(n);
+                if n.is_empty() {
+                    bail!("empty domain_suffix matcher '{s}' in source rule-set");
                 }
+                budget.charge_string(n.len())?;
+                rule.domain_subdomains.insert(n);
             } else {
                 let n = normalize_suffix(trimmed);
-                if !n.is_empty() {
-                    budget.charge_string(n.len())?;
-                    rule.domain_suffixes.insert(n);
+                if n.is_empty() {
+                    bail!("empty domain_suffix matcher '{s}' in source rule-set");
                 }
+                budget.charge_string(n.len())?;
+                rule.domain_suffixes.insert(n);
             }
         }
         for k in &self.domain_keyword.0 {
             let low = k.trim().to_ascii_lowercase();
-            if !low.is_empty() {
-                budget.charge_string(low.len())?;
-                rule.domain_keywords.push(low);
+            if low.is_empty() {
+                bail!("empty domain_keyword matcher in source rule-set");
             }
+            budget.charge_string(low.len())?;
+            rule.domain_keywords.push(low);
         }
         for pat in &self.domain_regex.0 {
             let trimmed = pat.trim();
-            if !trimmed.is_empty() {
-                budget.charge_string(trimmed.len())?;
-                budget.charge_regex()?;
-                rule.domain_regexes.push(trimmed.to_string());
-                if let Ok(re) = regex_lite::RegexBuilder::new(trimmed)
-                    .case_insensitive(true)
-                    .size_limit(MAX_RULE_REGEX_SIZE)
-                    .build()
-                {
-                    rule.compiled_regexes.push(re);
-                } else {
-                    had_skipped_or = true;
-                }
+            if trimmed.is_empty() {
+                bail!("empty domain_regex matcher in source rule-set");
+            }
+            budget.charge_string(trimmed.len())?;
+            budget.charge_regex()?;
+            rule.domain_regexes.push(trimmed.to_string());
+            if let Ok(re) = regex_lite::RegexBuilder::new(trimmed)
+                .case_insensitive(true)
+                .size_limit(MAX_RULE_REGEX_SIZE)
+                .build()
+            {
+                rule.compiled_regexes.push(re);
+            } else {
+                had_skipped_or = true;
             }
         }
         for c in &self.ip_cidr.0 {
@@ -475,9 +518,11 @@ impl SourceRuleEntry {
             rule.ip_cidrs.push(parse_ip_or_cidr(c)?);
         }
         for &p in &self.port.0 {
+            budget.charge_item(8)?;
             rule.ports.insert(p);
         }
         for r in &self.port_range.0 {
+            budget.charge_item(8)?;
             rule.port_ranges.push(parse_port_range(r)?);
         }
         rule.invert = self.invert;
@@ -629,6 +674,9 @@ impl RuleSetData {
 
     fn current_budget(&self) -> RuleSetBudget {
         fn accum(rule: &RuleSetRule, b: &mut RuleSetBudget) {
+            b.total_rules = b.total_rules.saturating_add(1);
+            b.total_items = b.total_items.saturating_add(1);
+            b.total_string_bytes = b.total_string_bytes.saturating_add(128);
             match rule {
                 RuleSetRule::Default(r) => {
                     for s in r
@@ -640,8 +688,13 @@ impl RuleSetData {
                         .chain(r.domain_regexes.iter())
                     {
                         b.total_items = b.total_items.saturating_add(1);
-                        b.total_string_bytes = b.total_string_bytes.saturating_add(s.len());
+                        b.total_string_bytes = b.total_string_bytes.saturating_add(s.len().max(8));
                     }
+                    let port_items = r.ports.len().saturating_add(r.port_ranges.len());
+                    b.total_items = b.total_items.saturating_add(port_items);
+                    b.total_string_bytes = b
+                        .total_string_bytes
+                        .saturating_add(port_items.saturating_mul(8));
                     b.total_regexes = b.total_regexes.saturating_add(r.compiled_regexes.len());
                     b.total_cidrs = b.total_cidrs.saturating_add(r.ip_cidrs.len());
                 }
@@ -664,50 +717,56 @@ impl RuleSetData {
         entry: &InlineRuleSetEntry,
         budget: &mut RuleSetBudget,
     ) -> Result<()> {
+        budget.charge_rule()?;
         let mut rule = DefaultRuleSet::default();
         for d in &entry.domain.0 {
             let n = normalize_host(d);
-            if !n.is_empty() {
-                budget.charge_string(n.len())?;
-                rule.domains.insert(n);
+            if n.is_empty() {
+                bail!("empty domain matcher '{d}' in inline rule_set");
             }
+            budget.charge_string(n.len())?;
+            rule.domains.insert(n);
         }
         for s in &entry.domain_suffix.0 {
             let trimmed = s.trim();
             if let Some(sub) = trimmed.strip_prefix('.') {
                 let n = normalize_suffix(sub);
-                if !n.is_empty() {
-                    budget.charge_string(n.len())?;
-                    rule.domain_subdomains.insert(n);
+                if n.is_empty() {
+                    bail!("empty domain_suffix matcher '{s}' in inline rule_set");
                 }
+                budget.charge_string(n.len())?;
+                rule.domain_subdomains.insert(n);
             } else {
                 let n = normalize_suffix(trimmed);
-                if !n.is_empty() {
-                    budget.charge_string(n.len())?;
-                    rule.domain_suffixes.insert(n);
+                if n.is_empty() {
+                    bail!("empty domain_suffix matcher '{s}' in inline rule_set");
                 }
+                budget.charge_string(n.len())?;
+                rule.domain_suffixes.insert(n);
             }
         }
         for k in &entry.domain_keyword.0 {
             let low = k.trim().to_ascii_lowercase();
-            if !low.is_empty() {
-                budget.charge_string(low.len())?;
-                rule.domain_keywords.push(low);
+            if low.is_empty() {
+                bail!("empty domain_keyword matcher in inline rule_set");
             }
+            budget.charge_string(low.len())?;
+            rule.domain_keywords.push(low);
         }
         for pat in &entry.domain_regex.0 {
             let trimmed = pat.trim();
-            if !trimmed.is_empty() {
-                budget.charge_string(trimmed.len())?;
-                budget.charge_regex()?;
-                let re = regex_lite::RegexBuilder::new(trimmed)
-                    .case_insensitive(true)
-                    .size_limit(MAX_RULE_REGEX_SIZE)
-                    .build()
-                    .with_context(|| format!("invalid inline rule_set domain_regex '{trimmed}'"))?;
-                rule.domain_regexes.push(trimmed.to_string());
-                rule.compiled_regexes.push(re);
+            if trimmed.is_empty() {
+                bail!("empty domain_regex matcher in inline rule_set");
             }
+            budget.charge_string(trimmed.len())?;
+            budget.charge_regex()?;
+            let re = regex_lite::RegexBuilder::new(trimmed)
+                .case_insensitive(true)
+                .size_limit(MAX_RULE_REGEX_SIZE)
+                .build()
+                .with_context(|| format!("invalid inline rule_set domain_regex '{trimmed}'"))?;
+            rule.domain_regexes.push(trimmed.to_string());
+            rule.compiled_regexes.push(re);
         }
         for c in &entry.ip_cidr.0 {
             budget.total_cidrs = budget.total_cidrs.saturating_add(1);
@@ -718,9 +777,11 @@ impl RuleSetData {
             rule.ip_cidrs.push(net);
         }
         for &p in &entry.port.0 {
+            budget.charge_item(8)?;
             rule.ports.insert(p);
         }
         for r in &entry.port_range.0 {
+            budget.charge_item(8)?;
             rule.port_ranges.push(parse_port_range(r)?);
         }
         rule.invert = entry.invert;
@@ -789,12 +850,25 @@ impl RuleSetData {
     /// Compiles a sing-box JSON source rule-set into binary `.srs` format (v1, zlib-compressed)
     /// compatible with both `awgm-core` and upstream `sing-box`.
     pub fn compile_source_json_to_srs(source_bytes: &[u8]) -> Result<Vec<u8>> {
+        if source_bytes.len() as u64 > MAX_SRS_UNCOMPRESSED_BYTES {
+            bail!(
+                "source rule-set JSON exceeds {} MiB limit",
+                MAX_SRS_UNCOMPRESSED_BYTES / (1024 * 1024)
+            );
+        }
         let parsed: SourceRuleSetFile =
             serde_json::from_slice(source_bytes).context("parse source rule-set JSON")?;
+        let mut budget = RuleSetBudget::default();
         let mut payload = Vec::with_capacity(256);
         write_uvarint(&mut payload, parsed.rules.len() as u64);
         for entry in &parsed.rules {
-            encode_srs_entry(&mut payload, entry, 0)?;
+            encode_srs_entry(&mut payload, entry, 0, &mut budget)?;
+            if payload.len() as u64 > MAX_SRS_UNCOMPRESSED_BYTES {
+                bail!(
+                    "compiled SRS payload exceeds {} MiB limit",
+                    MAX_SRS_UNCOMPRESSED_BYTES / (1024 * 1024)
+                );
+            }
         }
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
         enc.write_all(&payload)
@@ -850,6 +924,7 @@ fn parse_srs_rule(
     if depth > MAX_SRS_DEPTH {
         bail!("SRS logical rule nesting exceeds maximum depth {MAX_SRS_DEPTH}");
     }
+    budget.charge_rule()?;
     let mode = cur.read_u8()?;
     match mode {
         0 => {
@@ -927,6 +1002,7 @@ fn parse_srs_default_rule(
                 let n = cur.read_count(MAX_SRS_ITEMS)?;
                 let mut qtypes = Vec::with_capacity(n.min(64));
                 for _ in 0..n {
+                    budget.charge_item(8)?;
                     qtypes.push(cur.read_u16_be()?);
                 }
                 if !qtypes.is_empty() {
@@ -938,28 +1014,26 @@ fn parse_srs_default_rule(
                 // DomainRegex is OR'd within the domain matcher. Preserve raw patterns for
                 // decompile and compile valid regex-lite patterns; unsupported patterns (e.g.
                 // lookaround) set `had_skipped_or` so inverted rules stay fail-closed.
-                for pat in cur.read_string_list()? {
-                    if !pat.is_empty() {
-                        budget.charge_string(pat.len())?;
-                        budget.charge_regex()?;
-                        match regex_lite::RegexBuilder::new(&pat)
-                            .case_insensitive(true)
-                            .size_limit(MAX_RULE_REGEX_SIZE)
-                            .build()
-                        {
-                            Ok(re) => rule.compiled_regexes.push(re),
-                            Err(_) => had_skipped_or = true,
-                        }
-                        rule.domain_regexes.push(pat);
+                for pat in cur.read_string_list(budget)? {
+                    let trimmed = pat.trim();
+                    if trimmed.is_empty() {
+                        bail!("empty domain_regex in SRS rule-set");
                     }
+                    budget.charge_regex()?;
+                    match regex_lite::RegexBuilder::new(trimmed)
+                        .case_insensitive(true)
+                        .size_limit(MAX_RULE_REGEX_SIZE)
+                        .build()
+                    {
+                        Ok(re) => rule.compiled_regexes.push(re),
+                        Err(_) => had_skipped_or = true,
+                    }
+                    rule.domain_regexes.push(trimmed.to_string());
                 }
             }
             0x01 | 0x0B | 0x0C | 0x0D | 0x0E | 0x0F | 0x11 | 0x17 => {
                 had_skipped_and = true;
-                let list = cur.read_string_list()?;
-                for s in &list {
-                    budget.charge_string(s.len())?;
-                }
+                let list = cur.read_string_list(budget)?;
                 let field_name = match item {
                     0x01 => "network",
                     0x0B => "process_name",
@@ -984,12 +1058,12 @@ fn parse_srs_default_rule(
                 parse_srs_adguard_matcher(&mut rule, cur, budget)?;
             }
             0x03 => {
-                for s in cur.read_string_list()? {
-                    let low = s.to_ascii_lowercase();
-                    if !low.is_empty() {
-                        budget.charge_string(low.len())?;
-                        rule.domain_keywords.push(low);
+                for s in cur.read_string_list(budget)? {
+                    let low = s.trim().to_ascii_lowercase();
+                    if low.is_empty() {
+                        bail!("empty domain_keyword in SRS rule-set");
                     }
+                    rule.domain_keywords.push(low);
                 }
             }
             0x05 | 0x06 => {
@@ -1023,7 +1097,12 @@ fn parse_srs_default_rule(
                     }
                 }
                 if item == 0x05 && !src_cidrs.is_empty() {
-                    let list: Vec<String> = src_cidrs.iter().map(ToString::to_string).collect();
+                    let mut list = Vec::with_capacity(src_cidrs.len().min(64));
+                    for cidr in &src_cidrs {
+                        let s = cidr.to_string();
+                        budget.charge_string(s.len())?;
+                        list.push(s);
+                    }
                     rule.extra_source_fields
                         .insert("source_ip_cidr".into(), serde_json::json!(list));
                 }
@@ -1033,8 +1112,9 @@ fn parse_srs_default_rule(
                     had_skipped_and = true;
                 }
                 let n = cur.read_count(MAX_SRS_ITEMS)?;
-                let mut src_ports = Vec::new();
+                let mut src_ports = Vec::with_capacity(if item == 0x07 { n.min(64) } else { 0 });
                 for _ in 0..n {
+                    budget.charge_item(8)?;
                     let p = cur.read_u16_be()?;
                     if item == 0x09 {
                         rule.ports.insert(p);
@@ -1051,13 +1131,13 @@ fn parse_srs_default_rule(
                 if item == 0x08 {
                     had_skipped_and = true;
                 }
-                let list = cur.read_string_list()?;
+                let list = cur.read_string_list(budget)?;
                 if item == 0x0A {
                     for r in list {
                         rule.port_ranges.push(parse_port_range(&r)?);
                     }
                 } else if !list.is_empty() {
-                    let mut normalized = Vec::with_capacity(list.len());
+                    let mut normalized = Vec::with_capacity(list.len().min(64));
                     for r in list {
                         let (lo, hi) = parse_port_range(&r)?;
                         normalized.push(format!("{lo}:{hi}"));
@@ -1071,19 +1151,25 @@ fn parse_srs_default_rule(
                 let n = cur.read_count(MAX_SRS_ITEMS)?;
                 let bytes = cur.read_bytes(n)?;
                 if !bytes.is_empty() {
-                    let names: Vec<String> =
-                        bytes.iter().map(|&b| srs_interface_type_name(b)).collect();
+                    let mut names = Vec::with_capacity(bytes.len().min(64));
+                    for &b in bytes {
+                        let name = srs_interface_type_name(b);
+                        budget.charge_string(name.len())?;
+                        names.push(name);
+                    }
                     rule.extra_source_fields
                         .insert("network_type".into(), serde_json::json!(names));
                 }
             }
             0x13 => {
                 had_skipped_and = true;
+                budget.charge_item(32)?;
                 rule.extra_source_fields
                     .insert("network_is_expensive".into(), serde_json::json!(true));
             }
             0x14 => {
                 had_skipped_and = true;
+                budget.charge_item(32)?;
                 rule.extra_source_fields
                     .insert("network_is_constrained".into(), serde_json::json!(true));
             }
@@ -1095,6 +1181,8 @@ fn parse_srs_default_rule(
                 let mut map = serde_json::Map::new();
                 for _ in 0..entries {
                     let iface_type = cur.read_u8()?;
+                    let key = srs_interface_type_name(iface_type);
+                    budget.charge_string(key.len())?;
                     let prefix_count = cur.read_count(MAX_SRS_ITEMS)?;
                     let mut prefixes = Vec::with_capacity(prefix_count.min(64));
                     for _ in 0..prefix_count {
@@ -1102,12 +1190,11 @@ fn parse_srs_default_rule(
                         if budget.total_cidrs > MAX_SRS_IP_CIDRS {
                             bail!("SRS prefix count exceeds {MAX_SRS_IP_CIDRS} limit");
                         }
-                        prefixes.push(read_srs_prefix(cur)?.to_string());
+                        let s = read_srs_prefix(cur)?.to_string();
+                        budget.charge_string(s.len())?;
+                        prefixes.push(s);
                     }
-                    map.insert(
-                        srs_interface_type_name(iface_type),
-                        serde_json::json!(prefixes),
-                    );
+                    map.insert(key, serde_json::json!(prefixes));
                 }
                 if !map.is_empty() {
                     rule.extra_source_fields.insert(
@@ -1127,7 +1214,9 @@ fn parse_srs_default_rule(
                     if budget.total_cidrs > MAX_SRS_IP_CIDRS {
                         bail!("SRS prefix count exceeds {MAX_SRS_IP_CIDRS} limit");
                     }
-                    prefixes.push(read_srs_prefix(cur)?.to_string());
+                    let s = read_srs_prefix(cur)?.to_string();
+                    budget.charge_string(s.len())?;
+                    prefixes.push(s);
                 }
                 if !prefixes.is_empty() {
                     rule.extra_source_fields.insert(
@@ -1548,13 +1637,15 @@ impl<'a> SrsCursor<'a> {
         Ok(n)
     }
 
-    fn read_string_list(&mut self) -> Result<Vec<String>> {
+    fn read_string_list(&mut self, budget: &mut RuleSetBudget) -> Result<Vec<String>> {
         let n = self.read_count(MAX_SRS_ITEMS)?;
         let mut out = Vec::with_capacity(n.min(4096));
         for _ in 0..n {
             let len = self.read_count(65_536)?;
             let bytes = self.read_bytes(len)?;
-            out.push(String::from_utf8_lossy(bytes).into_owned());
+            let s = String::from_utf8_lossy(bytes).into_owned();
+            budget.charge_string(s.len())?;
+            out.push(s);
         }
         Ok(out)
     }
@@ -1584,6 +1675,9 @@ fn push_ip_range_as_cidrs(
         (IpAddr::V4(a), IpAddr::V4(b)) => {
             let mut start = u32::from(a);
             let end = u32::from(b);
+            if start > end {
+                bail!("invalid SRS IPv4 range: start {a} > end {b}");
+            }
             while start <= end {
                 let mut max_bits = start.trailing_zeros().min(32);
                 while max_bits > 0 {
@@ -1611,6 +1705,9 @@ fn push_ip_range_as_cidrs(
         (IpAddr::V6(a), IpAddr::V6(b)) => {
             let mut start = u128::from(a);
             let end = u128::from(b);
+            if start > end {
+                bail!("invalid SRS IPv6 range: start {a} > end {b}");
+            }
             while start <= end {
                 let mut max_bits = start.trailing_zeros().min(127);
                 if start == 0 && end == u128::MAX {
@@ -1635,7 +1732,7 @@ fn push_ip_range_as_cidrs(
                     if *total_cidrs >= MAX_SRS_IP_CIDRS {
                         bail!("SRS expanded IP CIDR count exceeds {MAX_SRS_IP_CIDRS} limit");
                     }
-                    out.push(IpNet::V6(net));
+                    out.push(normalize_ip_net(IpNet::V6(net)));
                     *total_cidrs += 1;
                 }
                 let step = 1u128 << max_bits;
@@ -1645,7 +1742,7 @@ fn push_ip_range_as_cidrs(
                 start = next;
             }
         }
-        _ => {}
+        _ => bail!("mismatched IP address families in SRS range: {from}..={to}"),
     }
     Ok(())
 }
@@ -1679,13 +1776,24 @@ pub fn matches_strict_subdomain_set(suffixes: &HashSet<String>, domain: &str) ->
     false
 }
 
+fn normalize_ip_net(net: IpNet) -> IpNet {
+    if let IpNet::V6(v6net) = net
+        && v6net.prefix_len() >= 96
+        && let Some(v4) = v6net.network().to_ipv4_mapped()
+        && let Ok(v4net) = ipnet::Ipv4Net::new(v4, v6net.prefix_len() - 96)
+    {
+        return IpNet::V4(v4net);
+    }
+    net
+}
+
 pub fn parse_ip_or_cidr(s: &str) -> Result<IpNet> {
     let trimmed = s.trim();
     if let Ok(net) = trimmed.parse::<IpNet>() {
-        return Ok(net);
+        return Ok(normalize_ip_net(net));
     }
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Ok(IpNet::from(ip));
+        return Ok(IpNet::from(crate::autolist::unwrap_v4_mapped(ip)));
     }
     bail!("invalid ip or cidr: '{trimmed}'")
 }
@@ -1819,95 +1927,181 @@ fn write_string_list(out: &mut Vec<u8>, items: &[String]) {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct TrieBuildNode {
+    ch: u8,
     leaf: bool,
-    children: BTreeMap<u8, TrieBuildNode>,
+    /// Index of first child in sorted ascending `ch` order (`0` = none; root is always index `0`).
+    first_child: u32,
+    /// Index of next sibling in sorted ascending `ch` order (`0` = none).
+    next_sibling: u32,
 }
 
-impl TrieBuildNode {
-    fn insert_rev(&mut self, bytes: &[u8]) {
-        let mut cur = self;
-        for &b in bytes.iter().rev() {
-            cur = cur.children.entry(b).or_default();
+/// Zero-per-node-allocation flat-arena reverse-byte trie builder (12 bytes/node, O(1) stack depth
+/// on Drop, safe for 64 MiB RAM / 128 KiB stacks on 32-bit MIPS32 routers).
+struct TrieBuilder {
+    nodes: Vec<TrieBuildNode>,
+}
+
+impl TrieBuilder {
+    fn new() -> Self {
+        Self {
+            nodes: vec![TrieBuildNode::default()],
         }
-        cur.leaf = true;
+    }
+
+    fn insert_rev(&mut self, bytes: &[u8], budget: &mut RuleSetBudget) -> Result<()> {
+        let mut cur = 0usize;
+        for &b in bytes.iter().rev() {
+            let mut prev = 0usize;
+            let mut child = self.nodes[cur].first_child as usize;
+            let mut found = None;
+            while child != 0 {
+                let c_ch = self.nodes[child].ch;
+                if c_ch == b {
+                    found = Some(child);
+                    break;
+                }
+                if c_ch > b {
+                    break;
+                }
+                prev = child;
+                child = self.nodes[child].next_sibling as usize;
+            }
+            cur = if let Some(existing) = found {
+                existing
+            } else {
+                if self.nodes.len() >= MAX_SRS_TRIE_NODES {
+                    bail!("SRS domain.Matcher trie node count exceeds {MAX_SRS_TRIE_NODES} limit");
+                }
+                budget.charge_bytes(std::mem::size_of::<TrieBuildNode>())?;
+                let next = self.nodes.len();
+                self.nodes.push(TrieBuildNode {
+                    ch: b,
+                    leaf: false,
+                    first_child: 0,
+                    next_sibling: child as u32,
+                });
+                if prev == 0 {
+                    self.nodes[cur].first_child = next as u32;
+                } else {
+                    self.nodes[prev].next_sibling = next as u32;
+                }
+                next
+            };
+        }
+        self.nodes[cur].leaf = true;
+        Ok(())
+    }
+
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let mut leaf_bits: Vec<bool> = Vec::with_capacity(self.nodes.len());
+        let mut lbm_bits: Vec<bool> = Vec::with_capacity(self.nodes.len().saturating_mul(2));
+        let mut labels: Vec<u8> = Vec::with_capacity(self.nodes.len());
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        queue.push_back(0);
+
+        while let Some(node_idx) = queue.pop_front() {
+            let node = self.nodes[node_idx];
+            leaf_bits.push(node.leaf);
+            let mut child_idx = node.first_child as usize;
+            while child_idx != 0 {
+                let child = self.nodes[child_idx];
+                lbm_bits.push(false);
+                if labels.len() >= MAX_SRS_TRIE_LABELS {
+                    bail!(
+                        "SRS domain.Matcher trie label count exceeds {MAX_SRS_TRIE_LABELS} limit"
+                    );
+                }
+                labels.push(child.ch);
+                queue.push_back(child_idx);
+                child_idx = child.next_sibling as usize;
+            }
+            lbm_bits.push(true);
+        }
+
+        let pack_words = |bits: &[bool]| -> Vec<u64> {
+            let mut words = vec![0u64; bits.len().div_ceil(64)];
+            for (idx, &bit) in bits.iter().enumerate() {
+                if bit {
+                    words[idx / 64] |= 1u64 << (idx % 64);
+                }
+            }
+            words
+        };
+        let leaf_words = pack_words(&leaf_bits);
+        let lbm_words = pack_words(&lbm_bits);
+
+        out.push(0); // domain.Matcher version 0
+        write_uvarint(out, leaf_words.len() as u64);
+        for w in leaf_words {
+            out.extend_from_slice(&w.to_be_bytes());
+        }
+        write_uvarint(out, lbm_words.len() as u64);
+        for w in lbm_words {
+            out.extend_from_slice(&w.to_be_bytes());
+        }
+        write_uvarint(out, labels.len() as u64);
+        out.extend_from_slice(&labels);
+        Ok(())
     }
 }
 
 /// Encodes domains & domain suffixes into sing-box `domain.Matcher` v0 succinct trie bytes
 /// (matching `sagernet/sing` `common/domain/matcher.go`).
-fn encode_srs_domain_matcher(out: &mut Vec<u8>, domains: &[String], suffixes: &[String]) {
-    let mut root = TrieBuildNode::default();
+fn encode_srs_domain_matcher(
+    out: &mut Vec<u8>,
+    domains: &[String],
+    suffixes: &[String],
+    budget: &mut RuleSetBudget,
+) -> Result<()> {
+    let mut trie = TrieBuilder::new();
     for d in domains {
         let norm = normalize_host(d);
-        if !norm.is_empty() {
-            root.insert_rev(norm.as_bytes());
+        if norm.is_empty() {
+            bail!("empty domain matcher '{d}' in source rule-set");
         }
+        if norm.len() > MAX_SRS_DOMAIN_BYTES {
+            bail!("domain '{d}' exceeds {MAX_SRS_DOMAIN_BYTES}-byte SRS limit");
+        }
+        budget.charge_string(norm.len())?;
+        trie.insert_rev(norm.as_bytes(), budget)?;
     }
     for s in suffixes {
         let trimmed = s.trim();
         if let Some(sub) = trimmed.strip_prefix('.') {
             let norm = normalize_suffix(sub);
-            if !norm.is_empty() {
-                let mut key = Vec::with_capacity(norm.len() + 2);
-                key.push(b'\r');
-                key.push(b'.');
-                key.extend_from_slice(norm.as_bytes());
-                root.insert_rev(&key);
+            if norm.is_empty() {
+                bail!("empty domain_suffix matcher '{s}' in source rule-set");
             }
+            if norm.len() > MAX_SRS_DOMAIN_BYTES {
+                bail!("domain_suffix '{s}' exceeds {MAX_SRS_DOMAIN_BYTES}-byte SRS limit");
+            }
+            budget.charge_string(norm.len())?;
+            let mut key = Vec::with_capacity(norm.len() + 2);
+            key.push(b'\r');
+            key.push(b'.');
+            key.extend_from_slice(norm.as_bytes());
+            trie.insert_rev(&key, budget)?;
         } else {
             let norm = normalize_suffix(trimmed);
-            if !norm.is_empty() {
-                root.insert_rev(norm.as_bytes());
-                let mut key = Vec::with_capacity(norm.len() + 2);
-                key.push(b'\r');
-                key.push(b'.');
-                key.extend_from_slice(norm.as_bytes());
-                root.insert_rev(&key);
+            if norm.is_empty() {
+                bail!("empty domain_suffix matcher '{s}' in source rule-set");
             }
-        }
-    }
-
-    let mut leaf_bits: Vec<bool> = Vec::new();
-    let mut lbm_bits: Vec<bool> = Vec::new();
-    let mut labels: Vec<u8> = Vec::new();
-    let mut queue: VecDeque<&TrieBuildNode> = VecDeque::new();
-    queue.push_back(&root);
-
-    while let Some(node) = queue.pop_front() {
-        leaf_bits.push(node.leaf);
-        for (&ch, child) in &node.children {
-            lbm_bits.push(false);
-            labels.push(ch);
-            queue.push_back(child);
-        }
-        lbm_bits.push(true);
-    }
-
-    let pack_words = |bits: &[bool]| -> Vec<u64> {
-        let mut words = vec![0u64; bits.len().div_ceil(64)];
-        for (idx, &bit) in bits.iter().enumerate() {
-            if bit {
-                words[idx / 64] |= 1u64 << (idx % 64);
+            if norm.len() > MAX_SRS_DOMAIN_BYTES {
+                bail!("domain_suffix '{s}' exceeds {MAX_SRS_DOMAIN_BYTES}-byte SRS limit");
             }
+            budget.charge_string(norm.len())?;
+            trie.insert_rev(norm.as_bytes(), budget)?;
+            let mut key = Vec::with_capacity(norm.len() + 2);
+            key.push(b'\r');
+            key.push(b'.');
+            key.extend_from_slice(norm.as_bytes());
+            trie.insert_rev(&key, budget)?;
         }
-        words
-    };
-    let leaf_words = pack_words(&leaf_bits);
-    let lbm_words = pack_words(&lbm_bits);
+    }
 
-    out.push(0); // domain.Matcher version 0
-    write_uvarint(out, leaf_words.len() as u64);
-    for w in leaf_words {
-        out.extend_from_slice(&w.to_be_bytes());
-    }
-    write_uvarint(out, lbm_words.len() as u64);
-    for w in lbm_words {
-        out.extend_from_slice(&w.to_be_bytes());
-    }
-    write_uvarint(out, labels.len() as u64);
-    out.extend_from_slice(&labels);
+    trie.encode_into(out)
 }
 
 /// Normalizes IP/CIDR entries into strictly sorted, disjoint, coalesced `(from, to)`
@@ -1988,10 +2182,16 @@ fn write_ip_bytes(out: &mut Vec<u8>, ip: IpAddr) {
     }
 }
 
-fn encode_srs_entry(out: &mut Vec<u8>, entry: &SourceRuleEntry, depth: usize) -> Result<()> {
+fn encode_srs_entry(
+    out: &mut Vec<u8>,
+    entry: &SourceRuleEntry,
+    depth: usize,
+    budget: &mut RuleSetBudget,
+) -> Result<()> {
     if depth > MAX_SRS_DEPTH {
         bail!("rule-set logical nesting exceeds maximum depth {MAX_SRS_DEPTH}");
     }
+    budget.charge_rule()?;
     entry.reject_unknown_fields()?;
     let is_logical = match entry
         .rule_type
@@ -2004,6 +2204,9 @@ fn encode_srs_entry(out: &mut Vec<u8>, entry: &SourceRuleEntry, depth: usize) ->
         Some(other) => bail!("unsupported rule type '{other}' in rule-set"),
     };
     if is_logical {
+        if entry.has_leaf_match_fields() {
+            bail!("logical rule-set entry cannot combine leaf match fields with 'rules'");
+        }
         let op: u8 = match entry
             .mode
             .as_deref()
@@ -2018,40 +2221,79 @@ fn encode_srs_entry(out: &mut Vec<u8>, entry: &SourceRuleEntry, depth: usize) ->
         out.push(op);
         write_uvarint(out, entry.rules.len() as u64);
         for sub in &entry.rules {
-            encode_srs_entry(out, sub, depth + 1)?;
+            encode_srs_entry(out, sub, depth + 1, budget)?;
         }
         out.push(u8::from(entry.invert));
         return Ok(());
     }
+    if !entry.rules.is_empty() || entry.mode.as_deref().is_some_and(|m| !m.trim().is_empty()) {
+        bail!("rule-set entry sets 'rules' or 'mode' without type='logical'");
+    }
 
     out.push(0); // default rule mode
     if !entry.network.0.is_empty() {
+        for s in &entry.network.0 {
+            budget.charge_string(s.len())?;
+        }
         out.push(0x01);
         write_string_list(out, &entry.network.0);
     }
     if !entry.domain.0.is_empty() || !entry.domain_suffix.0.is_empty() {
         out.push(0x02);
-        encode_srs_domain_matcher(out, &entry.domain.0, &entry.domain_suffix.0);
+        encode_srs_domain_matcher(out, &entry.domain.0, &entry.domain_suffix.0, budget)?;
     }
     if !entry.domain_keyword.0.is_empty() {
+        let mut normalized = Vec::with_capacity(entry.domain_keyword.0.len().min(64));
+        for k in &entry.domain_keyword.0 {
+            let low = k.trim().to_ascii_lowercase();
+            if low.is_empty() {
+                bail!("empty domain_keyword matcher in source rule-set");
+            }
+            budget.charge_string(low.len())?;
+            normalized.push(low);
+        }
         out.push(0x03);
-        write_string_list(out, &entry.domain_keyword.0);
+        write_string_list(out, &normalized);
     }
     if !entry.domain_regex.0.is_empty() {
+        let mut normalized = Vec::with_capacity(entry.domain_regex.0.len().min(64));
         for pat in &entry.domain_regex.0 {
-            regex_lite::Regex::new(pat)
+            let trimmed = pat.trim();
+            if trimmed.is_empty() {
+                bail!("empty domain_regex matcher in source rule-set");
+            }
+            budget.charge_string(trimmed.len())?;
+            budget.charge_regex()?;
+            regex_lite::RegexBuilder::new(trimmed)
+                .case_insensitive(true)
+                .size_limit(MAX_RULE_REGEX_SIZE)
+                .build()
                 .with_context(|| format!("invalid domain_regex '{pat}' in rule-set"))?;
+            normalized.push(trimmed.to_string());
         }
         out.push(0x04);
-        write_string_list(out, &entry.domain_regex.0);
+        write_string_list(out, &normalized);
     }
     if !entry.source_ip_cidr.0.is_empty() {
+        budget.total_cidrs = budget
+            .total_cidrs
+            .saturating_add(entry.source_ip_cidr.0.len());
+        if budget.total_cidrs > MAX_SRS_IP_CIDRS {
+            bail!("rule-set CIDR count exceeds {MAX_SRS_IP_CIDRS} limit");
+        }
         write_srs_ipset(out, 0x05, &entry.source_ip_cidr.0)?;
     }
     if !entry.ip_cidr.0.is_empty() {
+        budget.total_cidrs = budget.total_cidrs.saturating_add(entry.ip_cidr.0.len());
+        if budget.total_cidrs > MAX_SRS_IP_CIDRS {
+            bail!("rule-set CIDR count exceeds {MAX_SRS_IP_CIDRS} limit");
+        }
         write_srs_ipset(out, 0x06, &entry.ip_cidr.0)?;
     }
     if !entry.source_port.0.is_empty() {
+        for _ in &entry.source_port.0 {
+            budget.charge_item(8)?;
+        }
         out.push(0x07);
         write_uvarint(out, entry.source_port.0.len() as u64);
         for &p in &entry.source_port.0 {
@@ -2059,15 +2301,20 @@ fn encode_srs_entry(out: &mut Vec<u8>, entry: &SourceRuleEntry, depth: usize) ->
         }
     }
     if !entry.source_port_range.0.is_empty() {
-        let mut normalized = Vec::with_capacity(entry.source_port_range.0.len());
+        let mut normalized = Vec::with_capacity(entry.source_port_range.0.len().min(64));
         for r in &entry.source_port_range.0 {
             let (lo, hi) = parse_port_range(r)?;
-            normalized.push(format!("{lo}:{hi}"));
+            let s = format!("{lo}:{hi}");
+            budget.charge_string(s.len())?;
+            normalized.push(s);
         }
         out.push(0x08);
         write_string_list(out, &normalized);
     }
     if !entry.port.0.is_empty() {
+        for _ in &entry.port.0 {
+            budget.charge_item(8)?;
+        }
         out.push(0x09);
         write_uvarint(out, entry.port.0.len() as u64);
         for &p in &entry.port.0 {
@@ -2075,23 +2322,34 @@ fn encode_srs_entry(out: &mut Vec<u8>, entry: &SourceRuleEntry, depth: usize) ->
         }
     }
     if !entry.port_range.0.is_empty() {
-        let mut normalized = Vec::with_capacity(entry.port_range.0.len());
+        let mut normalized = Vec::with_capacity(entry.port_range.0.len().min(64));
         for r in &entry.port_range.0 {
             let (lo, hi) = parse_port_range(r)?;
-            normalized.push(format!("{lo}:{hi}"));
+            let s = format!("{lo}:{hi}");
+            budget.charge_string(s.len())?;
+            normalized.push(s);
         }
         out.push(0x0A);
         write_string_list(out, &normalized);
     }
     if !entry.process_name.0.is_empty() {
+        for s in &entry.process_name.0 {
+            budget.charge_string(s.len())?;
+        }
         out.push(0x0B);
         write_string_list(out, &entry.process_name.0);
     }
     if !entry.process_path.0.is_empty() {
+        for s in &entry.process_path.0 {
+            budget.charge_string(s.len())?;
+        }
         out.push(0x0C);
         write_string_list(out, &entry.process_path.0);
     }
     if !entry.package_name.0.is_empty() {
+        for s in &entry.package_name.0 {
+            budget.charge_string(s.len())?;
+        }
         out.push(0x0D);
         write_string_list(out, &entry.package_name.0);
     }
@@ -2442,7 +2700,13 @@ mod tests {
         // Rule 1: normal domain rule right after v4/v5 items to verify cursor stays aligned
         payload.push(0);
         payload.push(0x02);
-        encode_srs_domain_matcher(&mut payload, &["after-v4.test".to_string()], &[]);
+        encode_srs_domain_matcher(
+            &mut payload,
+            &["after-v4.test".to_string()],
+            &[],
+            &mut RuleSetBudget::default(),
+        )
+        .unwrap();
         payload.push(0xFF);
         payload.push(0);
 
@@ -2521,46 +2785,13 @@ mod tests {
     #[test]
     fn srs_v2_root_label_lf_domain_suffix_and_adguard_0x10_fail_closed() {
         let pack_trie = |entries: &[&[u8]]| -> Vec<u8> {
-            let mut root = TrieBuildNode::default();
+            let mut trie = TrieBuilder::new();
+            let mut budget = RuleSetBudget::default();
             for e in entries {
-                root.insert_rev(e);
+                trie.insert_rev(e, &mut budget).unwrap();
             }
-            let mut leaf_bits: Vec<bool> = Vec::new();
-            let mut lbm_bits: Vec<bool> = Vec::new();
-            let mut labels: Vec<u8> = Vec::new();
-            let mut queue: VecDeque<&TrieBuildNode> = VecDeque::new();
-            queue.push_back(&root);
-            while let Some(node) = queue.pop_front() {
-                leaf_bits.push(node.leaf);
-                for (&ch, child) in &node.children {
-                    lbm_bits.push(false);
-                    labels.push(ch);
-                    queue.push_back(child);
-                }
-                lbm_bits.push(true);
-            }
-            let pack_words = |bits: &[bool]| -> Vec<u64> {
-                let mut words = vec![0u64; bits.len().div_ceil(64)];
-                for (idx, &bit) in bits.iter().enumerate() {
-                    if bit {
-                        words[idx / 64] |= 1u64 << (idx % 64);
-                    }
-                }
-                words
-            };
-            let leaf_words = pack_words(&leaf_bits);
-            let lbm_words = pack_words(&lbm_bits);
-            let mut out = vec![0u8]; // version 0
-            write_uvarint(&mut out, leaf_words.len() as u64);
-            for w in leaf_words {
-                out.extend_from_slice(&w.to_be_bytes());
-            }
-            write_uvarint(&mut out, lbm_words.len() as u64);
-            for w in lbm_words {
-                out.extend_from_slice(&w.to_be_bytes());
-            }
-            write_uvarint(&mut out, labels.len() as u64);
-            out.extend_from_slice(&labels);
+            let mut out = Vec::new();
+            trie.encode_into(&mut out).unwrap();
             out
         };
         let wrap_srs = |ver: u8, payload: &[u8]| -> Vec<u8> {
@@ -2825,5 +3056,147 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn ruleset_hardening_budget_logical_validation_blank_matchers_ip_ranges_and_v4_mapped() {
+        // 1. Source/compile rejects non-logical rules with `rules`/`mode` and logical rules with leaf fields.
+        let bad_non_logical =
+            br#"{"version":2,"rules":[{"mode":"or","rules":[{"domain":["a.test"]}]}]}"#;
+        assert!(RuleSetData::from_bytes(bad_non_logical, "source", None, "t").is_err());
+        assert!(RuleSetData::compile_source_json_to_srs(bad_non_logical).is_err());
+
+        let bad_logical_leaf =
+            br#"{"version":2,"rules":[{"type":"logical","mode":"and","domain":["a.test"],"rules":[{"port":[443]}]}]}"#;
+        assert!(RuleSetData::from_bytes(bad_logical_leaf, "source", None, "t").is_err());
+        assert!(RuleSetData::compile_source_json_to_srs(bad_logical_leaf).is_err());
+
+        // 2. Blank normalized matchers rejected (especially important when inverted).
+        for bad_json in [
+            r#"{"version":2,"rules":[{"domain":["."],"invert":true}]}"#,
+            r#"{"version":2,"rules":[{"domain_suffix":["."],"invert":true}]}"#,
+            r#"{"version":2,"rules":[{"domain_keyword":["  "],"invert":true}]}"#,
+            r#"{"version":2,"rules":[{"domain_regex":[" "],"invert":true}]}"#,
+        ] {
+            assert!(
+                RuleSetData::from_bytes(bad_json.as_bytes(), "source", None, "t").is_err(),
+                "expected blank matcher {bad_json} to fail"
+            );
+            assert!(
+                RuleSetData::compile_source_json_to_srs(bad_json.as_bytes()).is_err(),
+                "expected compile of blank matcher {bad_json} to fail"
+            );
+        }
+
+        // 3. Overlong domain (>253 bytes) rejected by SRS compiler (prevents deep trie / stack overflow).
+        let huge_domain = format!("{}.test", "a".repeat(260));
+        let huge_json = format!(r#"{{"version":2,"rules":[{{"domain":["{huge_domain}"]}}]}}"#);
+        assert!(RuleSetData::compile_source_json_to_srs(huge_json.as_bytes()).is_err());
+
+        // 4. Malformed SRS IP ranges (`start > end` or mixed IPv4/IPv6 families) rejected.
+        let mut out = Vec::new();
+        let mut total = 0;
+        assert!(
+            push_ip_range_as_cidrs(
+                "10.0.0.5".parse().unwrap(),
+                "10.0.0.1".parse().unwrap(),
+                &mut out,
+                &mut total
+            )
+            .is_err()
+        );
+        assert!(
+            push_ip_range_as_cidrs(
+                "2001:db8::5".parse().unwrap(),
+                "2001:db8::1".parse().unwrap(),
+                &mut out,
+                &mut total
+            )
+            .is_err()
+        );
+        assert!(
+            push_ip_range_as_cidrs(
+                "10.0.0.1".parse().unwrap(),
+                "2001:db8::1".parse().unwrap(),
+                &mut out,
+                &mut total
+            )
+            .is_err()
+        );
+
+        // 5. IPv4-mapped IPv6 normalization in `parse_ip_or_cidr` and `DefaultRuleSet::matches_ip`.
+        assert_eq!(
+            parse_ip_or_cidr("::ffff:192.0.2.0/120")
+                .unwrap()
+                .to_string(),
+            "192.0.2.0/24"
+        );
+        assert_eq!(
+            parse_ip_or_cidr("::ffff:192.0.2.5").unwrap().to_string(),
+            "192.0.2.5/32"
+        );
+        let rs = RuleSetData::from_bytes(
+            br#"{"version":2,"rules":[{"ip_cidr":["192.0.2.0/24"]}]}"#,
+            "source",
+            None,
+            "t",
+        )
+        .unwrap();
+        assert!(rs.matches_ip("::ffff:192.0.2.42".parse().unwrap()));
+
+        // Binary SRS IPv4-mapped IPv6 range (`::ffff:192.0.2.0..=::ffff:192.0.2.255`) must
+        // normalize to IPv4 CIDR so `DefaultRuleSet::matches_ip` matches both IPv4 & IPv4-mapped.
+        let mut mapped_payload = vec![1, 0, 0x06, 1]; // 1 rule, default, IPCIDR, ipset v1
+        mapped_payload.extend_from_slice(&1u64.to_be_bytes()); // 1 range
+        write_ip_bytes(
+            &mut mapped_payload,
+            "::ffff:192.0.2.0".parse::<IpAddr>().unwrap(),
+        );
+        write_ip_bytes(
+            &mut mapped_payload,
+            "::ffff:192.0.2.255".parse::<IpAddr>().unwrap(),
+        );
+        mapped_payload.extend_from_slice(&[0xFF, 0x00]);
+        let mut enc_mapped = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc_mapped.write_all(&mapped_payload).unwrap();
+        let mut srs_mapped = Vec::from(&b"SRS\x01"[..]);
+        srs_mapped.extend_from_slice(&enc_mapped.finish().unwrap());
+        let mut rs_mapped = RuleSetData::default();
+        rs_mapped.parse_srs(&srs_mapped).unwrap();
+        assert!(rs_mapped.matches_ip("192.0.2.99".parse().unwrap()));
+        assert!(rs_mapped.matches_ip("::ffff:192.0.2.99".parse().unwrap()));
+
+        // 6. Invalid UTF-8 3x replacement expansion is charged on actual String byte length.
+        let mut utf8_budget = RuleSetBudget {
+            total_string_bytes: MAX_RULESET_STRING_BYTES - 100,
+            ..RuleSetBudget::default()
+        };
+        let mut raw_invalid = Vec::new();
+        write_uvarint(&mut raw_invalid, 1); // 1 string
+        write_uvarint(&mut raw_invalid, 50); // 50 raw 0xFF bytes -> 150 UTF-8 bytes (> 100 remaining)
+        raw_invalid.extend_from_slice(&[0xFFu8; 50]);
+        let mut cur_utf8 = SrsCursor::new(&raw_invalid);
+        assert!(cur_utf8.read_string_list(&mut utf8_budget).is_err());
+
+        // 7. TrieBuilder charges trie node memory against RuleSetBudget (prevents MIPS32 OOM).
+        let mut trie_budget = RuleSetBudget {
+            total_string_bytes: MAX_RULESET_STRING_BYTES - 24,
+            ..RuleSetBudget::default()
+        };
+        let mut trie = TrieBuilder::new();
+        assert!(trie.insert_rev(b"abcdef.test", &mut trie_budget).is_err());
+
+        // 8. RuleSetBudget caps rule-node count (prevents empty-rule OOM amplification).
+        let mut payload = Vec::new();
+        let many_rules = MAX_RULESET_RULES + 1;
+        write_uvarint(&mut payload, many_rules as u64);
+        for _ in 0..many_rules {
+            payload.extend_from_slice(&[0x00, 0xFF, 0x00]); // empty default rule
+        }
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&payload).unwrap();
+        let mut srs_bomb = Vec::from(&b"SRS\x01"[..]);
+        srs_bomb.extend_from_slice(&enc.finish().unwrap());
+        assert!(RuleSetData::default().parse_srs(&srs_bomb).is_err());
     }
 }
