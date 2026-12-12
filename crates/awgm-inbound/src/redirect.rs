@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 
 use awgm_proto::TargetAddr;
 use awgm_proto::config::InboundConfig;
@@ -13,19 +14,48 @@ use crate::relay::{
     InboundRuntime, is_self_listen_target, normalize_sockaddr, parse_listen_addr, relay_tcp,
 };
 
-pub async fn run_redirect_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> Result<()> {
-    let host = cfg.listen.as_deref().unwrap_or("0.0.0.0");
+#[cfg(target_pointer_width = "32")]
+const MAX_REDIRECT_TCP_CONNS: usize = 256;
+#[cfg(not(target_pointer_width = "32"))]
+const MAX_REDIRECT_TCP_CONNS: usize = 2048;
+
+pub(crate) fn bind_redirect_listener(cfg: &InboundConfig) -> Result<(SocketAddr, TcpListener)> {
+    let host = cfg
+        .listen
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("0.0.0.0");
     let port = cfg
         .listen_port
         .ok_or_else(|| anyhow::anyhow!("redirect inbound '{}' missing listen_port", cfg.tag))?;
     let bind_addr = parse_listen_addr(host, port)?;
 
-    let listener = TcpListener::bind(bind_addr)
-        .await
+    let std_listener = std::net::TcpListener::bind(bind_addr)
         .with_context(|| format!("bind redirect inbound '{}' on {}", cfg.tag, bind_addr))?;
+    std_listener
+        .set_nonblocking(true)
+        .with_context(|| format!("set_nonblocking redirect inbound '{}'", cfg.tag))?;
+    let listener = TcpListener::from_std(std_listener)
+        .with_context(|| format!("register redirect inbound '{}' in tokio", cfg.tag))?;
+    Ok((bind_addr, listener))
+}
+
+pub async fn run_redirect_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> Result<()> {
+    let (bind_addr, listener) = bind_redirect_listener(&cfg)?;
+    serve_redirect_listener(bind_addr, listener, cfg, rt).await
+}
+
+pub(crate) async fn serve_redirect_listener(
+    bind_addr: SocketAddr,
+    listener: TcpListener,
+    cfg: InboundConfig,
+    rt: Arc<InboundRuntime>,
+) -> Result<()> {
     log::info!("Redirect inbound '{}' listening on {}", cfg.tag, bind_addr);
 
     let cfg = Arc::new(cfg);
+    let conn_sem = Arc::new(Semaphore::new(MAX_REDIRECT_TCP_CONNS));
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(pair) => pair,
@@ -40,11 +70,16 @@ pub async fn run_redirect_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -
                 }
             },
         };
+        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
         let peer = normalize_sockaddr(peer);
         let _ = stream.set_nodelay(true);
         let cfg_c = Arc::clone(&cfg);
         let rt_c = Arc::clone(&rt);
         tokio::spawn(async move {
+            let _permit = permit;
             let Ok(local_raw) = stream.local_addr() else {
                 return;
             };
