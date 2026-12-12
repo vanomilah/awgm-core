@@ -38,6 +38,7 @@ const QUIC_INITIAL_HOLD_TIMEOUT: Duration = Duration::from_millis(75);
 const MAX_FOREIGN_INTERFACES: usize = 4;
 const MAX_DIAG_ENTRIES: usize = 64;
 const MAX_PERSIST_FILE_BYTES: u64 = 512 * 1024;
+const MAX_ADAPTIVE_ENTRIES: usize = 16384;
 const PERSIST_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 const DEFAULT_PERSIST_DIR: &str = "/opt/var/lib/awgm-core";
 const PERSIST_ENVELOPE_VERSION: u32 = 1;
@@ -354,7 +355,9 @@ impl DesyncPersistence {
             return Ok(false);
         }
         let now = unix_now_secs();
-        let mut cap = usize::MAX;
+        // Start at the validated `adaptive.max_entries` ceiling so caches that fit the file
+        // limit are never truncated, while still bounding the first export.
+        let mut cap = MAX_ADAPTIVE_ENTRIES;
         let payload = loop {
             let tcp_json = tcp_cache
                 .export_json_bounded(cap)
@@ -379,7 +382,7 @@ impl DesyncPersistence {
                 self.set_error(Some(msg.clone()));
                 bail!("{msg}");
             }
-            cap = if cap == usize::MAX { 256 } else { cap / 2 };
+            cap /= 2;
         };
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
@@ -1587,8 +1590,8 @@ fn apply_adaptive_config(
         learner_cfg.workers = mc.clamp(1, 8);
     }
     if let Some(me) = ad.max_entries {
-        if !(1..=16384).contains(&me) {
-            bail!("adaptive.max_entries must be 1..=16384 (got {me})");
+        if !(1..=MAX_ADAPTIVE_ENTRIES).contains(&me) {
+            bail!("adaptive.max_entries must be 1..={MAX_ADAPTIVE_ENTRIES} (got {me})");
         }
         cache_cfg.max_entries = me;
     }
@@ -1704,7 +1707,7 @@ pub struct DesyncOutbound {
     #[cfg(unix)]
     dialer: Arc<DesyncTcpDialer>,
     fallback_outbound: Option<DetourTarget>,
-    route_gen: AtomicU64,
+    route_gen: std::sync::Mutex<u64>,
 }
 
 impl DesyncOutbound {
@@ -1901,7 +1904,7 @@ impl DesyncOutbound {
             #[cfg(unix)]
             dialer,
             fallback_outbound,
-            route_gen: AtomicU64::new(0),
+            route_gen: std::sync::Mutex::new(0),
         })
     }
 
@@ -2135,11 +2138,11 @@ impl Outbound for DesyncOutbound {
     }
 
     fn on_network_change(&self) {
-        let next = self
-            .route_gen
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1);
-        let token = format_route_token(&self.resolved.network_id, next);
+        // Serialize generation bump + propagation so concurrent WAN events cannot leave
+        // learner / tcp_cache / quic_cache on mismatched route tokens.
+        let mut gen_guard = self.route_gen.lock().unwrap_or_else(|e| e.into_inner());
+        *gen_guard = gen_guard.saturating_add(1);
+        let token = format_route_token(&self.resolved.network_id, *gen_guard);
         if let Some(ref learner) = self.learner {
             learner.set_route_token(&token);
         }
@@ -2149,6 +2152,7 @@ impl Outbound for DesyncOutbound {
         // Always update both caches in case learner only owns tcp_cache (when quic_adaptive == false).
         self.tcp_cache.set_route_token(&token);
         self.quic_cache.set_route_token(&token);
+        drop(gen_guard);
     }
 
     fn desync_status(&self) -> Option<serde_json::Value> {

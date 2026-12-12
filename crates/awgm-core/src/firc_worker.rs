@@ -553,22 +553,46 @@ impl FircPoolOutbound {
     }
 
     fn pick_node(&self, target: &TargetAddr, client_ip: Option<IpAddr>) -> Option<OutboundRef> {
+        self.pick_node_filtered(target, client_ip, false)
+    }
+
+    /// Picks an active node; with `udp_only` only nodes that support UDP are eligible so
+    /// mixed pools never route DNS/QUIC flows to TCP-only nodes.
+    fn pick_node_filtered(
+        &self,
+        target: &TargetAddr,
+        client_ip: Option<IpAddr>,
+        udp_only: bool,
+    ) -> Option<OutboundRef> {
         let g = self.state.read().unwrap_or_else(|e| e.into_inner());
-        if g.active.is_empty() {
+        let eligible: Vec<usize> = if udp_only {
+            g.active
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    g.candidates
+                        .get(i)
+                        .is_some_and(|n| n.outbound.supports_udp())
+                })
+                .collect()
+        } else {
+            g.active.clone()
+        };
+        if eligible.is_empty() {
             return None;
         }
-        let slot = if g.active.len() == 1 {
+        let slot = if eligible.len() == 1 {
             0
         } else {
             match self.spread {
-                SpreadMode::Connection => self.rr.fetch_add(1, Ordering::Relaxed) % g.active.len(),
+                SpreadMode::Connection => self.rr.fetch_add(1, Ordering::Relaxed) % eligible.len(),
                 SpreadMode::Site => {
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     match target {
                         TargetAddr::Ip(sa) => sa.ip().hash(&mut h),
                         TargetAddr::Domain(d, _) => d.to_ascii_lowercase().hash(&mut h),
                     }
-                    (h.finish() as usize) % g.active.len()
+                    (h.finish() as usize) % eligible.len()
                 }
                 SpreadMode::SiteClient => {
                     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -577,11 +601,11 @@ impl FircPoolOutbound {
                         TargetAddr::Ip(sa) => sa.ip().hash(&mut h),
                         TargetAddr::Domain(d, _) => d.to_ascii_lowercase().hash(&mut h),
                     }
-                    (h.finish() as usize) % g.active.len()
+                    (h.finish() as usize) % eligible.len()
                 }
             }
         };
-        let idx = g.active[slot];
+        let idx = eligible[slot];
         g.candidates.get(idx).map(|n| Arc::clone(&n.outbound))
     }
 }
@@ -630,8 +654,8 @@ impl Outbound for FircPoolOutbound {
         Box::pin(async move {
             let client_ip = awgm_proto::current_client_ip();
             let ob = self
-                .pick_node(target, client_ip)
-                .ok_or_else(|| anyhow::anyhow!("firc-pool has no active healthy node"))?;
+                .pick_node_filtered(target, client_ip, true)
+                .ok_or_else(|| anyhow::anyhow!("firc-pool has no active UDP-capable node"))?;
             ob.dial_udp(target).await
         })
     }
@@ -1167,11 +1191,50 @@ fn validate_desync_stats_dest(dst: &std::path::Path) -> bool {
     let Some(parent) = dst.parent() else {
         return false;
     };
-    let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {
-        return false;
-    };
-    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
-        return false;
+    // Reject a symlinked ancestor unless it is a root-owned system link (e.g. Entware's
+    // `/var -> /tmp`). An unprivileged user can plant `/tmp/evil -> /etc` but cannot create a
+    // root-owned symlink, so this blocks redirection without breaking standard router layouts.
+    for anc in parent.ancestors() {
+        if anc.as_os_str().is_empty() || anc.parent().is_none() {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(anc) else {
+            log::warn!(
+                "desync_stats: rejecting {}: missing ancestor {}",
+                dst.display(),
+                anc.display()
+            );
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            #[cfg(unix)]
+            let trusted = {
+                use std::os::unix::fs::MetadataExt;
+                meta.uid() == 0 && std::fs::metadata(anc).is_ok_and(|m| m.is_dir())
+            };
+            #[cfg(not(unix))]
+            let trusted = false;
+            if !trusted {
+                log::warn!(
+                    "desync_stats: rejecting {}: untrusted symlinked ancestor {}",
+                    dst.display(),
+                    anc.display()
+                );
+                return false;
+            }
+        } else if !meta.file_type().is_dir() {
+            log::warn!(
+                "desync_stats: rejecting {}: ancestor {} is not a directory",
+                dst.display(),
+                anc.display()
+            );
+            return false;
+        }
+    }
+    // The immediate parent itself must be a real directory (never a symlink).
+    match std::fs::symlink_metadata(parent) {
+        Ok(m) if m.file_type().is_dir() => {}
+        _ => return false,
     }
     if let Ok(dst_meta) = std::fs::symlink_metadata(dst)
         && (dst_meta.file_type().is_symlink() || !dst_meta.file_type().is_file())
@@ -2154,15 +2217,23 @@ async fn reconcile_inbounds(
                 ),
                 InboundTargetSpec::Pool => (Arc::clone(pool) as OutboundRef, "up", None),
                 InboundTargetSpec::Link(link) => {
-                    match parse_proxy_link(link, args.fp.as_deref())
-                        .ok()
-                        .and_then(|v| v.into_iter().next())
-                        .and_then(|mut p| {
-                            apply_worker_overrides(&mut p.outbound, args).ok()?;
-                            build_leaf_outbound(&p.outbound, dial_opts.clone())
-                                .ok()
-                                .flatten()
-                        }) {
+                    // Offload pinned-link outbound construction (may read CA / desync cache files).
+                    let link_owned = link.clone();
+                    let args_b = args.clone();
+                    let dial_b = dial_opts.clone();
+                    let built = tokio::task::spawn_blocking(move || {
+                        parse_proxy_link(&link_owned, args_b.fp.as_deref())
+                            .ok()
+                            .and_then(|v| v.into_iter().next())
+                            .and_then(|mut p| {
+                                apply_worker_overrides(&mut p.outbound, &args_b).ok()?;
+                                build_leaf_outbound(&p.outbound, dial_b).ok().flatten()
+                            })
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    match built {
                         Some(ob) => {
                             // Keep `NodeIndexTable` synchronized with `fircd`'s `index_inbound_links`
                             // (`tunsup.c:1825` / `ctlinb.c:130`).
@@ -2193,12 +2264,16 @@ async fn reconcile_inbounds(
             Err(e) => {
                 let why = e.to_string();
                 emitter.emit(&build_bounded_inbound_event(port, "busy", Some(&why)));
+                // Dropping a desync outbound flushes its cache to disk; keep that off the runtime.
+                let _ = tokio::task::spawn_blocking(move || drop(target_ob)).await;
                 continue;
             }
         };
 
         let ob_tag = format!("ib-{port}");
         let Ok(router) = build_empty_router(&ob_tag) else {
+            drop(listener);
+            let _ = tokio::task::spawn_blocking(move || drop(target_ob)).await;
             continue;
         };
         if matches!(spec.target, InboundTargetSpec::Link(_)) {
@@ -2878,8 +2953,25 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                             })
                             .await;
                         }
-                        let (new_nodes, accepted_links) =
-                            build_nodes_from_lines(&lines, &cfg, &mut index_table, true);
+                        // Building outbounds may hit synchronous `std::fs` (CA files, desync
+                        // cache load); keep it off the Tokio worker while traffic is relaying.
+                        let mut moved_table = std::mem::take(&mut index_table);
+                        let cfg_b = cfg.clone();
+                        let (new_nodes, accepted_links, returned_table) =
+                            match tokio::task::spawn_blocking(move || {
+                                let (n, a) =
+                                    build_nodes_from_lines(&lines, &cfg_b, &mut moved_table, true);
+                                (n, a, moved_table)
+                            })
+                            .await
+                            {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    log::error!("firc-worker node builder task failed: {e}");
+                                    break;
+                                }
+                            };
+                        index_table = returned_table;
                         emitter.emit(&FircEvent::Nodes { count: accepted_links });
                         if let Some(old) = probe_task.take() {
                             old.handle.abort();
@@ -4095,5 +4187,97 @@ mod tests {
             nodes[0].index, 2,
             "standalone node index must stay aligned with 0-based --probe row index"
         );
+    }
+
+    struct UdpCapMock {
+        tag: String,
+        udp: bool,
+    }
+
+    impl Outbound for UdpCapMock {
+        fn tag(&self) -> &str {
+            &self.tag
+        }
+        fn kind(&self) -> &'static str {
+            "Mock"
+        }
+        fn supports_udp(&self) -> bool {
+            self.udp
+        }
+        fn dial_tcp<'a>(&'a self, _t: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
+            Box::pin(async { anyhow::bail!("mock") })
+        }
+        fn dial_udp<'a>(
+            &'a self,
+            _t: &'a TargetAddr,
+        ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
+            Box::pin(async { anyhow::bail!("mock") })
+        }
+    }
+
+    #[test]
+    fn udp_pick_only_selects_udp_capable_active_nodes() {
+        let pool = FircPoolOutbound::new(SpreadMode::Connection);
+        let cands: Vec<PoolNode> = (0..2)
+            .map(|i| PoolNode {
+                index: i,
+                key: format!("k{i}"),
+                name: format!("n{i}"),
+                kind: "Mock",
+                server: format!("1.1.1.{i}:443"),
+                outbound: Arc::new(UdpCapMock {
+                    tag: format!("m{i}"),
+                    udp: i == 1,
+                }) as OutboundRef,
+                v6: false,
+            })
+            .collect();
+        pool.set_candidates_and_active(cands, vec![0, 1]);
+        let dst = TargetAddr::from_host_port("example.com", 443);
+        for _ in 0..16 {
+            let ob = pool.pick_node_filtered(&dst, None, true).unwrap();
+            assert_eq!(ob.tag(), "m1");
+        }
+        let mut seen = HashSet::new();
+        for _ in 0..8 {
+            seen.insert(pool.pick_node(&dst, None).unwrap().tag().to_string());
+        }
+        assert_eq!(
+            seen.len(),
+            2,
+            "TCP picks still spread across all active nodes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desync_stats_dest_rejects_symlinked_ancestor_directory() {
+        use std::os::unix::fs::MetadataExt;
+        let raw_base = std::env::temp_dir().join(format!(
+            "awgm-firc-anc-{}-{}",
+            std::process::id(),
+            DESYNC_STATS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&raw_base).unwrap();
+        // Canonicalize so platform-level system symlinks (macOS `/var`) don't affect the test.
+        let base = std::fs::canonicalize(&raw_base).unwrap();
+        let real = base.join("real");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(validate_desync_stats_dest(
+            &real.join("sub").join("out.json")
+        ));
+        let link_owned_by_root = std::fs::symlink_metadata(&link).unwrap().uid() == 0;
+        if !link_owned_by_root {
+            assert!(!validate_desync_stats_dest(
+                &link.join("sub").join("out.json")
+            ));
+        }
+        // Immediate parent as a symlink is always rejected, even when root-owned.
+        assert!(!validate_desync_stats_dest(&link.join("out.json")));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
