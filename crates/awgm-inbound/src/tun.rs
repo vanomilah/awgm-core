@@ -290,7 +290,7 @@ async fn run_tun_loop(
 
     let mut device = VirtualTunDevice::new_direct(mtu, async_fd.as_raw_fd());
     let mut iface_cfg = IfaceConfig::new(HardwareAddress::Ip);
-    iface_cfg.random_seed = 0x51a7_9b23;
+    iface_cfg.random_seed = random_smoltcp_seed();
     let start_instant = Instant::now();
     let mut iface = Interface::new(iface_cfg, &mut device, smol_now(start_instant));
     iface.set_any_ip(true);
@@ -343,9 +343,11 @@ async fn run_tun_loop(
 
         let mut any_tcp_activity = false;
         let mut dead_flows = Vec::new();
+        let mut aborted_flows = Vec::new();
         let loop_now = Instant::now();
         for (key, flow) in tcp_flows.iter_mut() {
             let sock = sockets.get_mut::<tcp::Socket>(flow.handle);
+            let mut aborted_now = false;
 
             // Spawn deferred `relay_tcp` only once the client completes the 3-way TCP handshake
             // (leaving `SynReceived`), preventing half-open SYN floods or immediately-reset
@@ -397,7 +399,7 @@ async fn run_tun_loop(
                     }
                 }
             }
-            if sender_closed {
+            if sender_closed || flow.to_relay.as_ref().is_some_and(|tx| tx.is_closed()) {
                 flow.to_relay = None;
             } else if tcp_peer_closed_upload(sock) && flow.to_relay.is_some() {
                 // H4: Client sent FIN (half-close); drop to_relay so ChannelStream::poll_read gets EOF.
@@ -405,6 +407,7 @@ async fn run_tun_loop(
             }
 
             // relay -> smoltcp (download from remote server)
+            let mut down_pushed = false;
             while sock.can_send() {
                 if flow.pending_down_pos < flow.pending_down.len() {
                     if let Ok(sent) = sock.send_slice(&flow.pending_down[flow.pending_down_pos..]) {
@@ -412,6 +415,7 @@ async fn run_tun_loop(
                             rx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
                             flow.pending_down_pos += sent;
                             any_tcp_activity = true;
+                            down_pushed = true;
                             if flow.pending_down_pos >= flow.pending_down.len() {
                                 flow.pending_down.clear();
                                 flow.pending_down_pos = 0;
@@ -437,6 +441,7 @@ async fn run_tun_loop(
                             if sent > 0 {
                                 rx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
                                 any_tcp_activity = true;
+                                down_pushed = true;
                             }
                             if sent < chunk.len() {
                                 flow.pending_down.clear();
@@ -456,14 +461,23 @@ async fn run_tun_loop(
                 }
             }
 
+            // Reap zombie flows whose relay has already exited while undelivered download chunks
+            // remain stuck behind a WIN=0 / full smoltcp tx_buffer for >= 30s.
+            if check_stalled_download_drain(flow, sock, down_pushed, loop_now) {
+                aborted_now = true;
+                any_tcp_activity = true;
+            }
+
             // H2: Only close after ALL buffered download chunks in `from_relay` and
             // `pending_down` have been drained into smoltcp (`is_closed()` alone is true
             // while buffered chunks remain in the channel!). Check both CloseWait and
             // Established so relay-initiated shutdowns also close cleanly once drained.
-            if matches!(
-                sock.state(),
-                TcpState::CloseWait | TcpState::Established | TcpState::SynReceived
-            ) && flow.pending_relay.is_none()
+            if !aborted_now
+                && matches!(
+                    sock.state(),
+                    TcpState::CloseWait | TcpState::Established | TcpState::SynReceived
+                )
+                && flow.pending_relay.is_none()
                 && flow.pending_down_pos >= flow.pending_down.len()
                 && (flow.down_eof || (flow.from_relay.is_closed() && flow.from_relay.is_empty()))
             {
@@ -471,6 +485,7 @@ async fn run_tun_loop(
                     && flow.to_relay.as_ref().is_none_or(|tx| tx.is_closed())
                 {
                     sock.abort();
+                    aborted_now = true;
                 } else {
                     sock.close();
                 }
@@ -478,23 +493,34 @@ async fn run_tun_loop(
             }
             // Abort orphaned SynReceived (uncompleted handshake) or FIN_WAIT_2/Closing/LastAck
             // sockets that smoltcp does not time out on its own, preventing slow fd/RAM leaks.
-            match sock.state() {
-                TcpState::SynReceived
-                    if loop_now.duration_since(flow.created_at) >= Duration::from_secs(15) =>
-                {
-                    sock.abort();
-                    any_tcp_activity = true;
-                }
-                TcpState::FinWait1 | TcpState::FinWait2 | TcpState::Closing | TcpState::LastAck => {
-                    let since = *flow.closing_since.get_or_insert(loop_now);
-                    if loop_now.duration_since(since) >= Duration::from_secs(30) {
+            if !aborted_now {
+                match sock.state() {
+                    TcpState::SynReceived
+                        if loop_now.duration_since(flow.created_at) >= Duration::from_secs(15) =>
+                    {
                         sock.abort();
+                        aborted_now = true;
                         any_tcp_activity = true;
                     }
+                    TcpState::FinWait1
+                    | TcpState::FinWait2
+                    | TcpState::Closing
+                    | TcpState::LastAck => {
+                        let since = *flow.closing_since.get_or_insert(loop_now);
+                        if loop_now.duration_since(since) >= Duration::from_secs(30) {
+                            sock.abort();
+                            aborted_now = true;
+                            any_tcp_activity = true;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-            if tcp_flow_is_dead(
+            if aborted_now {
+                // Defer removal until AFTER `poll_smoltcp_burst` so smoltcp actually emits the
+                // queued TCP RST packet onto `/dev/net/tun` before the socket is destroyed.
+                aborted_flows.push(*key);
+            } else if tcp_flow_is_dead(
                 sock,
                 flow.to_relay.as_ref().is_some_and(|tx| !tx.is_closed()),
             ) {
@@ -516,9 +542,17 @@ async fn run_tun_loop(
                 &mut sockets,
             );
         }
+        for key in aborted_flows {
+            if let Some(flow) = tcp_flows.remove(&key) {
+                sockets.remove(flow.handle);
+            }
+        }
 
         device.flush_tx_queue();
-        while let Ok(udp_reply) = udp_rx_pkt.try_recv() {
+        for _ in 0..128 {
+            let Ok(udp_reply) = udp_rx_pkt.try_recv() else {
+                break;
+            };
             rx_bytes.fetch_add(udp_reply.len() as u64, Ordering::Relaxed);
             let _ = write_fd_nonblock(async_fd.as_raw_fd(), &udp_reply);
         }
@@ -655,6 +689,63 @@ struct TcpFlowEntry {
     down_eof: bool,
     created_at: Instant,
     closing_since: Option<Instant>,
+    drain_stalled_since: Option<Instant>,
+}
+
+/// Cryptographically randomized seed for smoltcp TCP ISN generation (RFC 6528).
+fn random_smoltcp_seed() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut buf = [0u8; 8];
+        let n = unsafe { libc::getrandom(buf.as_mut_ptr().cast::<libc::c_void>(), buf.len(), 0) };
+        if n == buf.len() as isize {
+            let seed = u64::from_ne_bytes(buf);
+            if seed != 0 {
+                return seed;
+            }
+        }
+    }
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(0x51a7_9b23);
+    h.finish().max(1)
+}
+
+/// Abort a zombie flow whose relay task has already exited (`from_relay.is_closed()`) while
+/// undelivered download bytes remain stuck behind a `WIN=0` / full `smoltcp` TX buffer for >= 30s.
+/// Returns `true` when `sock.abort()` was invoked (caller must defer socket removal until after
+/// `poll_smoltcp_burst` so the wire `RST` is transmitted).
+#[cfg(any(target_os = "linux", test))]
+fn check_stalled_download_drain(
+    flow: &mut TcpFlowEntry,
+    sock: &mut tcp::Socket<'_>,
+    down_pushed: bool,
+    now: Instant,
+) -> bool {
+    const STALLED_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+    let has_backlog =
+        flow.pending_down_pos < flow.pending_down.len() || !flow.from_relay.is_empty();
+    if down_pushed
+        || flow.pending_relay.is_some()
+        || !flow.from_relay.is_closed()
+        || flow.to_relay.as_ref().is_some_and(|tx| !tx.is_closed())
+        || !has_backlog
+    {
+        flow.drain_stalled_since = None;
+        return false;
+    }
+    let since = *flow.drain_stalled_since.get_or_insert(now);
+    if now.duration_since(since) >= STALLED_DRAIN_TIMEOUT {
+        flow.pending_down.clear();
+        flow.pending_down.shrink_to_fit();
+        flow.pending_down_pos = 0;
+        while flow.from_relay.try_recv().is_ok() {}
+        flow.down_eof = true;
+        flow.to_relay = None;
+        sock.abort();
+        return true;
+    }
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -1248,9 +1339,70 @@ fn parse_ip_packet(pkt: &[u8]) -> Option<ParsedIpPacket<'_>> {
     }
 }
 
+enum L3Probe {
+    UseL3(OutboundRef),
+    FallbackL4,
+    Reject,
+}
+
 /// Evaluates whether a new TUN flow can bypass `smoltcp` and forward directly at L3 into a
 /// `wireguard`, `awg`, or `masque` endpoint without breaking FakeIP, HijackDns, Reject,
 /// `sniff_override_destination`, or domain/protocol SNI sniffing rules.
+/// Uses `route_peek` so speculative probes never double-count Autolist hits or mutate LRU state.
+#[allow(clippy::too_many_arguments)]
+fn probe_l3_bypass(
+    rt: &InboundRuntime,
+    tag: &str,
+    forced_outbound: Option<&str>,
+    sniff: bool,
+    sniff_override: bool,
+    network: Network,
+    src_ip: IpAddr,
+    dst: SocketAddr,
+) -> L3Probe {
+    // FakeIP destinations must go through L4 so domain names are resolved upstream.
+    if rt.router.fakeip().is_some_and(|p| p.contains(dst.ip())) {
+        return L3Probe::FallbackL4;
+    }
+    let ob_tag = if let Some(f) = forced_outbound {
+        f.to_string()
+    } else {
+        let dec = rt.router.route_peek(&MatchContext {
+            inbound: tag.to_string(),
+            network,
+            source_ip: Some(src_ip),
+            target: TargetAddr::Ip(dst),
+            protocol: None,
+            sniffed_domain: None,
+        });
+        let rule_sniff = rt.router.sniff_config(tag, Network::Tcp);
+        let effective_sniff = sniff || rule_sniff.is_some();
+        let effective_override = rule_sniff.and_then(|(_, ov)| ov).unwrap_or(sniff_override);
+        if dec.action == RouteAction::Reject {
+            if network == Network::Tcp && effective_sniff && dec.needs_sniff {
+                return L3Probe::FallbackL4;
+            }
+            return L3Probe::Reject;
+        }
+        if dec.action != RouteAction::Route {
+            return L3Probe::FallbackL4;
+        }
+        if network == Network::Tcp && effective_sniff && (effective_override || dec.needs_sniff) {
+            return L3Probe::FallbackL4;
+        }
+        dec.outbound
+    };
+    let Some(leaf) = resolve_active_leaf_outbound(&rt.outbounds, &ob_tag) else {
+        return L3Probe::FallbackL4;
+    };
+    if leaf.supports_l3() {
+        L3Probe::UseL3(leaf)
+    } else {
+        L3Probe::FallbackL4
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn select_l3_bypass_leaf(
     rt: &InboundRuntime,
@@ -1262,14 +1414,32 @@ fn select_l3_bypass_leaf(
     src_ip: IpAddr,
     dst: SocketAddr,
 ) -> Option<OutboundRef> {
-    // FakeIP destinations must go through L4 so domain names are resolved upstream.
-    if rt.router.fakeip().is_some_and(|p| p.contains(dst.ip())) {
-        return None;
+    match probe_l3_bypass(
+        rt,
+        tag,
+        forced_outbound,
+        sniff,
+        sniff_override,
+        network,
+        src_ip,
+        dst,
+    ) {
+        L3Probe::UseL3(leaf) => Some(leaf),
+        L3Probe::FallbackL4 | L3Probe::Reject => None,
     }
-    let ob_tag = if let Some(f) = forced_outbound {
-        f.to_string()
-    } else {
-        let dec = rt.router.route(&MatchContext {
+}
+
+#[cfg(target_os = "linux")]
+fn record_committed_l3_route(
+    rt: &InboundRuntime,
+    tag: &str,
+    forced_outbound: Option<&str>,
+    network: Network,
+    src_ip: IpAddr,
+    dst: SocketAddr,
+) {
+    if forced_outbound.is_none() {
+        let _ = rt.router.route(&MatchContext {
             inbound: tag.to_string(),
             network,
             source_ip: Some(src_ip),
@@ -1277,19 +1447,7 @@ fn select_l3_bypass_leaf(
             protocol: None,
             sniffed_domain: None,
         });
-        if dec.action != RouteAction::Route {
-            return None;
-        }
-        let rule_sniff = rt.router.sniff_config(tag, Network::Tcp);
-        let effective_sniff = sniff || rule_sniff.is_some();
-        let effective_override = rule_sniff.and_then(|(_, ov)| ov).unwrap_or(sniff_override);
-        if network == Network::Tcp && effective_sniff && (effective_override || dec.needs_sniff) {
-            return None;
-        }
-        dec.outbound
-    };
-    let leaf = resolve_active_leaf_outbound(&rt.outbounds, &ob_tag)?;
-    leaf.supports_l3().then_some(leaf)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1397,7 +1555,7 @@ fn handle_incoming_ip_packet(
 
             // 3. New TCP SYN -> prefer direct L3-bypass when targeting WG/AWG/MASQUE
             if is_syn {
-                if let Some(leaf_ob) = select_l3_bypass_leaf(
+                if let L3Probe::UseL3(leaf_ob) = probe_l3_bypass(
                     rt,
                     tag,
                     forced_outbound,
@@ -1412,6 +1570,14 @@ fn handle_incoming_ip_packet(
                         l3_mgr.prune_expired_if_due(now);
                     }
                     if l3_mgr.pinned_flows.len() < MAX_L3_PINNED_FLOWS {
+                        record_committed_l3_route(
+                            rt,
+                            tag,
+                            forced_outbound,
+                            Network::Tcp,
+                            src_ip,
+                            key.dst,
+                        );
                         let leaf_tag: Arc<str> = Arc::from(leaf_ob.tag());
                         if let Some(prev) = prev_l3_tag.as_deref()
                             && prev != leaf_tag.as_ref()
@@ -1531,6 +1697,7 @@ fn handle_incoming_ip_packet(
                         down_eof: false,
                         created_at: now,
                         closing_since: None,
+                        drain_stalled_since: None,
                     },
                 );
                 return;
@@ -1590,8 +1757,9 @@ fn handle_incoming_ip_packet(
                 udp_flows.remove(&key);
             }
 
-            // 3. New UDP flow -> prefer direct L3-bypass when targeting WG/AWG/MASQUE (and not HijackDns/FakeIP)
-            if let Some(leaf_ob) = select_l3_bypass_leaf(
+            // 3. New UDP flow -> drop rejected flows immediately without evicting live UDP sessions
+            //    or spawning tasks; otherwise prefer direct L3-bypass when targeting WG/AWG/MASQUE.
+            match probe_l3_bypass(
                 rt,
                 tag,
                 forced_outbound,
@@ -1600,32 +1768,45 @@ fn handle_incoming_ip_packet(
                 Network::Udp,
                 src_ip,
                 key.dst,
-            ) && l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now)
-            {
-                if l3_mgr.pinned_flows.len() >= MAX_L3_PINNED_FLOWS {
-                    l3_mgr.prune_expired_if_due(now);
+            ) {
+                L3Probe::Reject => return,
+                L3Probe::UseL3(leaf_ob)
+                    if l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now) =>
+                {
+                    if l3_mgr.pinned_flows.len() >= MAX_L3_PINNED_FLOWS {
+                        l3_mgr.prune_expired_if_due(now);
+                    }
+                    if l3_mgr.pinned_flows.len() < MAX_L3_PINNED_FLOWS {
+                        record_committed_l3_route(
+                            rt,
+                            tag,
+                            forced_outbound,
+                            Network::Udp,
+                            src_ip,
+                            key.dst,
+                        );
+                        let leaf_tag: Arc<str> = Arc::from(leaf_ob.tag());
+                        l3_mgr.pinned_flows.insert(
+                            (17, key),
+                            L3PinnedFlow {
+                                leaf_tag: Arc::clone(&leaf_tag),
+                                last_active: now,
+                                is_tcp: false,
+                                closing: false,
+                            },
+                        );
+                        l3_mgr.send_outbound(
+                            &leaf_tag,
+                            leaf_ob,
+                            ip_pkt.to_vec(),
+                            now,
+                            tun_fd,
+                            tx_bytes,
+                        );
+                        return;
+                    }
                 }
-                if l3_mgr.pinned_flows.len() < MAX_L3_PINNED_FLOWS {
-                    let leaf_tag: Arc<str> = Arc::from(leaf_ob.tag());
-                    l3_mgr.pinned_flows.insert(
-                        (17, key),
-                        L3PinnedFlow {
-                            leaf_tag: Arc::clone(&leaf_tag),
-                            last_active: now,
-                            is_tcp: false,
-                            closing: false,
-                        },
-                    );
-                    l3_mgr.send_outbound(
-                        &leaf_tag,
-                        leaf_ob,
-                        ip_pkt.to_vec(),
-                        now,
-                        tun_fd,
-                        tx_bytes,
-                    );
-                    return;
-                }
+                L3Probe::UseL3(_) | L3Probe::FallbackL4 => {}
             }
 
             // 4. L4 UDP relay (HijackDns, FakeIP, VLESS/Trojan/Hy2/TUIC/SS/Direct)
@@ -1797,7 +1978,8 @@ fn handle_incoming_ip_packet(
         }
         // Native ICMPv4 Echo Request (type 8) / ICMPv6 Echo Request (type 128) via L3-bypass
         1 if !parsed.is_v6 && ip_pkt.len() >= l4 + 8 && ip_pkt[l4] == 8 => {
-            if let Some(leaf_ob) = select_l3_bypass_leaf(
+            let icmp_dst = SocketAddr::new(dst_ip, 0);
+            if let L3Probe::UseL3(leaf_ob) = probe_l3_bypass(
                 rt,
                 tag,
                 forced_outbound,
@@ -1805,15 +1987,17 @@ fn handle_incoming_ip_packet(
                 false,
                 Network::Udp,
                 src_ip,
-                SocketAddr::new(dst_ip, 0),
+                icmp_dst,
             ) && l3_mgr.can_use_l3(leaf_ob.as_ref(), false, now)
             {
+                record_committed_l3_route(rt, tag, forced_outbound, Network::Udp, src_ip, icmp_dst);
                 let leaf_tag = leaf_ob.tag().to_string();
                 l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd, tx_bytes);
             }
         }
         58 if parsed.is_v6 && ip_pkt.len() >= l4 + 8 && ip_pkt[l4] == 128 => {
-            if let Some(leaf_ob) = select_l3_bypass_leaf(
+            let icmp_dst = SocketAddr::new(dst_ip, 0);
+            if let L3Probe::UseL3(leaf_ob) = probe_l3_bypass(
                 rt,
                 tag,
                 forced_outbound,
@@ -1821,9 +2005,10 @@ fn handle_incoming_ip_packet(
                 false,
                 Network::Udp,
                 src_ip,
-                SocketAddr::new(dst_ip, 0),
+                icmp_dst,
             ) && l3_mgr.can_use_l3(leaf_ob.as_ref(), true, now)
             {
+                record_committed_l3_route(rt, tag, forced_outbound, Network::Udp, src_ip, icmp_dst);
                 let leaf_tag = leaf_ob.tag().to_string();
                 l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd, tx_bytes);
             }
@@ -3175,6 +3360,7 @@ mod tests {
                 down_eof: false,
                 created_at: Instant::now(),
                 closing_since: None,
+                drain_stalled_since: None,
             },
         );
         reap_dead_tcp_flows(&mut tcp_flows, &mut srv_sockets);
@@ -3309,6 +3495,7 @@ mod tests {
                 down_eof: false,
                 created_at: Instant::now(),
                 closing_since: None,
+                drain_stalled_since: None,
             },
         );
         reap_dead_tcp_flows(&mut tcp_flows, &mut srv_sockets);
@@ -3386,6 +3573,7 @@ mod tests {
                 down_eof: false,
                 created_at: Instant::now(),
                 closing_since: None,
+                drain_stalled_since: None,
             },
         );
         reap_dead_tcp_flows(&mut tcp_flows, &mut srv_sockets);
@@ -3671,5 +3859,240 @@ mod tests {
             .unwrap();
         assert_eq!(got, payload.len());
         assert_eq!(received, payload);
+    }
+
+    #[test]
+    fn random_smoltcp_seed_is_nonzero_and_unpredictable() {
+        let s1 = random_smoltcp_seed();
+        let s2 = random_smoltcp_seed();
+        assert_ne!(s1, 0);
+        assert_ne!(s2, 0);
+        assert_ne!(s1, 0x51a7_9b23);
+        assert_ne!(s1, s2);
+    }
+
+    #[test]
+    fn stalled_download_drain_aborts_after_30s_and_emits_rst_when_polled_before_removal() {
+        let mut cli_dev = VirtualTunDevice::new(1500);
+        let mut srv_dev = VirtualTunDevice::new(1500);
+        let t0 = SmolInstant::from_millis(0);
+
+        let mut cli_cfg = IfaceConfig::new(HardwareAddress::Ip);
+        cli_cfg.random_seed = 11;
+        let mut cli_iface = Interface::new(cli_cfg, &mut cli_dev, t0);
+        cli_iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::v4(10, 0, 0, 2), 24));
+        });
+        let _ = cli_iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Address::new(10, 0, 0, 1));
+
+        let mut srv_cfg = IfaceConfig::new(HardwareAddress::Ip);
+        srv_cfg.random_seed = 12;
+        let mut srv_iface = Interface::new(srv_cfg, &mut srv_dev, t0);
+        srv_iface.set_any_ip(true);
+        srv_iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::v4(10, 0, 0, 1), 0));
+        });
+        let _ = srv_iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Address::new(10, 0, 0, 1));
+
+        let mut cli_sockets = SocketSet::new(vec![]);
+        let mut srv_sockets = SocketSet::new(vec![]);
+        let mut cli_sock = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+        );
+        let mut srv_sock = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+            tcp::SocketBuffer::new(vec![0u8; 4096]),
+        );
+        let dst = IpEndpoint::new(IpAddress::v4(1, 1, 1, 1), 443);
+        srv_sock.listen(dst).unwrap();
+        cli_sock.connect(cli_iface.context(), dst, 46000).unwrap();
+        let _cli_h = cli_sockets.add(cli_sock);
+        let srv_h = srv_sockets.add(srv_sock);
+
+        for step in 1..=4 {
+            let t = SmolInstant::from_millis(step * 10);
+            cli_iface.poll(t, &mut cli_dev, &mut cli_sockets);
+            while let Some(pkt) = cli_dev.tx_queue.pop_front() {
+                srv_dev.push_rx(&pkt);
+            }
+            srv_iface.poll(t, &mut srv_dev, &mut srv_sockets);
+            while let Some(pkt) = srv_dev.tx_queue.pop_front() {
+                cli_dev.push_rx(&pkt);
+            }
+        }
+        assert_eq!(
+            srv_sockets.get::<tcp::Socket>(srv_h).state(),
+            TcpState::Established
+        );
+
+        let (to_tx, to_rx) = mpsc::channel::<Vec<u8>>(4);
+        let (from_tx, from_rx) = mpsc::channel::<Vec<u8>>(4);
+        from_tx.try_send(vec![0x77u8; 1024]).unwrap();
+        drop(from_tx); // Server half-closed download while chunk remains buffered
+
+        let base = Instant::now();
+        let mut entry = TcpFlowEntry {
+            handle: srv_h,
+            to_relay: Some(to_tx),
+            from_relay: from_rx,
+            pending_relay: None,
+            pending_down: vec![0x88u8; 512],
+            pending_down_pos: 0,
+            down_eof: false,
+            created_at: base,
+            closing_since: None,
+            drain_stalled_since: None,
+        };
+
+        let sock = srv_sockets.get_mut::<tcp::Socket>(srv_h);
+        // While `to_rx` is still alive (active half-closed TCP upload), must NOT abort even after >= 30s!
+        assert!(!check_stalled_download_drain(&mut entry, sock, false, base));
+        assert!(entry.drain_stalled_since.is_none());
+        assert!(!check_stalled_download_drain(
+            &mut entry,
+            sock,
+            false,
+            base + Duration::from_secs(60)
+        ));
+        assert_eq!(sock.state(), TcpState::Established);
+
+        // Once relay exits (dropping `to_rx`), progress still resets stall timer; zero progress aborts at +30s.
+        drop(to_rx);
+        assert!(!check_stalled_download_drain(&mut entry, sock, true, base));
+        assert!(entry.drain_stalled_since.is_none());
+        assert!(!check_stalled_download_drain(&mut entry, sock, false, base));
+        assert!(entry.drain_stalled_since.is_some());
+        assert!(!check_stalled_download_drain(
+            &mut entry,
+            sock,
+            false,
+            base + Duration::from_secs(29)
+        ));
+        assert!(check_stalled_download_drain(
+            &mut entry,
+            sock,
+            false,
+            base + Duration::from_secs(30)
+        ));
+        assert!(entry.pending_down.is_empty());
+        assert!(entry.from_relay.is_empty());
+        assert!(entry.to_relay.is_none());
+        assert_eq!(sock.state(), TcpState::Closed);
+
+        // Polling smoltcp BEFORE removing the aborted socket must emit the wire TCP RST.
+        srv_dev.tx_queue.clear();
+        poll_smoltcp_burst(
+            &mut srv_iface,
+            SmolInstant::from_millis(100),
+            &mut srv_dev,
+            &mut srv_sockets,
+        );
+        let saw_rst = srv_dev.tx_queue.iter().any(|pkt| {
+            pkt.len() >= 40 && (pkt[0] >> 4) == 4 && pkt[9] == 6 && (pkt[33] & 0x04) != 0
+        });
+        assert!(
+            saw_rst,
+            "polling smoltcp before removing an aborted socket must emit a TCP RST packet"
+        );
+    }
+
+    #[test]
+    fn probe_l3_bypass_returns_reject_and_does_not_mutate_autolist_hits() {
+        let cfg_json = r#"{
+            "outbounds": [
+                { "type": "direct", "tag": "direct" }
+            ],
+            "route": {
+                "rules": [
+                    { "domain_suffix": ["allowed.example"], "outbound": "direct" },
+                    { "network": "udp", "port": 443, "action": "reject" },
+                    { "network": "tcp", "port": 443, "action": "reject" }
+                ],
+                "final": "direct"
+            }
+        }"#;
+        let cfg = awgm_proto::Config::from_json_str(cfg_json).unwrap();
+        let outbounds = awgm_outbound::OutboundRegistry::from_config(&cfg).unwrap();
+        let router = Arc::new(awgm_router::Router::from_config(&cfg, None).unwrap());
+        let autolist = Arc::new(awgm_router::AutolistEngine::new(
+            awgm_router::AutolistConfig::default(),
+        ));
+        autolist
+            .add_ip(
+                IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                Some(300),
+                Some("direct"),
+            )
+            .unwrap();
+        router.attach_autolist(Arc::clone(&autolist));
+        let rt = InboundRuntime {
+            router,
+            outbounds,
+            dns: None,
+            stats: awgm_proto::StatsRegistry::new(),
+        };
+        let res = probe_l3_bypass(
+            &rt,
+            "tun-in",
+            None,
+            true,
+            false,
+            Network::Udp,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
+        );
+        assert!(matches!(res, L3Probe::Reject));
+        // TCP Reject preceded by a domain rule with sniff=true MUST return FallbackL4 (needs SNI sniff).
+        let tcp_sniff_reject = probe_l3_bypass(
+            &rt,
+            "tun-in",
+            None,
+            true,
+            false,
+            Network::Tcp,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
+        );
+        assert!(matches!(tcp_sniff_reject, L3Probe::FallbackL4));
+        // Same TCP Reject with sniff=false returns Reject.
+        let tcp_nosniff_reject = probe_l3_bypass(
+            &rt,
+            "tun-in",
+            None,
+            false,
+            false,
+            Network::Tcp,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
+        );
+        assert!(matches!(tcp_nosniff_reject, L3Probe::Reject));
+        let non_reject = probe_l3_bypass(
+            &rt,
+            "tun-in",
+            None,
+            false,
+            false,
+            Network::Udp,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
+        );
+        assert!(matches!(non_reject, L3Probe::FallbackL4));
+        // Speculative L3 probes must use route_peek() and NEVER increment Autolist hit counters.
+        assert_eq!(autolist.snapshot().stats.total_route_hits, 0);
+        // Sanity check: an actual committed route() call DOES hit the attached Autolist entry.
+        let _ = rt.router.route(&MatchContext {
+            inbound: "tun-in".to_string(),
+            network: Network::Udp,
+            source_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
+            target: TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)),
+            protocol: None,
+            sniffed_domain: None,
+        });
+        assert_eq!(autolist.snapshot().stats.total_route_hits, 1);
     }
 }
