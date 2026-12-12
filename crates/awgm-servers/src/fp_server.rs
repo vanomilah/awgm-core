@@ -4379,10 +4379,12 @@ mod tests {
     ) -> (RawHttpResp, FpResponseEnvelope) {
         let raw_fp = encode_fp_request(env).unwrap();
         let path_only = path_and_query.split('?').next().unwrap();
+        static TEST_NONCE_SEQ: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(1);
         let ts_str = current_epoch_ms().to_string();
-        let nonce = "0123456789abcdef0123456789abcdef";
+        let nonce_seq = TEST_NONCE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nonce = format!("0123456789abcdef{nonce_seq:016x}");
         let sig = compute_fp_hmac(
-            secret, method, path_only, client_id, &ts_str, nonce, &raw_fp,
+            secret, method, path_only, client_id, &ts_str, &nonce, &raw_fp,
         );
         let sig_hex = hex::encode(sig);
 

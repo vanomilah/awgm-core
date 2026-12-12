@@ -29,6 +29,9 @@ pub struct ScoutStreamEvent {
 pub struct ScoutSubscription {
     pub scan_id: u32,
     pub active: bool,
+    /// Normalized cursor (`since_id.min(next_event_id)`) so stale `Last-Event-ID` values from
+    /// prior daemon runs never suppress future live events or hang non-follow streams.
+    pub effective_since_id: u64,
     pub backlog: Vec<ScoutStreamEvent>,
     pub rx: broadcast::Receiver<ScoutStreamEvent>,
 }
@@ -162,6 +165,53 @@ impl ScoutInner {
     }
 }
 
+struct ScanTaskCleanupGuard {
+    inner: Arc<Mutex<ScoutInner>>,
+    scan_id: u32,
+    armed: bool,
+}
+
+impl Drop for ScanTaskCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let cancel_to_fire = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.scan_id == self.scan_id && g.running {
+                g.running = false;
+                g.finished = true;
+                g.aborted = true;
+                g.exit_code = Some(2);
+                let c = g.active_cancel.take();
+                g.active_task = None;
+                if g.last_error.is_none() {
+                    g.last_error = Some("scout task terminated unexpectedly".to_string());
+                }
+                if !g.terminal_emitted {
+                    g.terminal_emitted = true;
+                    let synthetic = serde_json::json!({
+                        "type": "done",
+                        "scanned": g.scanned,
+                        "hits": g.hits_count,
+                        "elapsed_ms": 0,
+                        "aborted": true,
+                        "error": "scout task terminated unexpectedly"
+                    })
+                    .to_string();
+                    g.push_event(self.scan_id, "done".to_string(), synthetic);
+                }
+                c
+            } else {
+                None
+            }
+        };
+        if let Some(c) = cancel_to_fire {
+            c.cancel();
+        }
+    }
+}
+
 /// Manages single-active-session background `awgm-scout` execution, SSE fan-out, and
 /// optional live endpoint auto-failover onto `OutboundRegistry`.
 ///
@@ -180,11 +230,14 @@ impl Default for ScoutController {
 
 impl Drop for ScoutController {
     fn drop(&mut self) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = g.active_cancel.take() {
+        let (prev_cancel, prev_task) = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (g.active_cancel.take(), g.active_task.take())
+        };
+        if let Some(c) = prev_cancel {
             c.cancel();
         }
-        if let Some(t) = g.active_task.take() {
+        if let Some(t) = prev_task {
             t.abort();
         }
     }
@@ -207,20 +260,27 @@ fn build_wg_target_meta(
         return (target_meta, None);
     }
     if !cfg.targets.is_empty() {
+        let mut included = 0usize;
         for t in &cfg.targets {
+            if cfg.is_excluded(t.endpoint) {
+                continue;
+            }
+            if included >= cfg.max_candidates {
+                break;
+            }
+            included += 1;
             let eff_pub = t.peer_public_key.unwrap_or(cfg.peer_public_key);
             let eff_psk = t.preshared_key.unwrap_or(cfg.preshared_key);
             let eff_res = t.reserved.unwrap_or(cfg.reserved);
-            target_meta.insert(
-                (t.endpoint.to_string(), t.label.clone()),
-                TargetMeta {
+            target_meta
+                .entry((t.endpoint.to_string(), t.label.clone()))
+                .or_insert_with(|| TargetMeta {
                     peer_public_key: Some(
                         base64::engine::general_purpose::STANDARD.encode(eff_pub),
                     ),
                     preshared_key: Some(encode_psk_opt(eff_psk)),
                     reserved: Some(eff_res),
-                },
-            );
+                });
         }
         (target_meta, None)
     } else {
@@ -300,11 +360,17 @@ impl ScoutController {
             }
         }
 
-        let (target_meta, default_wg_meta) = build_wg_target_meta(&cfg, &extra);
+        let (target_meta, default_wg_meta) = if auto_swap_tag.is_some() {
+            build_wg_target_meta(&cfg, &extra)
+        } else {
+            (HashMap::new(), None)
+        };
 
-        let (scan_id, cancel) = {
+        let (scan_id, cancel, prev_cancel, prev_task) = {
             let _swap_guard = self.swap_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut prev_cancel = None;
+            let mut prev_task = None;
             if g.running {
                 if !replace {
                     return Err((
@@ -315,12 +381,8 @@ impl ScoutController {
                         ),
                     ));
                 }
-                if let Some(prev_cancel) = g.active_cancel.take() {
-                    prev_cancel.cancel();
-                }
-                if let Some(prev_task) = g.active_task.take() {
-                    prev_task.abort();
-                }
+                prev_cancel = g.active_cancel.take();
+                prev_task = g.active_task.take();
                 if !g.terminal_emitted && g.scan_id != 0 {
                     let old_scan_id = g.scan_id;
                     g.aborted = true;
@@ -355,8 +417,16 @@ impl ScoutController {
 
             let cancel = CancellationToken::new();
             g.active_cancel = Some(cancel.clone());
-            (g.scan_id, cancel)
+            (g.scan_id, cancel, prev_cancel, prev_task)
         };
+        // Cancel and abort any replaced scan OUTSIDE `inner`/`swap_lock` so synchronous
+        // Tokio task drop during runtime shutdown cannot re-enter `self.inner.lock()`.
+        if let Some(c) = prev_cancel {
+            c.cancel();
+        }
+        if let Some(t) = prev_task {
+            t.abort();
+        }
 
         let inner_bg = Arc::clone(&self.inner);
         let swap_lock_bg = Arc::clone(&self.swap_lock);
@@ -364,6 +434,11 @@ impl ScoutController {
         let cancel_sink = cancel.clone();
         let mode_bg = cfg.mode;
         let task = tokio::spawn(async move {
+            let mut cleanup_guard = ScanTaskCleanupGuard {
+                inner: Arc::clone(&inner_bg),
+                scan_id,
+                armed: true,
+            };
             let sink = ControllerEventSink {
                 swap_lock: swap_lock_bg,
                 inner: Arc::clone(&inner_bg),
@@ -382,6 +457,7 @@ impl ScoutController {
             drop(writer);
 
             let mut g = inner_bg.lock().unwrap_or_else(|e| e.into_inner());
+            cleanup_guard.armed = false;
             if g.scan_id == scan_id {
                 g.running = false;
                 g.finished = true;
@@ -404,13 +480,17 @@ impl ScoutController {
             }
         });
 
-        {
+        let abort_task = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.scan_id == scan_id && g.running {
                 g.active_task = Some(task);
+                None
             } else {
-                task.abort();
+                Some(task)
             }
+        };
+        if let Some(t) = abort_task {
+            t.abort();
         }
 
         Ok(ScoutStartResponse {
@@ -423,19 +503,18 @@ impl ScoutController {
 
     pub fn stop(&self) -> ScoutStopResponse {
         let _swap_guard = self.swap_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let stopped = if g.running {
-            if let Some(c) = &g.active_cancel {
-                c.cancel();
+        let (stopped, scan_id, cancel) = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.running {
+                (true, g.scan_id, g.active_cancel.clone())
+            } else {
+                (false, g.scan_id, None)
             }
-            true
-        } else {
-            false
         };
-        ScoutStopResponse {
-            stopped,
-            scan_id: g.scan_id,
+        if let Some(c) = cancel {
+            c.cancel();
         }
+        ScoutStopResponse { stopped, scan_id }
     }
 
     pub fn status(&self) -> ScoutStatusSnapshot {
@@ -461,6 +540,7 @@ impl ScoutController {
     pub fn subscribe(&self, since_id: u64) -> ScoutSubscription {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let rx = g.tx.subscribe();
+        let effective_since_id = since_id.min(g.next_event_id);
         let backlog = g
             .recent_events
             .iter()
@@ -470,6 +550,7 @@ impl ScoutController {
         ScoutSubscription {
             scan_id: g.scan_id,
             active: g.is_stream_active(),
+            effective_since_id,
             backlog,
             rx,
         }
@@ -974,5 +1055,105 @@ mod tests {
             .get(&("198.51.100.30:51820".to_string(), None))
             .unwrap();
         assert_eq!(m_clear.preshared_key.as_ref().map(|z| z.as_str()), Some(""));
+    }
+
+    #[test]
+    fn cleanup_guard_recovers_controller_state_on_abnormal_drop() {
+        let ctrl = ScoutController::new();
+        let cancel = CancellationToken::new();
+        {
+            let mut g = ctrl.inner.lock().unwrap();
+            g.scan_id = 7;
+            g.running = true;
+            g.finished = false;
+            g.aborted = false;
+            g.terminal_emitted = false;
+            g.active_cancel = Some(cancel.clone());
+        }
+
+        let mut sub = ctrl.subscribe(0);
+        {
+            let _guard = ScanTaskCleanupGuard {
+                inner: Arc::clone(&ctrl.inner),
+                scan_id: 7,
+                armed: true,
+            };
+            // Drop without disarm() to simulate a panic/unwind inside the scan task.
+        }
+
+        let st = ctrl.status();
+        assert!(cancel.is_cancelled());
+        assert!(!st.running);
+        assert!(st.finished);
+        assert!(st.aborted);
+        assert_eq!(st.exit_code, Some(2));
+        assert!(st.error.as_deref().unwrap_or("").contains("unexpectedly"));
+
+        let ev = sub.rx.try_recv().expect("synthetic terminal done event");
+        assert_eq!(ev.scan_id, 7);
+        assert_eq!(ev.event_type, "done");
+        assert!(ev.data.contains("\"aborted\":true"));
+    }
+
+    #[test]
+    fn subscribe_clamps_stale_since_id_to_next_event_id() {
+        let ctrl = ScoutController::new();
+        let sub = ctrl.subscribe(999_999);
+        assert_eq!(sub.effective_since_id, 0);
+
+        {
+            let mut g = ctrl.inner.lock().unwrap();
+            g.scan_id = 1;
+            g.push_event(1, "start".to_string(), r#"{"type":"start"}"#.to_string());
+        }
+        let sub2 = ctrl.subscribe(999_999);
+        assert_eq!(sub2.effective_since_id, 1);
+        let sub3 = ctrl.subscribe(0);
+        assert_eq!(sub3.effective_since_id, 0);
+    }
+
+    #[test]
+    fn wg_target_meta_respects_exclusions_max_candidates_and_first_entry_wins() {
+        let (priv_k, _) = test_wg_keypair(0x11);
+        let (_, pub1) = test_wg_keypair(0x22);
+        let (_, pub2) = test_wg_keypair(0x33);
+        let (_, pub3) = test_wg_keypair(0x44);
+
+        let raw = serde_json::json!({
+            "mode": "wg",
+            "private_key": priv_k,
+            "max_candidates": 2,
+            "exclude_endpoints": ["198.51.100.1:51820"],
+            "targets": [
+                {"endpoint": "198.51.100.1:51820", "peer_public_key": pub1, "label": "excluded"},
+                {"endpoint": "198.51.100.2:51820", "peer_public_key": pub1, "label": "dup"},
+                {"endpoint": "198.51.100.2:51820", "peer_public_key": pub2, "label": "dup"},
+                {"endpoint": "198.51.100.3:51820", "peer_public_key": pub3, "label": "over-cap"}
+            ]
+        })
+        .to_string();
+        let cfg = parse_config_bytes(raw.as_bytes()).unwrap();
+        let extra: ScoutStartExtra = serde_json::from_slice(raw.as_bytes()).unwrap();
+        let (map, _) = build_wg_target_meta(&cfg, &extra);
+
+        assert!(!map.contains_key(&(
+            "198.51.100.1:51820".to_string(),
+            Some("excluded".to_string())
+        )));
+        let dup = map
+            .get(&("198.51.100.2:51820".to_string(), Some("dup".to_string())))
+            .expect("kept target");
+        assert_eq!(
+            dup.peer_public_key.as_deref(),
+            Some(pub1.as_str()),
+            "first target entry must win on duplicate (endpoint, label)"
+        );
+        assert!(
+            !map.contains_key(&(
+                "198.51.100.3:51820".to_string(),
+                Some("over-cap".to_string())
+            )),
+            "targets beyond max_candidates must not be inserted"
+        );
     }
 }

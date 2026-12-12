@@ -477,6 +477,35 @@ async fn read_chunked_body(
     }
 }
 
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(is_http_tchar)
+}
+
+fn trim_http_ows(s: &str) -> &str {
+    s.trim_matches(|c| c == ' ' || c == '\t')
+}
+
 async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> Result<()> {
     let mut buf = ZeroizingBuf::with_capacity(4096);
     let header_deadline = tokio::time::Instant::now() + API_READ_TIMEOUT;
@@ -511,50 +540,71 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
     };
     hdr_tmp.zeroize();
 
-    let (
-        method_owned,
-        path_owned,
-        mut query,
-        content_len,
-        bad_content_len,
-        te_chunked,
-        te_unsupported,
-        auth_header,
-        awgm_token_header,
-        last_event_id,
-        upgrade_ws,
-        connection_upgrade,
-        ws_key,
-        ws_version,
-    ) = {
-        let head = std::str::from_utf8(&buf.as_slice()[..header_end]).unwrap_or("");
-        let mut lines = head.split("\r\n");
-        let req_line = lines.next().unwrap_or("");
-        let mut parts = req_line.split_whitespace();
-        let method = parts.next().unwrap_or("GET").to_string();
-        let raw_target = parts.next().unwrap_or("/");
-        let (path_str, query) = match raw_target.split_once('?') {
-            Some((p, q)) => (p.to_string(), parse_query(q)),
-            None => (raw_target.to_string(), HashMap::new()),
-        };
+    if header_end > MAX_API_HEADER_BYTES {
+        drop(buf);
+        write_json(
+            &mut stream,
+            431,
+            "Request Header Fields Too Large",
+            r#"{"message":"headers too large"}"#,
+        )
+        .await?;
+        return Ok(());
+    }
 
-        let mut content_len: Option<u64> = None;
-        let mut bad_content_len = false;
-        let mut te_chunked = false;
-        let mut te_unsupported = false;
-        let mut auth_header: Option<Zeroizing<String>> = None;
-        let mut awgm_token_header: Option<Zeroizing<String>> = None;
-        let mut last_event_id: Option<u64> = None;
-        let mut upgrade_ws = false;
-        let mut connection_upgrade = false;
-        let mut ws_key: Option<String> = None;
-        let mut ws_version: Option<String> = None;
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                let val = v.trim();
+    let parsed_head = {
+        let head_res: Result<_, ()> = (|| {
+            let head = std::str::from_utf8(&buf.as_slice()[..header_end]).map_err(|_| ())?;
+            let mut lines = head.split("\r\n");
+            let req_line = lines.next().ok_or(())?;
+            if req_line.is_empty() || req_line.contains(['\r', '\n']) {
+                return Err(());
+            }
+            let mut parts = req_line.split(' ');
+            let method = parts.next().ok_or(())?;
+            let raw_target = parts.next().ok_or(())?;
+            let version = parts.next().ok_or(())?;
+            if parts.next().is_some()
+                || !is_http_token(method)
+                || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+                || !(raw_target.starts_with('/')
+                    || (method.eq_ignore_ascii_case("OPTIONS") && raw_target == "*"))
+                || raw_target.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            {
+                return Err(());
+            }
+            let is_http_10 = version == "HTTP/1.0";
+            let (raw_path, raw_query) = match raw_target.split_once('?') {
+                Some((p, q)) => (p, Some(q)),
+                None => (raw_target, None),
+            };
+
+            let mut content_len: Option<u64> = None;
+            let mut bad_content_len = false;
+            let mut te_chunked = false;
+            let mut te_unsupported = false;
+            let mut host_count: usize = 0;
+            let mut auth_header: Option<Zeroizing<String>> = None;
+            let mut awgm_token_header: Option<Zeroizing<String>> = None;
+            let mut last_event_id: Option<u64> = None;
+            let mut upgrade_ws = false;
+            let mut connection_upgrade = false;
+            let mut ws_key: Option<String> = None;
+            let mut ws_version: Option<String> = None;
+            for line in lines {
+                if line.contains(['\r', '\n']) {
+                    return Err(());
+                }
+                let Some((k, v)) = line.split_once(':') else {
+                    return Err(());
+                };
+                if !is_http_token(k) || v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+                    return Err(());
+                }
+                let val = trim_http_ows(v);
                 if k.eq_ignore_ascii_case("content-length") {
                     for item in val.split(',') {
-                        let t = item.trim();
+                        let t = trim_http_ows(item);
                         if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
                             bad_content_len = true;
                             break;
@@ -576,7 +626,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                     }
                 } else if k.eq_ignore_ascii_case("transfer-encoding") {
                     let mut saw_any = false;
-                    for tok in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    for tok in val.split(',').map(trim_http_ows).filter(|s| !s.is_empty()) {
                         saw_any = true;
                         if tok.eq_ignore_ascii_case("chunked") && !te_chunked {
                             te_chunked = true;
@@ -587,6 +637,8 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                     if !saw_any {
                         te_unsupported = true;
                     }
+                } else if k.eq_ignore_ascii_case("host") {
+                    host_count += 1;
                 } else if k.eq_ignore_ascii_case("authorization") {
                     auth_header = Some(Zeroizing::new(val.to_string()));
                 } else if k.eq_ignore_ascii_case("x-awgm-token") {
@@ -602,7 +654,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 } else if k.eq_ignore_ascii_case("connection") {
                     if val
                         .split(',')
-                        .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+                        .any(|tok| trim_http_ows(tok).eq_ignore_ascii_case("upgrade"))
                     {
                         connection_upgrade = true;
                     }
@@ -614,28 +666,100 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                     ws_version = Some(val.to_string());
                 }
             }
-        }
-        (
-            method,
-            path_str,
-            query,
-            content_len,
-            bad_content_len,
-            te_chunked,
-            te_unsupported,
-            auth_header,
-            awgm_token_header,
-            last_event_id,
-            upgrade_ws,
-            connection_upgrade,
-            ws_key,
-            ws_version,
+            // RFC 9112 §3.2: HTTP/1.1 requests MUST contain exactly one Host header;
+            // duplicate Host headers are invalid on both HTTP/1.0 and HTTP/1.1.
+            if host_count > 1 || (!is_http_10 && host_count == 0) {
+                return Err(());
+            }
+            // Defer query decoding until after header validation succeeds so `?token=`
+            // is never decoded into an unzeroized map on malformed requests.
+            let mut query = raw_query.map(parse_query).unwrap_or_default();
+            let query_token = query.remove("token").map(Zeroizing::new);
+            Ok((
+                method.to_string(),
+                raw_path.to_string(),
+                is_http_10,
+                query,
+                query_token,
+                content_len,
+                bad_content_len,
+                te_chunked,
+                te_unsupported,
+                auth_header,
+                awgm_token_header,
+                last_event_id,
+                upgrade_ws,
+                connection_upgrade,
+                ws_key,
+                ws_version,
+            ))
+        })();
+        head_res
+    };
+    let Ok((
+        method_owned,
+        path_owned,
+        is_http_10,
+        query,
+        query_token,
+        content_len,
+        bad_content_len,
+        te_chunked,
+        te_unsupported,
+        auth_header,
+        awgm_token_header,
+        last_event_id,
+        upgrade_ws,
+        connection_upgrade,
+        ws_key,
+        ws_version,
+    )) = parsed_head
+    else {
+        drop(buf);
+        write_json(
+            &mut stream,
+            400,
+            "Bad Request",
+            r#"{"message":"malformed HTTP request"}"#,
         )
+        .await?;
+        return Ok(());
     };
 
-    // Extract and remove `?token=` from `query` into a Zeroizing string so credentials
-    // never linger in plaintext across long-lived WebSocket / SSE / HTTP streaming handlers.
-    let query_token = query.remove("token").map(Zeroizing::new);
+    // Reject invalid/conflicting Content-Length, Transfer-Encoding on HTTP/1.0, or combined
+    // Transfer-Encoding + Content-Length (RFC 9112 §6.1/§6.3) BEFORE OPTIONS/WebSocket dispatch
+    // to prevent proxy framing desync.
+    if bad_content_len
+        || (is_http_10 && (te_chunked || te_unsupported))
+        || (content_len.is_some() && (te_chunked || te_unsupported))
+    {
+        drop(auth_header);
+        drop(awgm_token_header);
+        drop(query_token);
+        drop(buf);
+        write_json(
+            &mut stream,
+            400,
+            "Bad Request",
+            r#"{"message":"invalid Content-Length or Transfer-Encoding"}"#,
+        )
+        .await?;
+        return Ok(());
+    }
+    if te_unsupported {
+        drop(auth_header);
+        drop(awgm_token_header);
+        drop(query_token);
+        drop(buf);
+        write_json(
+            &mut stream,
+            501,
+            "Not Implemented",
+            r#"{"message":"unsupported Transfer-Encoding"}"#,
+        )
+        .await?;
+        return Ok(());
+    }
 
     if method_owned.eq_ignore_ascii_case("OPTIONS") {
         drop(auth_header);
@@ -672,9 +796,23 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
     drop(awgm_token_header);
     drop(query_token);
 
-    let is_ws_request =
-        method_owned == "GET" && upgrade_ws && connection_upgrade && ws_key.is_some();
+    let is_ws_request = !is_http_10
+        && method_owned == "GET"
+        && upgrade_ws
+        && connection_upgrade
+        && ws_key.is_some();
     if is_ws_request {
+        if te_chunked || content_len.is_some_and(|n| n > 0) {
+            drop(buf);
+            write_json(
+                &mut stream,
+                400,
+                "Bad Request",
+                r#"{"message":"WebSocket upgrade request must not carry a body"}"#,
+            )
+            .await?;
+            return Ok(());
+        }
         if ws_version.as_deref() != Some("13") {
             drop(buf);
             let body = r#"{"message":"Sec-WebSocket-Version 13 required"}"#;
@@ -699,30 +837,6 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         drop(buf);
         let key = ws_key.unwrap_or_default();
         return handle_ws_route(stream, &key, leftover, &path_owned, &query, state).await;
-    }
-
-    // Reject invalid/conflicting Content-Length or combined Transfer-Encoding + Content-Length (RFC 9112 §6.3)
-    if bad_content_len || (content_len.is_some() && (te_chunked || te_unsupported)) {
-        drop(buf);
-        write_json(
-            &mut stream,
-            400,
-            "Bad Request",
-            r#"{"message":"invalid Content-Length or Transfer-Encoding"}"#,
-        )
-        .await?;
-        return Ok(());
-    }
-    if te_unsupported {
-        drop(buf);
-        write_json(
-            &mut stream,
-            501,
-            "Not Implemented",
-            r#"{"message":"unsupported Transfer-Encoding"}"#,
-        )
-        .await?;
-        return Ok(());
     }
 
     #[cfg(feature = "scout")]
@@ -774,21 +888,25 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         }
     } else {
         let expected_len = content_len.unwrap_or(0) as usize;
-        // Pre-allocate exact `expected_len` capacity so multi-packet secret payloads never reallocate.
-        let mut body = ZeroizingBuf::with_capacity(expected_len);
+        // Cap initial capacity to 8 KiB so unbacked `Content-Length` headers cannot OOM 64 MiB MIPS
+        // routers (`ZeroizingBuf::push_slice` zeroizes old buffers safely on growth).
+        let mut body = ZeroizingBuf::with_capacity(expected_len.min(8192));
         let leftover = &buf.as_slice()[header_end + 4..];
         let take = leftover.len().min(expected_len);
         body.push_slice(&leftover[..take]);
         drop(buf);
-        let mut tmp = Zeroizing::new(vec![0u8; 8192]);
-        while body.len() < expected_len {
-            let want = (expected_len - body.len()).min(tmp.len());
-            let n =
-                match tokio::time::timeout_at(body_deadline, stream.read(&mut tmp[..want])).await {
+        if body.len() < expected_len {
+            let mut tmp = Zeroizing::new(vec![0u8; (expected_len - body.len()).min(8192)]);
+            while body.len() < expected_len {
+                let want = (expected_len - body.len()).min(tmp.len());
+                let n = match tokio::time::timeout_at(body_deadline, stream.read(&mut tmp[..want]))
+                    .await
+                {
                     Ok(Ok(n)) if n > 0 => n,
                     _ => return Ok(()),
                 };
-            body.push_slice(&tmp[..n]);
+                body.push_slice(&tmp[..n]);
+            }
         }
         body
     };
@@ -798,15 +916,35 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
     if method == "GET"
         && let Some(name) = extract_proxy_delay_name(path)
     {
+        drop(body);
+        if state.outbounds.get(&name).is_none() {
+            write_json(
+                &mut stream,
+                404,
+                "Not Found",
+                r#"{"message":"Proxy not found"}"#,
+            )
+            .await?;
+            return Ok(());
+        }
         let url = query
             .get("url")
             .map(|s| s.as_str())
             .unwrap_or("http://www.gstatic.com/generate_204");
+        if let Err(e) = awgm_outbound::validate_public_probe_url(url) {
+            let payload = serde_json::to_string(&serde_json::json!({ "message": e.to_string() }))?;
+            write_json(&mut stream, 400, "Bad Request", &payload).await?;
+            return Ok(());
+        }
         let timeout_ms = query
             .get("timeout")
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(5000);
-        match state.outbounds.test_delay(&name, url, timeout_ms).await {
+        match state
+            .outbounds
+            .test_public_delay(&name, url, timeout_ms)
+            .await
+        {
             Ok(delay) => {
                 let payload = serde_json::to_string(&serde_json::json!({ "delay": delay }))?;
                 write_json(&mut stream, 200, "OK", &payload).await?;
@@ -823,6 +961,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
     if method == "GET"
         && let Some(name) = extract_group_delay_name(path)
     {
+        drop(body);
         let Some(snap) = state.outbounds.snapshot_one(&name) else {
             write_json(
                 &mut stream,
@@ -847,6 +986,11 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             .get("url")
             .cloned()
             .unwrap_or_else(|| "http://www.gstatic.com/generate_204".to_string());
+        if let Err(e) = awgm_outbound::validate_public_probe_url(&url) {
+            let payload = serde_json::to_string(&serde_json::json!({ "message": e.to_string() }))?;
+            write_json(&mut stream, 400, "Bad Request", &payload).await?;
+            return Ok(());
+        }
         let timeout_ms = query
             .get("timeout")
             .and_then(|s| s.parse::<u64>().ok())
@@ -861,7 +1005,10 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 let Ok(_permit) = sem_c.acquire_owned().await else {
                     return (member, None);
                 };
-                let res = outbounds.test_delay(&member, &url_c, timeout_ms).await.ok();
+                let res = outbounds
+                    .test_public_delay(&member, &url_c, timeout_ms)
+                    .await
+                    .ok();
                 (member, res)
             });
         }
@@ -1283,15 +1430,22 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         ("PUT", p) if p.starts_with("/proxies/") => {
             let name = percent_decode_path(&p["/proxies/".len()..]);
             match serde_json::from_slice::<SelectBody>(body.as_slice()) {
-                Ok(sel) => match state.outbounds.select(&name, &sel.name) {
-                    Ok(()) => write_empty(&mut stream, 204, "No Content").await?,
-                    Err(e) => {
-                        let payload = serde_json::to_string(
-                            &serde_json::json!({ "message": e.to_string() }),
-                        )?;
-                        write_json(&mut stream, 400, "Bad Request", &payload).await?;
+                Ok(sel) => {
+                    let ob = Arc::clone(&state.outbounds);
+                    let target = sel.name;
+                    let select_res = tokio::task::spawn_blocking(move || ob.select(&name, &target))
+                        .await
+                        .unwrap_or_else(|e| Err(anyhow::anyhow!("select task failed: {e}")));
+                    match select_res {
+                        Ok(()) => write_empty(&mut stream, 204, "No Content").await?,
+                        Err(e) => {
+                            let payload = serde_json::to_string(
+                                &serde_json::json!({ "message": e.to_string() }),
+                            )?;
+                            write_json(&mut stream, 400, "Bad Request", &payload).await?;
+                        }
                     }
-                },
+                }
                 Err(e) => {
                     let payload =
                         serde_json::to_string(&serde_json::json!({ "message": e.to_string() }))?;
@@ -1392,11 +1546,17 @@ async fn ws_read_client_event(
             if !masked {
                 bail!("RFC 6455 violation: unmasked client WebSocket frame");
             }
+            if !matches!(opcode, 0x00 | 0x01 | 0x02 | 0x08 | 0x09 | 0x0A) {
+                bail!("RFC 6455 violation: reserved WebSocket opcode {opcode:#x}");
+            }
             let is_control = (opcode & 0x08) != 0;
             if is_control && !fin {
                 bail!("RFC 6455 violation: fragmented WebSocket control frame");
             }
             let len7 = (b1 & 0x7F) as usize;
+            if is_control && len7 >= 126 {
+                bail!("RFC 6455 violation: control frame uses extended payload length");
+            }
             let (payload_len, hdr_len) = if len7 < 126 {
                 (len7, 2usize)
             } else if len7 == 126 {
@@ -1408,7 +1568,11 @@ async fn ws_read_client_event(
                     }
                     continue;
                 }
-                (u16::from_be_bytes([rx_buf[2], rx_buf[3]]) as usize, 4usize)
+                let plen = u16::from_be_bytes([rx_buf[2], rx_buf[3]]) as usize;
+                if plen < 126 {
+                    bail!("RFC 6455 violation: non-minimal 16-bit WebSocket payload length");
+                }
+                (plen, 4usize)
             } else {
                 if rx_buf.len() < 10 {
                     let n = rd.read_buf(rx_buf).await?;
@@ -1421,37 +1585,44 @@ async fn ws_read_client_event(
                     rx_buf[2], rx_buf[3], rx_buf[4], rx_buf[5], rx_buf[6], rx_buf[7], rx_buf[8],
                     rx_buf[9],
                 ]);
+                if raw64 <= u64::from(u16::MAX) {
+                    bail!("RFC 6455 violation: non-minimal 64-bit WebSocket payload length");
+                }
                 let plen = usize::try_from(raw64)
                     .map_err(|_| anyhow::anyhow!("WebSocket frame length overflow"))?;
                 (plen, 10usize)
             };
 
-            if is_control && payload_len > 125 {
-                bail!("RFC 6455 violation: control frame payload exceeds 125 bytes");
-            }
             if payload_len > MAX_WS_CLIENT_FRAME_BYTES {
                 bail!("client WebSocket frame exceeds {MAX_WS_CLIENT_FRAME_BYTES} bytes");
             }
 
             let total_len = hdr_len + 4 + payload_len;
             if rx_buf.len() >= total_len {
-                let mask = [
-                    rx_buf[hdr_len],
-                    rx_buf[hdr_len + 1],
-                    rx_buf[hdr_len + 2],
-                    rx_buf[hdr_len + 3],
-                ];
-                let mut payload = rx_buf[hdr_len + 4..total_len].to_vec();
-                for (i, b) in payload.iter_mut().enumerate() {
-                    *b ^= mask[i & 3];
-                }
-                rx_buf.drain(..total_len);
-                return match opcode {
-                    0x08 => Ok(WsClientEvent::Close),
-                    0x09 => Ok(WsClientEvent::Ping(payload)),
-                    0x0A => Ok(WsClientEvent::Pong),
-                    _ => Ok(WsClientEvent::Ignore),
+                let ev = if opcode == 0x09 {
+                    let mask = [
+                        rx_buf[hdr_len],
+                        rx_buf[hdr_len + 1],
+                        rx_buf[hdr_len + 2],
+                        rx_buf[hdr_len + 3],
+                    ];
+                    let mut payload = rx_buf[hdr_len + 4..total_len].to_vec();
+                    for (i, b) in payload.iter_mut().enumerate() {
+                        *b ^= mask[i & 3];
+                    }
+                    WsClientEvent::Ping(payload)
+                } else {
+                    match opcode {
+                        0x08 => WsClientEvent::Close,
+                        0x0A => WsClientEvent::Pong,
+                        _ => WsClientEvent::Ignore,
+                    }
                 };
+                rx_buf.drain(..total_len);
+                if rx_buf.is_empty() && rx_buf.capacity() > 4096 {
+                    rx_buf.shrink_to(4096);
+                }
+                return Ok(ev);
             }
         }
         let n = rd.read_buf(rx_buf).await?;
@@ -1837,7 +2008,7 @@ async fn stream_http_scout_sse(
     let sub = state.scout.subscribe(since_id);
     let target_scan_id = sub.scan_id;
     let mut rx = sub.rx;
-    let mut last_sent_id = since_id;
+    let mut last_sent_id = sub.effective_since_id;
     let mut saw_terminal = false;
     for ev in sub.backlog {
         if !follow && ev.scan_id != target_scan_id {
@@ -1881,6 +2052,10 @@ async fn stream_http_scout_sse(
                             break;
                         }
                         if ev.id <= last_sent_id {
+                            if !follow && (ev.event_type == "done" || ev.event_type == "error") {
+                                let _ = write_http_chunk_end(&mut wr).await;
+                                break;
+                            }
                             continue;
                         }
                         last_sent_id = ev.id;
@@ -1959,12 +2134,18 @@ async fn write_json(stream: &mut TcpStream, code: u16, reason: &str, body: &str)
 }
 
 async fn write_empty(stream: &mut TcpStream, code: u16, reason: &str) -> Result<()> {
+    // RFC 9110 §8.6: MUST NOT send `Content-Length` on 1xx or 204 No Content responses.
+    let cl_header = if code == 204 || (100..200).contains(&code) {
+        ""
+    } else {
+        "Content-Length: 0\r\n"
+    };
     let resp = format!(
         "HTTP/1.1 {code} {reason}\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\
          Access-Control-Allow-Headers: Content-Type, Authorization, X-Awgm-Token, Last-Event-ID\r\n\
-         Content-Length: 0\r\n\
+         {cl_header}\
          Connection: close\r\n\r\n"
     );
     tokio::time::timeout(API_WRITE_TIMEOUT, async {
@@ -3017,6 +3198,411 @@ mod tests {
         .await;
         assert!(clash_del_all.starts_with("HTTP/1.1 200"));
 
+        srv_task.abort();
+    }
+
+    async fn http_roundtrip_bytes(addr: SocketAddr, raw_req: &[u8]) -> String {
+        let mut cli = TcpStream::connect(addr).await.unwrap();
+        cli.write_all(raw_req).await.unwrap();
+        let mut resp = Vec::new();
+        cli.read_to_end(&mut resp).await.unwrap();
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    #[tokio::test]
+    async fn delay_endpoints_reject_ssrf_and_unknown_proxy() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+                "outbounds": [
+                    {"type": "direct", "tag": "direct"},
+                    {"type": "selector", "tag": "sel", "outbounds": ["direct"], "default": "direct"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let outbounds = OutboundRegistry::from_config(&cfg).unwrap();
+        let router = Arc::new(Router::from_config(&cfg, None).unwrap());
+        let state = Arc::new(ClashApiState::new(
+            "awgm-core test".to_string(),
+            None,
+            outbounds,
+            router,
+            StatsRegistry::new(),
+            LogBroadcaster::new(16),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st_srv = Arc::clone(&state);
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&st_srv);
+                tokio::spawn(async move {
+                    let _ = handle_http_conn(s, st).await;
+                });
+            }
+        });
+
+        for bad_url in [
+            "http://127.0.0.1/probe",
+            "http://127.1/probe",
+            "http://0x7f000001/probe",
+            "http://localhost/probe",
+            "http://ip6-localhost/probe",
+            "http://ip6-loopback/probe",
+            "http://localhost.localdomain/probe",
+            "http://192.168.1.1/probe",
+            "http://[::1]/probe",
+            "http://[::127.0.0.1]/probe",
+            "http://[::ffff:0:127.0.0.1]/probe",
+            "http://[64:ff9b::127.0.0.1]/probe",
+            "http://[64:ff9b:1::1]/probe",
+            "http://[2002:7f00:1::]/probe",
+            "http://[fec0::1]/probe",
+            "http://[100::1]/probe",
+            "example.com/generate_204",
+        ] {
+            let r_proxy = http_roundtrip(
+                addr,
+                &format!(
+                    "GET /proxies/direct/delay?url={bad_url}&timeout=500 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(
+                r_proxy.starts_with("HTTP/1.1 400"),
+                "proxy delay should reject {bad_url}, got: {r_proxy}"
+            );
+
+            let r_group = http_roundtrip(
+                addr,
+                &format!(
+                    "GET /group/sel/delay?url={bad_url}&timeout=500 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(
+                r_group.starts_with("HTTP/1.1 400"),
+                "group delay should reject {bad_url}, got: {r_group}"
+            );
+        }
+
+        let r_missing = http_roundtrip(
+            addr,
+            "GET /proxies/nonexistent/delay?url=http://www.gstatic.com/generate_204&timeout=500 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r_missing.starts_with("HTTP/1.1 404"),
+            "unknown proxy delay must return 404, got: {r_missing}"
+        );
+
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn http_parser_and_204_response_hardening() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+                "outbounds": [
+                    {"type": "direct", "tag": "direct"},
+                    {"type": "block", "tag": "block"},
+                    {"type": "selector", "tag": "sel", "outbounds": ["direct", "block"], "default": "direct"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let outbounds = OutboundRegistry::from_config(&cfg).unwrap();
+        let router = Arc::new(Router::from_config(&cfg, None).unwrap());
+        let state = Arc::new(ClashApiState::new(
+            "awgm-core test".to_string(),
+            None,
+            Arc::clone(&outbounds),
+            router,
+            StatsRegistry::new(),
+            LogBroadcaster::new(16),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st_srv = Arc::clone(&state);
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&st_srv);
+                tokio::spawn(async move {
+                    let _ = handle_http_conn(s, st).await;
+                });
+            }
+        });
+
+        // 1. Bare LF in headers -> 400
+        let r = http_roundtrip(addr, "GET /version HTTP/1.1\nHost: localhost\r\n\r\n").await;
+        assert!(r.starts_with("HTTP/1.1 400"), "bare LF: {r}");
+
+        // 2. Space before colon in header name -> 400
+        let r = http_roundtrip(addr, "GET /version HTTP/1.1\r\nHost : localhost\r\n\r\n").await;
+        assert!(r.starts_with("HTTP/1.1 400"), "obs-fold/space header: {r}");
+
+        // 3. Extra tokens in request-line -> 400
+        let r = http_roundtrip(
+            addr,
+            "GET /version extra HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 400"), "extra req-line token: {r}");
+
+        // 3b. Missing Host on HTTP/1.1 -> 400; duplicate Host -> 400 (RFC 9112 §3.2)
+        let r = http_roundtrip(addr, "GET /version HTTP/1.1\r\n\r\n").await;
+        assert!(r.starts_with("HTTP/1.1 400"), "missing Host: {r}");
+        let r = http_roundtrip(addr, "GET /version HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").await;
+        assert!(r.starts_with("HTTP/1.1 400"), "duplicate Host: {r}");
+        let r = http_roundtrip(addr, "GET /version HTTP/1.0\r\n\r\n").await;
+        assert!(r.starts_with("HTTP/1.1 200"), "HTTP/1.0 without Host: {r}");
+
+        // 4. Invalid UTF-8 in header -> 400
+        let r = http_roundtrip_bytes(
+            addr,
+            b"GET /version HTTP/1.1\r\nHost: local\xffhost\r\n\r\n",
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 400"), "invalid utf8: {r}");
+
+        // 5. Header block exceeding MAX_API_HEADER_BYTES -> 431
+        let big_hdr = format!(
+            "GET /version HTTP/1.1\r\nHost: localhost\r\nX-Pad: {}\r\n\r\n",
+            "a".repeat(MAX_API_HEADER_BYTES + 64)
+        );
+        let r = http_roundtrip(addr, &big_hdr).await;
+        assert!(r.starts_with("HTTP/1.1 431"), "oversize header: {r}");
+
+        // 6. Conflicting CL + TE even on OPTIONS -> 400
+        let r = http_roundtrip(
+            addr,
+            "OPTIONS /version HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 400"), "OPTIONS CL+TE: {r}");
+
+        // 6b. Transfer-Encoding on HTTP/1.0 -> 400 (RFC 9112 §6.1/§6.3)
+        let r = http_roundtrip(
+            addr,
+            "POST /version HTTP/1.0\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 400"), "HTTP/1.0 TE: {r}");
+
+        // 6c. Non-ASCII Unicode whitespace (NBSP U+00A0) in Content-Length / Transfer-Encoding must NOT be trimmed as OWS
+        let r = http_roundtrip(
+            addr,
+            "POST /version HTTP/1.1\r\nHost: localhost\r\nContent-Length: \u{00a0}0\r\n\r\n",
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 400"), "NBSP CL: {r}");
+        let r = http_roundtrip(
+            addr,
+            "POST /version HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: \u{00a0}chunked\r\n\r\n0\r\n\r\n",
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 501"), "NBSP TE: {r}");
+
+        // 7. WebSocket upgrade carrying body framing -> 400
+        let r = http_roundtrip(
+            addr,
+            "GET /traffic HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nContent-Length: 4\r\n\r\ntest",
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 400"), "WS with CL: {r}");
+
+        // 7b. WebSocket Upgrade on HTTP/1.0 MUST be ignored (RFC 9110 §7.8 / RFC 6455 §4.2.1)
+        let r = http_roundtrip(
+            addr,
+            "GET /version HTTP/1.0\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r.starts_with("HTTP/1.1 200"),
+            "HTTP/1.0 WS upgrade must not return 101: {r}"
+        );
+
+        // 8. 204 No Content MUST NOT include Content-Length
+        let r_opt =
+            http_roundtrip(addr, "OPTIONS /version HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(r_opt.starts_with("HTTP/1.1 204"), "OPTIONS 204: {r_opt}");
+        assert!(
+            !r_opt.to_ascii_lowercase().contains("content-length"),
+            "204 must omit Content-Length: {r_opt}"
+        );
+
+        // 9. PUT /proxies/sel switches selector via spawn_blocking and omits Content-Length on 204
+        let put_body = r#"{"name":"block"}"#;
+        let r_put = http_roundtrip(
+            addr,
+            &format!(
+                "PUT /proxies/sel HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{put_body}",
+                put_body.len()
+            ),
+        )
+        .await;
+        assert!(
+            r_put.starts_with("HTTP/1.1 204"),
+            "PUT selector 204: {r_put}"
+        );
+        assert!(
+            !r_put.to_ascii_lowercase().contains("content-length"),
+            "PUT 204 must omit Content-Length: {r_put}"
+        );
+
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn websocket_rejects_reserved_opcode_and_extended_control_frame() {
+        let cfg: Config =
+            serde_json::from_str(r#"{"outbounds": [{"type": "direct", "tag": "direct"}]}"#)
+                .unwrap();
+        let outbounds = OutboundRegistry::from_config(&cfg).unwrap();
+        let router = Arc::new(Router::from_config(&cfg, None).unwrap());
+        let state = Arc::new(ClashApiState::new(
+            "awgm-core test".to_string(),
+            None,
+            outbounds,
+            router,
+            StatsRegistry::new(),
+            LogBroadcaster::new(16),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st_srv = Arc::clone(&state);
+        let srv_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (s, _) = listener.accept().await.unwrap();
+                let st = Arc::clone(&st_srv);
+                tokio::spawn(async move {
+                    let _ = handle_http_conn(s, st).await;
+                });
+            }
+        });
+
+        for bad_frame in [
+            // Reserved opcode 0x3 (masked, len=0)
+            [0x83u8, 0x80, 0x11, 0x22, 0x33, 0x44].as_slice(),
+            // Ping control frame (0x9) with illegal extended length len7 == 126 encoding length 0 <= 125
+            [0x89u8, 0xFE, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44].as_slice(),
+            // Data frame (0x1) with non-minimal 16-bit length encoding (len7=126, plen=5 < 126)
+            [
+                0x81u8, 0xFE, 0x00, 0x05, 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0, 0,
+            ]
+            .as_slice(),
+            // Data frame (0x1) with non-minimal 64-bit length encoding (len7=127, plen=5 <= 65535)
+            [
+                0x81u8, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x11, 0x22, 0x33,
+                0x44, 0, 0, 0, 0, 0,
+            ]
+            .as_slice(),
+        ] {
+            let mut cli = TcpStream::connect(addr).await.unwrap();
+            cli.write_all(
+                b"GET /traffic HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut b = [0u8; 1];
+                cli.read_exact(&mut b).await.unwrap();
+                head.push(b[0]);
+            }
+            assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 101"));
+            let _ = read_ws_text_frame(&mut cli).await;
+
+            cli.write_all(bad_frame).await.unwrap();
+            let mut drain = Vec::new();
+            let res = tokio::time::timeout(Duration::from_secs(2), cli.read_to_end(&mut drain))
+                .await
+                .expect("server must close WS on protocol violation");
+            assert!(res.is_ok());
+        }
+
+        srv_task.await.unwrap();
+    }
+
+    #[cfg(feature = "scout")]
+    #[tokio::test]
+    async fn scout_sse_stale_since_id_delivers_live_done_and_closes() {
+        let cfg: Config =
+            serde_json::from_str(r#"{"outbounds": [{"type": "direct", "tag": "direct"}]}"#)
+                .unwrap();
+        let outbounds = OutboundRegistry::from_config(&cfg).unwrap();
+        let router = Arc::new(Router::from_config(&cfg, None).unwrap());
+        let state = Arc::new(ClashApiState::new(
+            "awgm-core test".to_string(),
+            None,
+            outbounds,
+            router,
+            StatsRegistry::new(),
+            LogBroadcaster::new(16),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st_srv = Arc::clone(&state);
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&st_srv);
+                tokio::spawn(async move {
+                    let _ = handle_http_conn(s, st).await;
+                });
+            }
+        });
+
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let start_body = format!(
+            r#"{{"mode":"masque","timeout_ms":5000,"masque":{{"candidates":[{{"transport":"h3","endpoint":"127.0.0.1","port":{port}}}]}}}}"#
+        );
+        let r_start = http_roundtrip(
+            addr,
+            &format!(
+                "POST /v1/scout/start HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{start_body}",
+                start_body.len()
+            ),
+        )
+        .await;
+        assert!(r_start.starts_with("HTTP/1.1 202"), "start: {r_start}");
+
+        // Subscribe with a stale/huge Last-Event-ID while scan is running (follow=false).
+        let sse_task = tokio::spawn(async move {
+            http_roundtrip(
+                addr,
+                "GET /v1/scout/stream HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: 999999\r\n\r\n",
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let r_stop = http_roundtrip(
+            addr,
+            "POST /v1/scout/stop HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(r_stop.starts_with("HTTP/1.1 200"), "stop: {r_stop}");
+
+        let sse_resp = tokio::time::timeout(Duration::from_secs(3), sse_task)
+            .await
+            .expect("SSE stream must close cleanly on done despite stale Last-Event-ID")
+            .unwrap();
+        assert!(
+            sse_resp.contains("event: done"),
+            "SSE stream must deliver terminal done event: {sse_resp}"
+        );
+
+        drop(silent);
         srv_task.abort();
     }
 }

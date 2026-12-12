@@ -69,6 +69,7 @@ pub struct OutboundRegistry {
     auto_groups: Vec<Arc<AutoGroupOutbound>>,
     #[cfg(feature = "desync")]
     desync_outbounds: Vec<Arc<DesyncOutbound>>,
+    local_dial_opts: HashMap<String, DialOptions>,
     domain_resolver: DomainResolverSlot,
     cache_state_path: Option<std::path::PathBuf>,
     cache_save_lock: std::sync::Mutex<()>,
@@ -97,6 +98,7 @@ impl OutboundRegistry {
             auto_groups: Vec::new(),
             #[cfg(feature = "desync")]
             desync_outbounds: Vec::new(),
+            local_dial_opts: HashMap::new(),
             domain_resolver: Arc::new(RwLock::new(None)),
             cache_state_path: None,
             cache_save_lock: std::sync::Mutex::new(()),
@@ -129,6 +131,7 @@ impl OutboundRegistry {
         let domain_resolver: DomainResolverSlot = Arc::new(RwLock::new(None));
         let mut order = Vec::with_capacity(cfg.outbounds.len() + cfg.endpoints.len());
         let mut auto_groups = Vec::new();
+        let mut local_dial_opts = HashMap::new();
         #[cfg(feature = "desync")]
         let mut desync_outbounds = Vec::new();
 
@@ -177,6 +180,11 @@ impl OutboundRegistry {
                 domain_resolver_tag,
                 domain_strategy,
             };
+            if matches!(ep.endpoint_type.as_str(), "wireguard" | "awg" | "masque") {
+                let mut saved_opts = dial_opts.clone();
+                saved_opts.detour = None;
+                local_dial_opts.insert(ep.tag.clone(), saved_opts);
+            }
             let built = build_endpoint_outbound(ep, dial_opts)?;
             map.write().unwrap().insert(ep.tag.clone(), built);
         }
@@ -226,6 +234,14 @@ impl OutboundRegistry {
                 domain_resolver_tag,
                 domain_strategy,
             };
+            if matches!(
+                ob.outbound_type.as_str(),
+                "direct" | "dns" | "desync" | "wireguard" | "awg" | "masque"
+            ) {
+                let mut saved_opts = dial_opts.clone();
+                saved_opts.detour = None;
+                local_dial_opts.insert(ob.tag.clone(), saved_opts);
+            }
             #[cfg(feature = "desync")]
             if ob.outbound_type == "desync" {
                 let fb_target = ob
@@ -335,6 +351,7 @@ impl OutboundRegistry {
             auto_groups,
             #[cfg(feature = "desync")]
             desync_outbounds,
+            local_dial_opts,
             domain_resolver,
             cache_state_path,
             cache_save_lock: std::sync::Mutex::new(()),
@@ -561,6 +578,62 @@ impl OutboundRegistry {
         record_delay_history(&self.history, tag, ms);
         Ok(ms)
     }
+
+    /// Resolves group wrappers (`Selector` / `URLTest` / `Fallback`) and detoured `Direct`
+    /// forwarders down to the concrete target outbound without traversing remote proxy
+    /// transport `detour_tag()` links, and reports whether that concrete outbound dials the
+    /// destination directly from the local router (`Direct` or `Desync`) along with its
+    /// configured `DialOptions`.
+    fn resolve_concrete_outbound(&self, tag: &str) -> Result<(OutboundRef, Option<DialOptions>)> {
+        let mut seen = HashSet::new();
+        let mut cur = tag.to_string();
+        for _ in 0..8 {
+            if !seen.insert(cur.clone()) {
+                bail!("outbound group cycle detected at '{cur}'");
+            }
+            let ob = self
+                .get(&cur)
+                .ok_or_else(|| anyhow::anyhow!("proxy '{cur}' not found"))?;
+            if let Some(next) = ob.selected() {
+                cur = next;
+                continue;
+            }
+            if ob.kind().eq_ignore_ascii_case("Direct")
+                && let Some(next) = ob.detour_tag()
+            {
+                cur = next.to_string();
+                continue;
+            }
+            let kind = ob.kind();
+            let resolves_dns_locally = kind.eq_ignore_ascii_case("Direct")
+                || kind.eq_ignore_ascii_case("Desync")
+                || kind.eq_ignore_ascii_case("WireGuard")
+                || kind.eq_ignore_ascii_case("AmneziaWG")
+                || kind.eq_ignore_ascii_case("MASQUE-H3")
+                || kind.eq_ignore_ascii_case("MASQUE-H2");
+            let local_opts = if resolves_dns_locally {
+                let mut opts = self.local_dial_opts.get(&cur).cloned().unwrap_or_default();
+                opts.domain_resolver = Some(Arc::clone(&self.domain_resolver));
+                Some(opts)
+            } else {
+                None
+            };
+            return Ok((ob, local_opts));
+        }
+        bail!("outbound group nesting exceeds maximum depth for '{tag}'")
+    }
+
+    /// Public Clash API delay probe that enforces `validate_public_probe_url` and, when the
+    /// resolved concrete outbound dials locally (`Direct` or `Desync`, without traversing
+    /// remote proxy `detour_tag()` underlays), resolves DNS using that outbound's `DialOptions`
+    /// and validates all returned IPs against non-global/private/FakeIP ranges before dialing.
+    pub async fn test_public_delay(&self, tag: &str, url: &str, timeout_ms: u64) -> Result<u32> {
+        validate_public_probe_url(url)?;
+        let (ob, local_dns_opts) = self.resolve_concrete_outbound(tag)?;
+        let (_, ms) = probe_outbound_delay_timed_inner(ob, url, timeout_ms, local_dns_opts).await?;
+        record_delay_history(&self.history, tag, ms);
+        Ok(ms)
+    }
 }
 
 pub(crate) fn record_delay_history(
@@ -643,14 +716,67 @@ pub async fn probe_outbound_delay_timed(
     url: &str,
     timeout_ms: u64,
 ) -> Result<(u32, u32)> {
+    probe_outbound_delay_timed_inner(ob, url, timeout_ms, None).await
+}
+
+async fn probe_outbound_delay_timed_inner(
+    ob: OutboundRef,
+    url: &str,
+    timeout_ms: u64,
+    local_dns_opts: Option<DialOptions>,
+) -> Result<(u32, u32)> {
     let (is_https, host, port, path) = parse_probe_url(url)?;
     let default_port = if is_https { 443 } else { 80 };
-    let target = TargetAddr::from_host_port(&host, port);
+    let initial_target = TargetAddr::from_host_port(&host, port);
     let timeout = Duration::from_millis(timeout_ms.clamp(100, 60_000));
     let start = Instant::now();
 
     let probe_fut = async {
-        let mut stream = ob.dial_tcp(&target).await?;
+        let mut stream = if let Some(mut opts) = local_dns_opts {
+            match initial_target {
+                TargetAddr::Domain(ref domain, _) => {
+                    opts.connect_timeout = timeout;
+                    let resolved =
+                        crate::direct::resolve_target_with_opts(&initial_target, &opts).await?;
+                    if resolved.is_empty() {
+                        bail!("DNS lookup returned no addresses for probe host '{domain}'");
+                    }
+                    if let Some(bad) = resolved.iter().find(|sa| is_non_global_ip(sa.ip())) {
+                        bail!(
+                            "disallowed local or private resolved IP '{}' for probe host '{domain}'",
+                            bad.ip()
+                        );
+                    }
+                    let mut last_err = None;
+                    let mut connected = None;
+                    for sa in resolved {
+                        match ob.dial_tcp(&TargetAddr::Ip(sa)).await {
+                            Ok(s) => {
+                                connected = Some(s);
+                                break;
+                            }
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+                    match connected {
+                        Some(s) => s,
+                        None => {
+                            return Err(last_err.unwrap_or_else(|| {
+                                anyhow::anyhow!("failed to connect to probe host '{domain}'")
+                            }));
+                        }
+                    }
+                }
+                TargetAddr::Ip(sa) => {
+                    if is_non_global_ip(sa.ip()) {
+                        bail!("disallowed local or private probe IP '{}'", sa.ip());
+                    }
+                    ob.dial_tcp(&initial_target).await?
+                }
+            }
+        } else {
+            ob.dial_tcp(&initial_target).await?
+        };
         let hs_ms = start.elapsed().as_millis().max(1) as u32;
         let base_host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
             format!("[{host}]")
@@ -709,6 +835,24 @@ pub async fn probe_outbound_delay_timed(
 /// Validates an HTTP/HTTPS probe URL using the exact parser used by runtime health probes.
 pub fn validate_probe_url(url: &str) -> Result<()> {
     parse_probe_url(url)?;
+    Ok(())
+}
+
+/// Strictly validates a caller-supplied HTTP/HTTPS probe URL for public Clash API delay endpoints:
+/// requires an explicit `http://` or `https://` scheme, rejects userinfo/brackets/control bytes,
+/// and blocks loopback, localhost, private (RFC1918/ULA), link-local, CGNAT, multicast,
+/// IPv4-mapped IPv6, and legacy POSIX `inet_aton` shorthand targets to prevent SSRF/self-recursion.
+pub fn validate_public_probe_url(url: &str) -> Result<()> {
+    let Some((scheme, _)) = url.split_once("://") else {
+        bail!("probe URL must specify an explicit http:// or https:// scheme");
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        bail!("unsupported probe URL scheme '{scheme}'");
+    }
+    let (_, host, _, _) = parse_probe_url(url)?;
+    if is_local_or_private_host(&host) {
+        bail!("disallowed local or private probe host '{host}'");
+    }
     Ok(())
 }
 
@@ -777,14 +921,93 @@ fn parse_legacy_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
     Some(std::net::Ipv4Addr::from(raw))
 }
 
+fn is_non_global_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    o[0] == 0
+        || o[0] >= 224
+        || v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || (o[0] == 100 && (o[1] & 0xC0) == 64)
+        // RFC 2544 / awgm-core FakeIP & FIRC DNAT pool (198.18.0.0/15)
+        || (o[0] == 198 && (o[1] & 0xFE) == 18)
+        // RFC 6890 special-use blocks (192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 198.51.100.0/24, 203.0.113.0/24)
+        || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99)
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+}
+
+fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_non_global_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_global_ipv4(v4);
+            }
+            let s = v6.segments();
+            // Loopback, unspecified, multicast, ULA (fc00::/7), link-local (fe80::/10),
+            // deprecated site-local (fec0::/10), discard-only (100::/64),
+            // deprecated IPv4-compatible (::/96), NAT64 local-use (64:ff9b:1::/48),
+            // documentation (2001:db8::/32, 3fff::/20), benchmarking (2001:2::/48),
+            // and ORCHID/ORCHIDv2 (2001:10::/28, 2001:20::/28).
+            if v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xFE00) == 0xFC00
+                || (s[0] & 0xFFC0) == 0xFE80
+                || (s[0] & 0xFFC0) == 0xFEC0
+                || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+                || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0)
+                || (s[0] == 0x0064 && s[1] == 0xFF9B && s[2] == 0x0001)
+                || (s[0] == 0x2001 && s[1] == 0x0DB8)
+                || (s[0] == 0x3FFF && (s[1] & 0xF000) == 0)
+                || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0)
+                || (s[0] == 0x2001 && ((s[1] & 0xFFF0) == 0x0010 || (s[1] & 0xFFF0) == 0x0020))
+            {
+                return true;
+            }
+            // NAT64 well-known prefix (64:ff9b::/96) — check embedded IPv4 in low 32 bits.
+            if s[0] == 0x0064 && s[1] == 0xFF9B && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0
+            {
+                let v4 = std::net::Ipv4Addr::from(((s[6] as u32) << 16) | (s[7] as u32));
+                return is_non_global_ipv4(v4);
+            }
+            // IPv4-translated prefix (::ffff:0:0:0/96) — check embedded IPv4 in low 32 bits.
+            if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xFFFF && s[5] == 0 {
+                let v4 = std::net::Ipv4Addr::from(((s[6] as u32) << 16) | (s[7] as u32));
+                return is_non_global_ipv4(v4);
+            }
+            // 6to4 (2002::/16) — check embedded IPv4 in segments[1..3].
+            if s[0] == 0x2002 {
+                let v4 = std::net::Ipv4Addr::from(((s[1] as u32) << 16) | (s[2] as u32));
+                return is_non_global_ipv4(v4);
+            }
+            // Teredo (2001:0000::/32) — client IPv4 is bitwise-inverted in segments[6..8].
+            if s[0] == 0x2001 && s[1] == 0x0000 {
+                let inv = !(((s[6] as u32) << 16) | (s[7] as u32));
+                return is_non_global_ipv4(std::net::Ipv4Addr::from(inv));
+            }
+            false
+        }
+    }
+}
+
 fn is_local_or_private_host(host: &str) -> bool {
     let trimmed = host
         .trim()
         .trim_start_matches('[')
         .trim_end_matches(']')
         .trim_end_matches('.');
-    if trimmed.eq_ignore_ascii_case("localhost")
-        || trimmed.to_ascii_lowercase().ends_with(".localhost")
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower == "localhost.localdomain"
+        || lower.ends_with(".localhost.localdomain")
+        || lower == "ip6-localhost"
+        || lower == "ip6-loopback"
     {
         return true;
     }
@@ -795,34 +1018,7 @@ fn is_local_or_private_host(host: &str) -> bool {
             None => return false,
         },
     };
-    let ip = match ip {
-        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => std::net::IpAddr::V4(v4),
-            None => std::net::IpAddr::V6(v6),
-        },
-        other => other,
-    };
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            o[0] == 0
-                || o[0] >= 224
-                || v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || (o[0] == 100 && (o[1] & 0xC0) == 64)
-        }
-        std::net::IpAddr::V6(v6) => {
-            let s = v6.segments();
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (s[0] & 0xFE00) == 0xFC00
-                || (s[0] & 0xFFC0) == 0xFE80
-        }
-    }
+    is_non_global_ip(ip)
 }
 
 fn validate_redirect_hop(
@@ -1517,7 +1713,172 @@ mod tests {
         assert!(is_local_or_private_host("0"));
         assert!(is_local_or_private_host("::ffff:192.168.1.1"));
         assert!(is_local_or_private_host("fc00::1"));
+        assert!(is_local_or_private_host("64:ff9b::127.0.0.1"));
+        assert!(is_local_or_private_host("64:ff9b:1::1"));
+        assert!(is_local_or_private_host("::ffff:0:127.0.0.1"));
+        assert!(is_local_or_private_host("::127.0.0.1"));
+        assert!(is_local_or_private_host("2002:7f00:1::"));
+        assert!(is_local_or_private_host("2002:c0a8:0101::"));
+        assert!(is_local_or_private_host(
+            "2001:0000:4136:e378:8000:63bf:80ff:fffe"
+        )); // Teredo -> ~0x80fffffe = 127.0.0.1
+        assert!(is_local_or_private_host("fec0::1"));
+        assert!(is_local_or_private_host("100::1"));
+        assert!(is_local_or_private_host("2001:db8::1"));
+        assert!(is_local_or_private_host("3fff::1"));
+        assert!(is_local_or_private_host("2001:2::1"));
+        assert!(is_local_or_private_host("2001:10::1"));
+        assert!(is_local_or_private_host("2001:20::1"));
+        assert!(is_local_or_private_host("198.18.0.1"));
+        assert!(is_local_or_private_host("198.19.255.254"));
+        assert!(is_local_or_private_host("::ffff:198.18.0.1"));
+        assert!(is_local_or_private_host("192.0.0.1"));
+        assert!(is_local_or_private_host("192.0.2.1"));
+        assert!(is_local_or_private_host("192.88.99.1"));
+        assert!(is_local_or_private_host("198.51.100.1"));
+        assert!(is_local_or_private_host("203.0.113.1"));
+        assert!(is_local_or_private_host("ip6-localhost"));
+        assert!(is_local_or_private_host("ip6-loopback"));
+        assert!(is_local_or_private_host("localhost.localdomain"));
         assert!(!is_local_or_private_host("93.184.216.34"));
+        assert!(!is_local_or_private_host("64:ff9b::93.184.216.34"));
+        assert!(!is_local_or_private_host("2606:4700:4700::1111"));
         assert!(!is_local_or_private_host("example.com"));
+
+        assert!(validate_public_probe_url("http://www.gstatic.com/generate_204").is_ok());
+        assert!(validate_public_probe_url("https://[2606:4700:4700::1111]/").is_ok());
+        assert!(validate_public_probe_url("www.gstatic.com/generate_204").is_err());
+        assert!(validate_public_probe_url("http://[64:ff9b::192.168.1.1]/").is_err());
+        assert!(validate_public_probe_url("http://198.18.0.1/").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_public_delay_resolves_groups_protects_local_dns_and_preserves_proxy_detour_domain()
+     {
+        type SeenDnsCalls = Arc<std::sync::Mutex<Vec<(Option<String>, Option<String>)>>>;
+        struct CaptureDns {
+            ips: Vec<std::net::IpAddr>,
+            seen: SeenDnsCalls,
+        }
+        impl DomainResolver for CaptureDns {
+            fn resolve_host<'a>(
+                &'a self,
+                _host: &'a str,
+                server_tag: Option<&'a str>,
+                strategy: Option<&'a str>,
+            ) -> awgm_proto::BoxFuture<'a, Result<Vec<std::net::IpAddr>>> {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((server_tag.map(str::to_string), strategy.map(str::to_string)));
+                let ips = self.ips.clone();
+                Box::pin(async move { Ok(ips) })
+            }
+        }
+
+        // Mock HTTP proxy that accepts 2 connections and asserts it receives `TargetAddr::Domain`
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 512];
+                let n = s.read(&mut buf).await.unwrap();
+                let req = std::str::from_utf8(&buf[..n]).unwrap();
+                assert!(
+                    req.starts_with("CONNECT probe.example:80 HTTP/1.1\r\n"),
+                    "remote proxy must receive domain target, got: {req}"
+                );
+                s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut http_req = vec![0u8; 512];
+                let _ = s.read(&mut http_req).await.unwrap();
+                s.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let raw_cfg = format!(
+            r#"{{
+                "endpoints": [
+                    {{"type": "masque", "tag": "warp-m", "endpoint_v4": "162.159.198.1", "ipv4": "172.16.0.2", "transport": "h3", "domain_resolver": {{"server": "dns-l3", "strategy": "ipv4_only"}}}}
+                ],
+                "outbounds": [
+                    {{"type": "direct", "tag": "direct", "domain_resolver": {{"server": "dns-wan", "strategy": "ipv4_only"}}}},
+                    {{"type": "http", "tag": "proxy-via-direct", "server": "{}", "server_port": {}, "detour": "direct"}},
+                    {{"type": "direct", "tag": "direct-via-proxy", "detour": "proxy-via-direct"}},
+                    {{"type": "selector", "tag": "sel-direct", "outbounds": ["direct"], "default": "direct"}},
+                    {{"type": "selector", "tag": "sel-proxy", "outbounds": ["proxy-via-direct"], "default": "proxy-via-direct"}},
+                    {{"type": "selector", "tag": "sel-l3", "outbounds": ["warp-m"], "default": "warp-m"}}
+                ]
+            }}"#,
+            proxy_addr.ip(),
+            proxy_addr.port(),
+        );
+        let cfg: awgm_proto::Config = serde_json::from_str(&raw_cfg).unwrap();
+        let reg = OutboundRegistry::from_config(&cfg).unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        // Poison local DNS to FakeIP 198.18.0.5:
+        // - `direct` / `sel-direct` and L3 tunnel `warp-m` / `sel-l3` MUST use outbound's
+        //   `domain_resolver` + `strategy` and fail with disallowed IP
+        // - `proxy-via-direct` / `sel-proxy` and `direct-via-proxy` MUST ignore local DNS and pass domain to proxy
+        reg.set_domain_resolver(Arc::new(CaptureDns {
+            ips: vec!["198.18.0.5".parse().unwrap()],
+            seen: Arc::clone(&seen),
+        }));
+
+        let (_, local_direct) = reg.resolve_concrete_outbound("sel-direct").unwrap();
+        assert!(local_direct.is_some());
+        let (_, local_l3) = reg.resolve_concrete_outbound("sel-l3").unwrap();
+        assert!(local_l3.is_some());
+        let (_, local_proxy) = reg.resolve_concrete_outbound("sel-proxy").unwrap();
+        assert!(local_proxy.is_none());
+        let (_, local_direct_detour) = reg.resolve_concrete_outbound("direct-via-proxy").unwrap();
+        assert!(local_direct_detour.is_none());
+
+        let err = reg
+            .test_public_delay("sel-direct", "http://probe.example/", 2000)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("disallowed local or private"),
+            "expected SSRF rejection on FakeIP DNS answer, got: {err}"
+        );
+        let err_l3 = reg
+            .test_public_delay("sel-l3", "http://probe.example/", 2000)
+            .await
+            .unwrap_err();
+        assert!(
+            err_l3.to_string().contains("disallowed local or private"),
+            "expected SSRF rejection on L3 tunnel local DNS answer, got: {err_l3}"
+        );
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[
+                (Some("dns-wan".to_string()), Some("ipv4_only".to_string())),
+                (Some("dns-l3".to_string()), Some("ipv4_only".to_string())),
+            ],
+            "local DNS resolution must preserve concrete outbound's domain_resolver_tag and domain_strategy"
+        );
+
+        let delay1 = reg
+            .test_public_delay("sel-proxy", "http://probe.example/", 2000)
+            .await
+            .expect("proxy with detour:direct must not be broken by local FakeIP DNS");
+        assert!(delay1 >= 1);
+
+        let delay2 = reg
+            .test_public_delay("direct-via-proxy", "http://probe.example/", 2000)
+            .await
+            .expect("direct outbound detouring into remote proxy must forward domain to proxy");
+        assert!(delay2 >= 1);
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "remote proxy probes must never invoke local DNS resolver"
+        );
+        srv.await.unwrap();
     }
 }
