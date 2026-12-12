@@ -11,10 +11,13 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
-use awgm_proto::TargetAddr;
 use awgm_proto::config::{InboundConfig, InboundUser};
+use awgm_proto::{Network, TargetAddr};
+use awgm_router::{MatchContext, RouteAction};
 
-use crate::relay::{InboundRuntime, normalize_sockaddr, parse_listen_addr, relay_tcp};
+use crate::relay::{
+    InboundRuntime, canonicalize_inbound_target, normalize_sockaddr, parse_listen_addr, relay_tcp,
+};
 use crate::socks::handle_socks5_stream;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -106,7 +109,9 @@ pub(crate) fn verify_http_proxy_auth(auth_header: Option<&str>, users: &[Inbound
     if !scheme.eq_ignore_ascii_case("basic") {
         return false;
     }
-    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(token.trim()) else {
+    let Ok(decoded) =
+        base64::engine::general_purpose::STANDARD.decode(token.trim_matches([' ', '\t']))
+    else {
         return false;
     };
     let Ok(cred) = std::str::from_utf8(&decoded) else {
@@ -178,7 +183,7 @@ async fn handle_http_stream(
             if let Some((k, v)) = line.split_once(':')
                 && k.eq_ignore_ascii_case("proxy-authorization")
             {
-                proxy_auth = Some(v.trim());
+                proxy_auth = Some(v.trim_matches([' ', '\t']));
                 break;
             }
         }
@@ -195,10 +200,14 @@ async fn handle_http_stream(
         }
     }
 
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let target_str = parts.next().unwrap_or("");
-    let version = parts.next().unwrap_or("HTTP/1.1");
+    let Ok((method, target_str, version)) = parse_http_request_line(request_line) else {
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        bail!("malformed HTTP request line");
+    };
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let Ok(target) = parse_http_connect_target(target_str) else {
@@ -209,6 +218,25 @@ async fn handle_http_stream(
                 .await;
             bail!("invalid HTTP CONNECT target '{target_str}'");
         };
+        let sniff_enabled = cfg.sniff || rt.router.sniff_config(&cfg.tag, Network::Tcp).is_some();
+        let decision = rt.router.route_peek(&MatchContext {
+            inbound: cfg.tag.clone(),
+            network: Network::Tcp,
+            source_ip: Some(peer.ip()),
+            target: target.clone(),
+            protocol: None,
+            sniffed_domain: None,
+        });
+        if decision.action == RouteAction::Reject
+            && !(target.domain().is_none() && decision.needs_sniff && sniff_enabled)
+        {
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            return Ok(());
+        }
         stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
@@ -235,16 +263,38 @@ async fn handle_http_stream(
         if let Some((h, p)) = split_http_absolute_url(target_str) {
             (h, p, true)
         } else {
-            let mut host_hdr = "";
+            // Non-absolute plain HTTP requests MUST be valid origin-form (`/...`) or `OPTIONS *`.
+            if !target_str.starts_with('/') && !(method == "OPTIONS" && target_str == "*") {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                bail!("unsupported non-origin-form HTTP target '{target_str}'");
+            }
+            let mut host_hdr: Option<&str> = None;
+            let mut host_count = 0usize;
             for line in head_str.split("\r\n").skip(1) {
                 if let Some((k, v)) = line.split_once(':')
                     && k.eq_ignore_ascii_case("host")
                 {
-                    host_hdr = v.trim();
-                    break;
+                    host_count += 1;
+                    host_hdr = Some(v.trim_matches([' ', '\t']));
                 }
             }
-            (host_hdr, std::borrow::Cow::Borrowed(target_str), false)
+            if host_count != 1 {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                bail!("origin-form HTTP request must contain exactly one Host header");
+            }
+            (
+                host_hdr.unwrap_or(""),
+                std::borrow::Cow::Borrowed(target_str),
+                false,
+            )
         };
 
     let Ok(target) = parse_http_authority(host_port, 80) else {
@@ -262,7 +312,7 @@ async fn handle_http_stream(
         version,
         head_str,
         &leftover,
-        is_absolute.then_some(host_port.trim()),
+        is_absolute.then_some(host_port.trim_matches([' ', '\t'])),
     ) else {
         let _ = stream
             .write_all(
@@ -291,6 +341,7 @@ async fn handle_http_stream(
             UpgradeState::None
         },
         resp_done: false,
+        discarded_bytes: 0,
         read_waker: None,
     };
 
@@ -308,11 +359,52 @@ async fn handle_http_stream(
     .await
 }
 
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Strictly parses RFC 9112 §3 `method SP request-target SP HTTP-version` (exact 3 SP-delimited tokens).
+fn parse_http_request_line(request_line: &str) -> Result<(&str, &str, &str)> {
+    let mut parts = request_line.split(' ');
+    let (Some(method), Some(target_str), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        bail!("HTTP request line must contain exactly 3 SP-delimited tokens");
+    };
+    if method.is_empty() || !method.bytes().all(is_http_token_byte) {
+        bail!("invalid HTTP method");
+    }
+    if target_str.is_empty() || target_str.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        bail!("invalid HTTP request target");
+    }
+    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        bail!("unsupported HTTP version '{version}'");
+    }
+    Ok((method, target_str, version))
+}
+
 /// Validates and parses an HTTP authority (`host[:port]` or `[ipv6][:port]`),
 /// rejecting empty hosts, control/whitespace chars, `@` userinfo, path separators,
-/// port 0, and malformed host:port tokens.
+/// port 0, and malformed host:port tokens, and canonicalizing trailing-dot/IPv6 literals.
 fn parse_http_authority(raw: &str, default_port: u16) -> Result<TargetAddr> {
-    let s = raw.trim();
+    let s = raw.trim_matches([' ', '\t']);
     if s.is_empty()
         || s.bytes()
             .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\'))
@@ -336,10 +428,7 @@ fn parse_http_authority(raw: &str, default_port: u16) -> Result<TargetAddr> {
     if target.port() == 0 {
         bail!("HTTP port cannot be 0");
     }
-    if target.domain().is_some_and(|d| d.is_empty()) {
-        bail!("HTTP host cannot be empty");
-    }
-    Ok(target)
+    canonicalize_inbound_target(target)
 }
 
 /// Validates and parses an HTTP `CONNECT` authority (`host:port` or bare host -> `:443`),
@@ -367,24 +456,28 @@ fn split_http_absolute_url(target_str: &str) -> Option<(&str, std::borrow::Cow<'
     }
 }
 
-/// Validates RFC 9112 §5.1 HTTP header syntax: no bare `\r`/`\n` inside `\r\n`-delimited lines,
-/// and no whitespace or control characters in header field names (preventing request smuggling).
+/// Validates RFC 9112 §5.1 HTTP header syntax: no bare `\r`/`\n` or ASCII control characters
+/// in request line or header values (except HTAB in values), and strictly valid token bytes in
+/// header field names (preventing request smuggling / parser differentials).
 fn validate_http_head_lines(head_str: &str) -> bool {
     let mut lines = head_str.split("\r\n");
     let Some(req_line) = lines.next() else {
         return false;
     };
-    if req_line.is_empty() || req_line.contains(['\r', '\n']) {
+    if req_line.is_empty() || req_line.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return false;
     }
     for line in lines {
         if line.contains(['\r', '\n']) {
             return false;
         }
-        let Some((name, _)) = line.split_once(':') else {
+        let Some((name, val)) = line.split_once(':') else {
             return false;
         };
-        if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        if name.is_empty() || !name.bytes().all(is_http_token_byte) {
+            return false;
+        }
+        if val.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
             return false;
         }
     }
@@ -444,6 +537,12 @@ impl ChunkedTracker {
                         let line = std::str::from_utf8(&self.line_buf).map_err(|_| {
                             io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 chunk size")
                         })?;
+                        if line.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "control character or bare CR in chunk size line",
+                            ));
+                        }
                         // L1: RFC 9112 §7.1 `chunk-size = 1*HEXDIG` (no leading whitespace, no +/- sign)
                         let hex_part = match line.split_once(';') {
                             Some((sz_s, _)) => sz_s.trim_end_matches([' ', '\t']),
@@ -573,14 +672,17 @@ fn rebuild_plain_http_request(
     let mut has_upgrade_hdr = false;
     let mut te_codings: Vec<String> = Vec::new();
     let mut content_length: Option<u64> = None;
+    let mut host_count: usize = 0;
 
     for line in head_str.split("\r\n").skip(1) {
         if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim();
-            let val = v.trim();
-            if key.eq_ignore_ascii_case("connection") {
+            let key = k.trim_matches([' ', '\t']);
+            let val = v.trim_matches([' ', '\t']);
+            if key.eq_ignore_ascii_case("host") {
+                host_count += 1;
+            } else if key.eq_ignore_ascii_case("connection") {
                 for tok in val.split(',') {
-                    let t = tok.trim().to_ascii_lowercase();
+                    let t = tok.trim_matches([' ', '\t']).to_ascii_lowercase();
                     if t == "upgrade" {
                         conn_has_upgrade = true;
                     } else if matches!(t.as_str(), "content-length" | "transfer-encoding" | "host")
@@ -596,7 +698,7 @@ fn rebuild_plain_http_request(
             } else if key.eq_ignore_ascii_case("transfer-encoding") {
                 // M2: Collect every transfer-coding across all TE headers in strict order.
                 for tok in val.split(',') {
-                    let t = tok.trim().to_ascii_lowercase();
+                    let t = tok.trim_matches([' ', '\t']).to_ascii_lowercase();
                     if t.is_empty() {
                         bail!("empty transfer-coding in Transfer-Encoding header");
                     }
@@ -618,6 +720,9 @@ fn rebuild_plain_http_request(
                 content_length = Some(parsed);
             }
         }
+    }
+    if host_count > 1 || (override_host.is_none() && host_count == 0) {
+        bail!("invalid Host header count ({host_count})");
     }
     let has_transfer_encoding = !te_codings.is_empty();
     if has_transfer_encoding && content_length.is_some() {
@@ -644,7 +749,7 @@ fn rebuild_plain_http_request(
             continue;
         }
         if let Some((k, _)) = line.split_once(':') {
-            let key = k.trim();
+            let key = k.trim_matches([' ', '\t']);
             if override_host.is_some() && key.eq_ignore_ascii_case("host") {
                 continue;
             }
@@ -813,6 +918,7 @@ struct SingleHttpReqStream {
     body_mode: ReqBodyMode,
     upgrade_state: UpgradeState,
     resp_done: bool,
+    discarded_bytes: usize,
     read_waker: Option<Waker>,
 }
 
@@ -855,22 +961,33 @@ impl AsyncRead for SingleHttpReqStream {
                     }
                     return Poll::Pending;
                 }
-                // Drain/discard any pipelined client bytes to detect client disconnect without
-                // ever forwarding a second request to the origin; wake immediately on response EOF.
+                // Drain/discard a bounded slice of pipelined client bytes per poll so `BiLock`
+                // (from `tokio::io::split`) is never starved and response delivery / shutdown can proceed.
+                const MAX_DISCARD_PER_POLL: usize = 4096;
+                const MAX_DISCARD_TOTAL: usize = 64 * 1024;
                 this.read_waker = Some(cx.waker().clone());
-                let mut discard = [0u8; 256];
-                loop {
+                let mut discard = [0u8; 1024];
+                let mut polled_bytes = 0usize;
+                while polled_bytes < MAX_DISCARD_PER_POLL {
                     let mut dbuf = ReadBuf::new(&mut discard);
                     match Pin::new(&mut this.inner).poll_read(cx, &mut dbuf) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                         Poll::Ready(Ok(())) => {
-                            if dbuf.filled().is_empty() {
+                            let n = dbuf.filled().len();
+                            if n == 0 {
+                                return Poll::Ready(Ok(()));
+                            }
+                            polled_bytes += n;
+                            this.discarded_bytes = this.discarded_bytes.saturating_add(n);
+                            if this.discarded_bytes >= MAX_DISCARD_TOTAL {
                                 return Poll::Ready(Ok(()));
                             }
                         }
                     }
                 }
+                cx.waker().wake_by_ref();
+                Poll::Pending
             }
             ReqBodyMode::Fixed(rem) => {
                 this.read_waker = Some(cx.waker().clone());
@@ -1144,6 +1261,25 @@ Upgrade: websocket";
         assert!(tr.feed(b"+5\r\nhello\r\n0\r\n\r\n").is_err());
         let mut tr2 = ChunkedTracker::new();
         assert!(tr2.feed(b" 5\r\nhello\r\n0\r\n\r\n").is_err());
+
+        // Reject duplicate Host headers, header-value CTLs (\x0b/\x0c), and bare CR in chunk extensions
+        let dup_host = "GET /admin HTTP/1.1\r\nHost: allowed.example\r\nHost: blocked.example";
+        assert!(
+            rebuild_plain_http_request("GET", "/admin", "HTTP/1.1", dup_host, b"", None).is_err()
+        );
+        let no_host = "GET /admin HTTP/1.1\r\nUser-Agent: test";
+        assert!(
+            rebuild_plain_http_request("GET", "/admin", "HTTP/1.1", no_host, b"", None).is_err()
+        );
+        let ctl_te =
+            "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: \x0bchunked";
+        assert!(rebuild_plain_http_request("POST", "/", "HTTP/1.1", ctl_te, b"", None).is_err());
+        let ctl_cl = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nContent-Length: \x0c5";
+        assert!(
+            rebuild_plain_http_request("POST", "/", "HTTP/1.1", ctl_cl, b"hello", None).is_err()
+        );
+        let mut tr3 = ChunkedTracker::new();
+        assert!(tr3.feed(b"5;a\rb\r\nhello\r\n0\r\n\r\n").is_err());
     }
 
     #[test]
@@ -1154,6 +1290,14 @@ Upgrade: websocket";
         assert!(parse_http_authority("example.com:0", 80).is_err());
         assert!(parse_http_authority("example.com:99999", 80).is_err());
         assert!(parse_http_authority("user:pass@example.com", 80).is_err());
+        assert_eq!(
+            parse_http_authority("192.168.90.1.:80", 80).unwrap(),
+            TargetAddr::Ip("192.168.90.1:80".parse().unwrap())
+        );
+        assert_eq!(
+            parse_http_connect_target("127.0.0.1.:443").unwrap(),
+            TargetAddr::Ip("127.0.0.1:443".parse().unwrap())
+        );
         assert_eq!(
             parse_http_authority("[2001:db8::1]", 80).unwrap(),
             TargetAddr::from_host_port("2001:db8::1", 80)
@@ -1174,5 +1318,19 @@ Upgrade: websocket";
         let (h2, p2) = split_http_absolute_url("http://example.com/path?x=2").unwrap();
         assert_eq!(h2, "example.com");
         assert_eq!(p2, "/path?x=2");
+
+        // Strict HTTP request-line parsing
+        assert_eq!(
+            parse_http_request_line("GET /index.html HTTP/1.1").unwrap(),
+            ("GET", "/index.html", "HTTP/1.1")
+        );
+        assert_eq!(
+            parse_http_request_line("CONNECT example.com:443 HTTP/1.0").unwrap(),
+            ("CONNECT", "example.com:443", "HTTP/1.0")
+        );
+        assert!(parse_http_request_line("   ").is_err());
+        assert!(parse_http_request_line("GET / HTTP/1.1 EXTRA").is_err());
+        assert!(parse_http_request_line("GET / BOGUS").is_err());
+        assert!(parse_http_request_line("GET\t/\tHTTP/1.1").is_err());
     }
 }

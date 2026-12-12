@@ -16,6 +16,9 @@ use awgm_proto::stats::{ActiveConnection, ConnectionMeta, StatsRegistry};
 use awgm_proto::{Network, ProxyStream, TargetAddr};
 use awgm_router::{DnsServer, MatchContext, RouteAction, Router};
 
+#[cfg(target_pointer_width = "32")]
+const RELAY_BUF_SIZE: usize = 16 * 1024;
+#[cfg(not(target_pointer_width = "32"))]
 const RELAY_BUF_SIZE: usize = 64 * 1024;
 /// Both directions silent for this long => the relay is a zombie (dead NAT/mobile peer).
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -165,6 +168,27 @@ impl RelayIdle {
         }
     }
 
+    /// Waits for a Linux `TcpStream` to become writable with a hard per-step `RELAY_WRITE_TIMEOUT`
+    /// cap (matching `write_all`), so a `WIN=0` stalled peer cannot pin `splice` indefinitely
+    /// even when reverse-direction traffic keeps refreshing `last_ms`.
+    #[cfg(target_os = "linux")]
+    async fn wait_write<F, Fut>(&self, mut wait_fn: F) -> io::Result<()>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = io::Result<()>>,
+    {
+        let Some(left) = self.remaining() else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "relay write idle timeout",
+            ));
+        };
+        let step = left.min(RELAY_WRITE_TIMEOUT);
+        tokio::time::timeout(step, wait_fn())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "relay write timeout"))?
+    }
+
     #[cfg(target_os = "linux")]
     fn touch(&self) {
         self.last_ms.store(self.now_ms(), Ordering::Relaxed);
@@ -197,6 +221,46 @@ pub fn normalize_sockaddr(sa: SocketAddr) -> SocketAddr {
             None => sa,
         },
         SocketAddr::V4(_) => sa,
+    }
+}
+
+/// Canonicalizes an inbound `TargetAddr` so IP literals (including bracketed IPv6 like `"[::1]"`
+/// and trailing-dot IPv4 like `"192.168.90.1."`) sent as `TargetAddr::Domain` are converted into
+/// normalized `TargetAddr::Ip`, preventing IP CIDR/private ACL, FakeIP, and sniffing bypasses.
+pub(crate) fn canonicalize_inbound_target(target: TargetAddr) -> Result<TargetAddr> {
+    match target {
+        TargetAddr::Ip(sa) => Ok(TargetAddr::Ip(normalize_sockaddr(sa))),
+        TargetAddr::Domain(raw, port) => {
+            if raw.is_empty()
+                || raw.len() > 255
+                || raw.bytes().any(|b| {
+                    b <= 0x20 || b >= 0x7f || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\')
+                })
+            {
+                anyhow::bail!("invalid target domain");
+            }
+            if let Some(inner) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                let ip: IpAddr = inner
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid bracketed IP target"))?;
+                return Ok(TargetAddr::Ip(normalize_sockaddr(SocketAddr::new(
+                    ip, port,
+                ))));
+            }
+            let no_dot = raw.trim_end_matches('.');
+            if no_dot.is_empty() {
+                anyhow::bail!("empty target domain");
+            }
+            if let Ok(ip) = no_dot.parse::<IpAddr>() {
+                return Ok(TargetAddr::Ip(normalize_sockaddr(SocketAddr::new(
+                    ip, port,
+                ))));
+            }
+            if no_dot.bytes().any(|b| matches!(b, b':' | b'[' | b']')) {
+                anyhow::bail!("invalid characters in target domain");
+            }
+            Ok(TargetAddr::Domain(no_dot.to_ascii_lowercase(), port))
+        }
     }
 }
 
@@ -687,7 +751,7 @@ where
         // Invariant: `in_pipe > 0` before writing `dst` -> pipe is non-empty, so EAGAIN means `dst`
         // is not writable (never that the pipe is empty).
         while in_pipe > 0 {
-            idle.wait_io(|| dst.writable())
+            idle.wait_write(|| dst.writable())
                 .await
                 .map_err(|_| SpliceOutcome::Io)?;
             match dst.try_io(Interest::WRITABLE, || splice_once(pipe.r, dst_fd, in_pipe)) {
@@ -990,8 +1054,14 @@ where
                 let mut frame = Vec::with_capacity(2 + reply.len());
                 frame.extend_from_slice(&(reply.len() as u16).to_be_bytes());
                 frame.extend_from_slice(&reply);
-                client.write_all(&frame).await?;
-                client.flush().await?;
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    client.write_all(&frame).await?;
+                    client.flush().await
+                })
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "hijacked TCP DNS write timeout")
+                })??;
             }
         }
         match tokio::time::timeout(Duration::from_secs(10), client.read(&mut tmp)).await {
@@ -1007,23 +1077,24 @@ where
     }
 }
 
-/// Validates a sniffed hostname so empty strings, >255-byte strings, control/whitespace bytes,
-/// and IPv4/IPv6 literals never pollute `TargetAddr::Domain` when `sniff_override_destination` is on.
+/// Validates a sniffed hostname so empty strings, >255-byte strings, control/whitespace/URI bytes,
+/// and IPv4/IPv6 literals (including trailing-dot IPv4) never pollute `TargetAddr::Domain` when
+/// `sniff_override_destination` is enabled.
 fn validate_sniffed_hostname(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 255 {
+    let no_dot = raw.trim_end_matches('.');
+    if no_dot.is_empty() || no_dot.len() > 255 {
         return None;
     }
-    if trimmed
+    if !no_dot
         .bytes()
-        .any(|b| b <= 0x20 || b >= 0x7f || b == b'/' || b == b'[' || b == b']')
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     {
         return None;
     }
-    if trimmed.parse::<IpAddr>().is_ok() {
+    if no_dot.parse::<IpAddr>().is_ok() {
         return None;
     }
-    Some(trimmed.to_ascii_lowercase())
+    Some(no_dot.to_ascii_lowercase())
 }
 
 /// Extracts HTTP/1.x `Host:` header value if `data` begins with an HTTP method.
@@ -1057,21 +1128,23 @@ pub fn sniff_http_host(data: &[u8]) -> Option<String> {
             && line[..colon].eq_ignore_ascii_case(b"host")
             && let Ok(val) = std::str::from_utf8(&line[colon + 1..])
         {
-            let host = val.trim();
-            // Bracketed IPv6 literal (`[2001:db8::1]` or `[2001:db8::1]:8080`) is not a domain.
-            if host.starts_with('[') {
+            let host = val.trim_matches([' ', '\t']);
+            // Bracketed or unbracketed IPv6 literal (`[2001:db8::1]` or `2001:db8::1`) is not a domain.
+            if host.starts_with('[') || host.bytes().filter(|&b| b == b':').count() > 1 {
                 return None;
             }
-            let clean = host
-                .rsplit_once(':')
-                .and_then(|(h, p)| {
-                    if p.parse::<u16>().is_ok() {
-                        Some(h)
-                    } else {
-                        None
+            let clean = match host.rsplit_once(':') {
+                Some((h, p)) => {
+                    if p.is_empty()
+                        || !p.bytes().all(|b| b.is_ascii_digit())
+                        || !p.parse::<u16>().is_ok_and(|port| port != 0)
+                    {
+                        return None;
                     }
-                })
-                .unwrap_or(host);
+                    h
+                }
+                None => host,
+            };
             return validate_sniffed_hostname(clean);
         }
     }
@@ -1101,6 +1174,73 @@ mod tests {
         );
         let long_host = format!("GET / HTTP/1.1\r\nHost: {}.com\r\n\r\n", "a".repeat(256));
         assert_eq!(sniff_http_host(long_host.as_bytes()), None);
+
+        // Trailing-dot IP literals, unbracketed IPv6, and invalid port/colon characters must be rejected.
+        assert_eq!(
+            sniff_http_host(b"GET / HTTP/1.1\r\nHost: 192.168.90.1.\r\n\r\n"),
+            None
+        );
+        assert_eq!(
+            sniff_http_host(b"GET / HTTP/1.1\r\nHost: 2001:db8::1\r\n\r\n"),
+            None
+        );
+        assert_eq!(
+            sniff_http_host(b"GET / HTTP/1.1\r\nHost: example.com:99999\r\n\r\n"),
+            None
+        );
+        assert_eq!(
+            sniff_http_host(b"GET / HTTP/1.1\r\nHost: example.com:+80\r\n\r\n"),
+            None
+        );
+        assert_eq!(
+            sniff_http_host(b"GET / HTTP/1.1\r\nHost: example.com:0\r\n\r\n"),
+            None
+        );
+        assert_eq!(
+            sniff_http_host(b"GET / HTTP/1.1\r\nHost: example.com :80\r\n\r\n"),
+            None
+        );
+        assert_eq!(validate_sniffed_hostname("192.168.90.1."), None);
+        assert_eq!(validate_sniffed_hostname("evil.com:443"), None);
+        assert_eq!(validate_sniffed_hostname(" allowed.example "), None);
+        assert_eq!(
+            validate_sniffed_hostname("Example.COM."),
+            Some("example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn canonicalize_inbound_target_normalizes_ip_literals_and_rejects_malformed() {
+        assert_eq!(
+            canonicalize_inbound_target(TargetAddr::Domain("192.168.90.1.".into(), 80)).unwrap(),
+            TargetAddr::Ip("192.168.90.1:80".parse().unwrap())
+        );
+        assert_eq!(
+            canonicalize_inbound_target(TargetAddr::Domain("127.0.0.1".into(), 443)).unwrap(),
+            TargetAddr::Ip("127.0.0.1:443".parse().unwrap())
+        );
+        assert_eq!(
+            canonicalize_inbound_target(TargetAddr::Domain("[::1]".into(), 8080)).unwrap(),
+            TargetAddr::Ip("[::1]:8080".parse().unwrap())
+        );
+        assert_eq!(
+            canonicalize_inbound_target(TargetAddr::Domain("[::ffff:192.168.90.1]".into(), 80))
+                .unwrap(),
+            TargetAddr::Ip("192.168.90.1:80".parse().unwrap())
+        );
+        assert_eq!(
+            canonicalize_inbound_target(TargetAddr::Domain("Example.COM.".into(), 443)).unwrap(),
+            TargetAddr::Domain("example.com".into(), 443)
+        );
+        assert!(canonicalize_inbound_target(TargetAddr::Domain("...".into(), 80)).is_err());
+        assert!(canonicalize_inbound_target(TargetAddr::Domain("a@b.com".into(), 80)).is_err());
+        assert!(canonicalize_inbound_target(TargetAddr::Domain("a.com:443".into(), 80)).is_err());
+        assert!(
+            canonicalize_inbound_target(TargetAddr::Domain("\r\nexample.com".into(), 80)).is_err()
+        );
+        assert!(
+            canonicalize_inbound_target(TargetAddr::Domain(" example.com ".into(), 80)).is_err()
+        );
     }
 
     #[tokio::test]

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -13,7 +14,9 @@ use awgm_proto::config::{InboundConfig, InboundUser};
 use awgm_proto::{Network, TargetAddr};
 use awgm_router::{MatchContext, RouteAction};
 
-use crate::relay::{InboundRuntime, normalize_sockaddr, parse_listen_addr, relay_tcp};
+use crate::relay::{
+    InboundRuntime, canonicalize_inbound_target, normalize_sockaddr, parse_listen_addr, relay_tcp,
+};
 
 const SOCKS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(target_pointer_width = "32")]
@@ -227,7 +230,8 @@ pub async fn handle_socks5_stream(
             bail!("invalid socks5 request version {}", hdr[0]);
         }
         let cmd = hdr[1];
-        let target = TargetAddr::decode_socks5_async(&mut stream).await?;
+        let raw_target = TargetAddr::decode_socks5_async(&mut stream).await?;
+        let target = canonicalize_inbound_target(raw_target)?;
         Ok::<(u8, TargetAddr), anyhow::Error>((cmd, target))
     })
     .await
@@ -235,9 +239,15 @@ pub async fn handle_socks5_stream(
 
     match cmd {
         0x01 => {
+            if target.port() == 0 {
+                let _ = stream
+                    .write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await;
+                bail!("socks5 CONNECT target port cannot be 0");
+            }
             let sniff_enabled =
                 cfg.sniff || rt.router.sniff_config(&cfg.tag, Network::Tcp).is_some();
-            let decision = rt.router.route(&MatchContext {
+            let decision = rt.router.route_peek(&MatchContext {
                 inbound: cfg.tag.clone(),
                 network: Network::Tcp,
                 source_ip: Some(peer.ip()),
@@ -388,21 +398,30 @@ async fn handle_socks5_udp_associate(
                 if src.ip() != peer.ip() {
                     continue;
                 }
-                if let Some(bound_client) = client_udp {
-                    if src != bound_client {
-                        continue;
-                    }
-                } else {
-                    client_udp = Some(src);
+                if let Some(bound_client) = client_udp
+                    && src != bound_client
+                {
+                    continue;
                 }
-                deadline.as_mut().reset(tokio::time::Instant::now() + SOCKS_UDP_IDLE_TIMEOUT);
 
+                // Validate SOCKS5 UDP header and target BEFORE pinning `client_udp` or resetting
+                // the idle timer so stray/malformed/fragmented datagrams cannot hijack or pin the session.
                 if n < 4 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
                     continue;
                 }
-                let Ok((target, consumed)) = TargetAddr::decode_socks5_slice(&buf[3..n]) else {
+                let Ok((raw_target, consumed)) = TargetAddr::decode_socks5_slice(&buf[3..n]) else {
                     continue;
                 };
+                let Ok(target) = canonicalize_inbound_target(raw_target) else {
+                    continue;
+                };
+                if target.port() == 0 {
+                    continue;
+                }
+                if client_udp.is_none() {
+                    client_udp = Some(src);
+                }
+                deadline.as_mut().reset(tokio::time::Instant::now() + SOCKS_UDP_IDLE_TIMEOUT);
                 let payload = &buf[3 + consumed..n];
 
                 let decision = rt.router.route(&MatchContext {
@@ -442,20 +461,32 @@ async fn handle_socks5_udp_associate(
                     }
                     continue;
                 }
-                let dial_target = if let Some(d) = decision.resolved_domain {
-                    TargetAddr::Domain(d, target.port())
+                // Preserve original FakeIP target so replies from the resolved real IP are
+                // unmapped back to the client's FakeIP (required by QUIC/UDP stacks).
+                let (dial_target, reply_override) = if let Some(d) = decision.resolved_domain {
+                    (TargetAddr::Domain(d, target.port()), Some(target))
                 } else {
-                    target
+                    (target, None)
                 };
                 // Prune finished upstream tasks so dead upstreams are redialed cleanly.
                 upstreams.retain(|_, v| !v.task.0.is_finished());
 
-                let Some((dial_ob, resolved_tag, leaf_tag, can_mux)) =
+                let Some((dial_ob, resolved_tag, leaf_tag, base_can_mux)) =
                     resolve_socks_udp_mux_policy(&decision.outbound, &rt.outbounds)
                 else {
                     continue;
                 };
-                let cache_key = if !can_mux {
+                let can_mux = base_can_mux && reply_override.is_none();
+                let cache_key = if let Some(ref fake_ip) = reply_override {
+                    format!(
+                        "{}|{}|{}|{}|{}",
+                        decision.outbound,
+                        resolved_tag,
+                        leaf_tag,
+                        fake_ip.to_host_port(),
+                        dial_target.to_host_port()
+                    )
+                } else if !can_mux {
                     format!(
                         "{}|{}|{}|{}",
                         decision.outbound,
@@ -512,7 +543,8 @@ async fn handle_socks5_udp_associate(
                             let _ = act_tx.try_send(());
                             frame.clear();
                             frame.extend_from_slice(&[0x00, 0x00, 0x00]);
-                            if from_addr.encode_socks5(&mut frame).is_ok() {
+                            let reply_addr = reply_override.as_ref().unwrap_or(&from_addr);
+                            if reply_addr.encode_socks5(&mut frame).is_ok() {
                                 frame.extend_from_slice(&rbuf[..rn]);
                                 let _ = sock_tx.send_to(&frame, c_addr).await;
                             }
@@ -525,15 +557,23 @@ async fn handle_socks5_udp_associate(
                                 let Some((data, tgt)) = send_item else {
                                     break;
                                 };
-                                if !matches!(
-                                    tokio::time::timeout(
-                                        SOCKS_UDP_SEND_TIMEOUT,
-                                        pkt_stream.send_to(&data, &tgt)
-                                    )
-                                    .await,
-                                    Ok(Ok(_))
-                                ) {
-                                    break;
+                                match tokio::time::timeout(
+                                    SOCKS_UDP_SEND_TIMEOUT,
+                                    pkt_stream.send_to(&data, &tgt)
+                                )
+                                .await
+                                {
+                                    Ok(Ok(_)) => {}
+                                    Ok(Err(e))
+                                        if can_mux
+                                            && is_nonfatal_mux_udp_send_err(&e) =>
+                                    {
+                                        log::debug!(
+                                            "socks5 udp mux ignored per-target send error to {tgt}: {e}"
+                                        );
+                                        continue;
+                                    }
+                                    _ => break,
                                 }
                             }
                         }
@@ -553,6 +593,17 @@ async fn handle_socks5_udp_associate(
 
     drop(upstreams);
     Ok(())
+}
+
+fn is_nonfatal_mux_udp_send_err(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::AddrNotAvailable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::InvalidInput
+    )
 }
 
 #[cfg(test)]
